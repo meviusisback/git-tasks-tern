@@ -891,7 +891,7 @@ end
 
 local function settings_header(): Node
 	return ui.card({ ui.span("Settings", "strong") }, {
-		ui.md("Repositories and clone folders live in this plugin's Tern storage. Data comes from the GitHub CLI (`gh`); run `gh auth login` in a shell if it is not signed in. Appearance switches the main list between the chat-style GUI and the plain terminal look."),
+		ui.md("Repositories, clone folders and the agent command live in this plugin's Tern storage. Data comes from the GitHub CLI (`gh`); run `gh auth login` in a shell if it is not signed in. Appearance switches the main list between the chat-style GUI and the plain terminal look.")
 	})
 end
 
@@ -928,6 +928,12 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 		ui.node("row", { key = "roots_row" }, {
 			button("Reset clone folders", "settings.resetRoots", { size = "sm" }),
 		}),
+		with_key(ui.text({ ui.span("Agent command (optional, e.g. omp-sandboxed)", "muted strong") }), "lbl_agent"),
+		ui.node("input", {
+			key = "agent",
+			text = state.settingsAgentText,
+			placeholder = "omp-sandboxed",
+		}),
 		ui.node("row", { key = "actions" }, {
 			button("Save", "settings.save", { variant = "primary", size = "sm", icon = "save" }),
 			button("Back", "settings.back", { size = "sm", icon = "arrow-left" }),
@@ -942,7 +948,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 	return {
 		main = ui.col(main_children),
 		dock = ui.col({
-			ui.text({ ui.span("Tab next field  Esc leave field/back  Ctrl+S save  e edit repositories  r edit clone folders", "dim") }),
+			ui.text({ ui.span("Tab next field  Esc leave field/back  Ctrl+S save  e repositories  r clone folders  a agent command", "dim") }),
 		}),
 	}
 end
