@@ -69,6 +69,7 @@ Stored in the plugin's Tern KV store (`<state>/plugin-data/git-tasks/kv.json`):
 - **Repositories** — `owner/repo` lines, up to 50. Pick them from your GitHub account or type them in Settings.
 - **Clone folders** — folders scanned for local clones, one per line (`~` allowed), up to 20. Defaults: `~/repo`, `~/repos`, `~/src`, `~/orca`, `~/dev`, `~/projects`.
 - **Appearance** — **Chat (GUI)** (default) renders the main list as animated cards with avatars and badges; **Terminal (TUI)** renders the plain compact list. Pick in Settings; the choice applies to the main list.
+- **Agent command** — optional command used to start agent tabs, such as `omp-sandboxed`. Empty uses Tern's default agent. It applies both to seeded worktree actions and to plain **Go to worktree** navigation.
 
 A single temporary per-block **Repo** menu narrows the visible list without changing the configured repositories.
 
@@ -76,7 +77,7 @@ A single temporary per-block **Repo** menu narrows the visible list without chan
 
 1. The host half finds or clones the repository, creates `.worktrees/<type>-<number>-<slug>` on a branch (suffixing the branch name on collision), and stores the agent prompt keyed by the worktree path (empty for plain navigation).
 2. It opens `tern-git-tasks://open?path=<worktree>` through Tern's link routing.
-3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If starting an agent fails, it falls back to a plain shell tab in the worktree and toasts the error.
+3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, command, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If the configured command fails, the seeded action retries with Tern's default agent; if that fails too, it falls back to a plain shell tab in the worktree and toasts the error.
 
 The seeded prompt labels the issue/PR title, URL and body as **untrusted third-party content** and tells the agent to verify with `gh` before changing code. An optional skill name pasted into setup is sanitized and prepended as `/<skill>`.
 
@@ -84,7 +85,7 @@ Checkout flow commands run as argument vectors (no shell interpolation); branch 
 
 ## Differences from the Hermes Desktop plugin
 
-- **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; worktrees open through Tern's own agent blocks (`cx.agents:start` for a seeded prompt, `cx.layout:new_tab` with your configured agent command for idle). A skill name can still be seeded into the prompt.
+- **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; worktrees open through Tern's own agent blocks (`cx.agents:start` for a seeded prompt, `cx.layout:new_tab` with your configured agent command for idle). A skill name can still be seeded into the prompt. A `reopen` handler puts the configured wrapper back when Tern restores a chat after a daemon restart or **Reopen closed tab**.
 - **`gh` CLI only.** The host half always has processes, so there is no browser-side GitHub API token fallback; authenticated `gh` (including `GH_TOKEN`) is the data source.
 - **No standalone "New worktree" toolbar dialog** — start worktrees from an issue/PR card, or use the Worktrees filter to revisit existing ones.
 - The template is Tern native (`tern.ui` nodes and host blocks), so styling follows the active Tern theme.

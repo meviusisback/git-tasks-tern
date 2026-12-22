@@ -20,6 +20,7 @@ local FIELD_IDS: { [string]: string } = {
 	comment = "dock.comment",
 	settingsRepos = "main.repos",
 	settingsRoots = "main.roots",
+	settingsAgent = "main.agent",
 	setupBranch = "main.branch",
 	setupSkill = "main.skill",
 	setupTarget = "main.target",
@@ -62,7 +63,7 @@ local function alive(state: State): boolean
 	return false
 end
 
-local function load_config(): ({ string }, { string }, any, string)
+local function load_config(): ({ string }, { string }, any, string, string)
 	local repos = util.parse_repo_array(tern.kv.get("repos"))
 	local roots = util.parse_root_array(tern.kv.get("cloneRoots"))
 	if not roots then
@@ -70,7 +71,8 @@ local function load_config(): ({ string }, { string }, any, string)
 	end
 	local filter = util.sanitize_filter(tern.kv.get("filter"))
 	local look = if tern.kv.get("look") == "tui" then "tui" else "gui"
-	return repos, roots, filter, look
+	local agentCommand = util.trim(tern.kv.get("agentCommand"))
+	return repos, roots, filter, look, agentCommand
 end
 
 local function persist_repos(state: State)
@@ -83,6 +85,10 @@ end
 
 local function persist_look(state: State)
 	tern.kv.set("look", state.look or "gui")
+end
+
+local function persist_agent(state: State)
+	tern.kv.set("agentCommand", state.agentCommand or "")
 end
 
 local function persist_filter(state: State)
@@ -99,6 +105,7 @@ local function persist_config(state: State)
 	persist_roots(state)
 	persist_filter(state)
 	persist_look(state)
+	persist_agent(state)
 end
 
 -- Host-side widget data: the count of open items from the last load.
@@ -232,7 +239,7 @@ local function update_field_after_change(state: State, field: string)
 				state.pickerSelected = if vis[1] then vis[1].repo else nil
 			end
 		end
-	elseif field == "settingsRepos" or field == "settingsRoots" then
+	elseif field == "settingsRepos" or field == "settingsRoots" or field == "settingsAgent" then
 		state.settingsSaved = false
 	elseif field == "setupBranch" or field == "setupSkill" or field == "setupTarget" then
 		state.setupError = nil
@@ -248,6 +255,8 @@ local function get_field_text(state: State, field: string): string
 		return state.settingsReposText
 	elseif field == "settingsRoots" then
 		return state.settingsRootsText
+	elseif field == "settingsAgent" then
+		return state.settingsAgentText
 	elseif field == "setupBranch" then
 		return state.setupBranch
 	elseif field == "setupSkill" then
@@ -269,6 +278,8 @@ local function set_field_text(state: State, field: string, value: string)
 		state.settingsReposText = value
 	elseif field == "settingsRoots" then
 		state.settingsRootsText = value
+	elseif field == "settingsAgent" then
+		state.settingsAgentText = value
 	elseif field == "setupBranch" then
 		state.setupBranch = value
 	elseif field == "setupSkill" then
@@ -313,6 +324,8 @@ local function max_len_for(field: string): number
 		return 8192
 	elseif field == "settingsRoots" then
 		return 4096
+	elseif field == "settingsAgent" then
+		return 400
 	elseif field == "query" or field == "pickerQuery" then
 		return 200
 	elseif field == "setupBranch" then
@@ -880,6 +893,7 @@ local function open_settings(state: State)
 	state.returnMode = "list"
 	state.settingsReposText = table.concat(state.repos, "\n")
 	state.settingsRootsText = table.concat(state.cloneRoots, "\n")
+	state.settingsAgentText = state.agentCommand or ""
 	state.settingsSaved = false
 	state.err = nil
 	state.focus = nil
@@ -891,11 +905,14 @@ local function save_settings(state: State)
 	local cx = state.cx
 	local repos = util.parse_repo_list(state.settingsReposText)
 	local roots = util.parse_clone_roots(state.settingsRootsText)
+	local agentCommand = util.trim(state.settingsAgentText)
 	state.repos = repos
 	state.cloneRoots = roots
+	state.agentCommand = agentCommand
 	persist_config(state)
 	state.settingsReposText = table.concat(repos, "\n")
 	state.settingsRootsText = table.concat(roots, "\n")
+	state.settingsAgentText = agentCommand
 	state.settingsSaved = true
 	state.err = nil
 	state.selectedKey = nil
@@ -1024,7 +1041,7 @@ end
 local function action_field_next(state: State, dir: number): string?
 	local order: { string }
 	if state.mode == "settings" then
-		order = { "settingsRepos", "settingsRoots" }
+		order = { "settingsRepos", "settingsRoots", "settingsAgent" }
 	elseif state.mode == "setup" then
 		order = { "setupBranch", "setupSkill" }
 		if not state.setupCloneRoot then
@@ -1072,7 +1089,7 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 		if key.name == "enter" and field == "comment" then
 			submit_comment(state)
 			return true
-		elseif key.name == "s" and (field == "settingsRepos" or field == "settingsRoots") then
+		elseif key.name == "s" and (field == "settingsRepos" or field == "settingsRoots" or field == "settingsAgent") then
 			save_settings(state)
 			return true
 		end
@@ -1269,6 +1286,9 @@ local function handle_settings_key(state: State, key: Key, cx: BlockCx): boolean
 		return true
 	elseif k == "r" then
 		focus_field(state, cx, "settingsRoots")
+		return true
+	elseif k == "a" then
+		focus_field(state, cx, "settingsAgent")
 		return true
 	elseif k == "p" then
 		open_picker(state)
@@ -1720,7 +1740,7 @@ local def: BlockDef<State> = {
 		if previous then
 			retire(previous)
 		end
-		local repos, roots, filter, look = load_config()
+		local repos, roots, filter, look, agentCommand = load_config()
 		local state: State = {
 			cx = cx,
 			pane = cx.pane,
@@ -1731,6 +1751,7 @@ local def: BlockDef<State> = {
 			cloneRoots = roots,
 			filter = filter,
 			look = look,
+			agentCommand = agentCommand,
 			repoFilter = {},
 			items = {},
 			itemsLoading = false,
@@ -1758,6 +1779,7 @@ local def: BlockDef<State> = {
 			err = nil,
 			settingsReposText = "",
 			settingsRootsText = "",
+			settingsAgentText = "",
 			settingsSaved = false,
 			pickerRepos = nil,
 			pickerLoading = false,
@@ -1832,5 +1854,18 @@ local def: BlockDef<State> = {
 		retire(state)
 	end,
 }
+
+-- Keep the configured agent wrapper when Tern reopens a chat after a daemon
+-- restart or Reopen closed tab. Tern knows `omp`, not the wrapper around it.
+tern.on("reopen", function(ev: any): string?
+	local command = util.trim(tern.kv.get("agentCommand"))
+	if command == "" or ev.agent ~= "omp" or ev.command == command then
+		return nil
+	end
+	if ev.command == "omp" then
+		return command
+	end
+	return nil
+end)
 
 tern.block.define("tasks", def)

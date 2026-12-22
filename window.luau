@@ -8,6 +8,28 @@ local url = require("./lib/url")
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
 
+local function clean_command(raw: any): string?
+	if type(raw) ~= "string" then
+		return nil
+	end
+	local command = string.match(raw, "^%s*(.-)%s*$") or ""
+	return if command ~= "" then command else nil
+end
+
+-- The agent command configured for this plugin, for example
+-- `omp-sandboxed`. `agentCommand` is plugin KV; the Tern setting is a
+-- fallback for older setups.
+local function configured_agent_command(cx: WindowCx): string?
+	local command = clean_command(tern.kv.get("agentCommand"))
+	if command then
+		return command
+	end
+	local ok, raw = pcall(function()
+		return cx.settings:get("agent_command")
+	end)
+	return if ok then clean_command(raw) else nil
+end
+
 local function open_tasks(cx: WindowCx)
 	-- One Tasks block per window is enough: each open block polls GitHub.
 	for _, pane in cx.session:panes() do
@@ -62,11 +84,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	-- in the worktree and leave it idle. Only explicit actions (such as PR
 	-- review) queue a first prompt.
 	local function open_idle()
-		local raw: any = nil
-		pcall(function()
-			raw = cx.settings:get("agent_command")
-		end)
-		local command = if type(raw) == "string" and string.match(raw, "^%s*(.-)%s*$") ~= "" then raw else nil
+		local command = configured_agent_command(cx)
 		local ok, pane = pcall(function()
 			if command then
 				return cx.layout:new_tab({ cwd = path, command = command })
@@ -94,9 +112,20 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 
-	local ok, res = pcall(function()
-		return cx.agents:start({ prompt = prompt, cwd = path, how = "tab" })
-	end)
+	local command = configured_agent_command(cx)
+	local function start_agent(agent_command: string?)
+		return cx.agents:start({
+			prompt = prompt,
+			cwd = path,
+			how = "tab",
+			command = agent_command,
+		})
+	end
+	local ok, res = pcall(start_agent, command)
+	if command and not (ok and res) then
+		cx:toast("warning", "Configured agent did not start; using Tern's default", tostring(res))
+		ok, res = pcall(start_agent, nil)
+	end
 	if ok and res then
 		cx:toast("success", "Opened worktree agent", path)
 	else
