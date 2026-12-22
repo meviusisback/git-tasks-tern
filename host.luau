@@ -1593,6 +1593,30 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "change" and ends_with(ev.id, "stateFilter") then
+		if type(ev.value) == "string" then
+			state.filter.state = util.parse_filter_state(ev.value)
+			persist_filter(state)
+			state.selectedKey = nil
+			refresh_list(state, false)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "kindFilter") then
+		local previous = state.filter.kind
+		if ev.value == "all" or ev.value == "pr" or ev.value == "issue" or ev.value == "worktree" then
+			state.filter.kind = ev.value
+			persist_filter(state)
+			state.selectedKey = nil
+			if ev.value == "worktree" or previous == "worktree" then
+				refresh_list(state, false)
+			else
+				sync_selection(state)
+				cx:render()
+			end
+		end
+		return
+	end
 	if ev.ev == "change" and ends_with(ev.id, "group") then
 		if type(ev.value) == "boolean" then
 			state.filter.group = ev.value
@@ -1612,28 +1636,6 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 	if (ev.ev == "action" or ev.ev == "select" or ev.ev == "activate") and state.focus then
 		state.focus = nil
 		cx:frame({ { "focus", tern.json.null } })
-	end
-	if ev.ev == "select" and ev.item and ends_with(ev.id, "stateFilter") then
-		state.filter.state = util.parse_filter_state(ev.item)
-		persist_filter(state)
-		state.selectedKey = nil
-		refresh_list(state, false)
-		return
-	end
-	if ev.ev == "select" and ev.item and ends_with(ev.id, "kindFilter") then
-		local previous = state.filter.kind
-		if ev.item == "all" or ev.item == "pr" or ev.item == "issue" or ev.item == "worktree" then
-			state.filter.kind = ev.item
-			persist_filter(state)
-			state.selectedKey = nil
-			if ev.item == "worktree" or previous == "worktree" then
-				refresh_list(state, false)
-			else
-				sync_selection(state)
-				cx:render()
-			end
-		end
-		return
 	end
 	if (ev.ev == "select" or ev.ev == "activate") and ev.item then
 		if state.mode == "list" and ev.id == "main.items" then

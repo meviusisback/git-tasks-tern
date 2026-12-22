@@ -7,17 +7,17 @@ local ui = tern.ui
 local views = {}
 
 local STATE_OPTIONS = {
-	{ id = "open", label = "Open" },
-	{ id = "all", label = "All" },
-	{ id = "closed", label = "Closed" },
-	{ id = "changes", label = "Changes" },
+	{ value = "open", label = "Open" },
+	{ value = "all", label = "All" },
+	{ value = "closed", label = "Closed" },
+	{ value = "changes", label = "Changes" },
 }
 
 local KIND_OPTIONS = {
-	{ id = "all", label = "All" },
-	{ id = "pr", label = "PRs" },
-	{ id = "issue", label = "Issues" },
-	{ id = "worktree", label = "Worktrees" },
+	{ value = "all", label = "All" },
+	{ value = "pr", label = "PRs" },
+	{ value = "issue", label = "Issues" },
+	{ value = "worktree", label = "Worktrees" },
 }
 
 local SORT_OPTIONS = {
@@ -141,13 +141,14 @@ local function row_node(item: any, grouped: bool?): Node
 	})
 end
 
-local function segmented_tabs(key: string, options: { { id: string, label: string } }, current: string): Node
-	return ui.node("tabs", {
-		key = key,
-		variant = "segmented",
-		active = current,
-		items = options,
-	})
+local function filter_select(key: string, label: string, value: string, options: { { value: string, label: string } }): Node
+	return with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		label = label,
+		value = value,
+		options = options,
+	}), key)
 end
 
 local function list_problem_view(problem: any, state: any): Node
@@ -249,13 +250,11 @@ function views.list(state: any, cx: BlockCx): BlockView
 		icon = "search",
 	}))
 
-	-- One quiet toolbar: two segmented wells, then selects and utility actions.
-	local toolbar_children: { Node } = {
-		segmented_tabs("stateFilter", STATE_OPTIONS, state.filter.state),
-		segmented_tabs("kindFilter", KIND_OPTIONS, state.filter.kind),
+	-- One line: every filter is a field dropdown, then group + icon actions.
+	local controls: { Node } = {
+		filter_select("stateFilter", "Queue", state.filter.state, STATE_OPTIONS),
+		filter_select("kindFilter", "Type", state.filter.kind, KIND_OPTIONS),
 	}
-
-	local refine_children: { Node } = {}
 	if #state.repos > 1 then
 		local current_repo = ""
 		if type(state.repoFilter) == "table" then
@@ -267,50 +266,41 @@ function views.list(state: any, cx: BlockCx): BlockView
 			end
 		end
 		local repo_options: { any } = {
-			{ value = "", label = "All repositories", detail = tostring(#state.repos) .. " repos" },
+			{ value = "", label = "All repos", detail = tostring(#state.repos) .. " repos" },
 		}
 		for _, repo in state.repos do
 			table.insert(repo_options, { value = repo, label = repo })
 		end
-		table.insert(refine_children, with_key(ui.node("select", {
+		table.insert(controls, with_key(ui.node("select", {
 			variant = "field",
 			size = "sm",
 			label = "Repo",
 			value = current_repo,
 			options = repo_options,
-			placeholder = "All repositories",
+			placeholder = "All repos",
 		}), "repo"))
 	end
-	table.insert(refine_children, with_key(ui.node("select", {
+	table.insert(controls, with_key(ui.node("select", {
 		variant = "field",
 		size = "sm",
 		label = "Sort",
 		value = state.filter.sort,
 		options = SORT_OPTIONS,
 	}), "sort"))
-	table.insert(toolbar_children, ui.node("row", {
-		key = "refine",
-		gap = "sm",
-		align = "center",
-	}, refine_children))
-	table.insert(toolbar_children, ui.node("row", {
-		key = "view_actions",
-		justify = "between",
-		align = "center",
-	}, {
-		ui.node("switch", {
-			key = "group",
-			variant = "compact",
-			label = "Group",
-			title = "Group by repository",
-			on = state.filter.group,
-		}),
-		ui.row({
-			button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", busy = state.itemsLoading, disabled = state.itemsLoading, title = "Refresh" }),
-			button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }),
-		}),
+	table.insert(controls, ui.node("switch", {
+		key = "group",
+		variant = "compact",
+		label = "Group",
+		title = "Group by repository",
+		on = state.filter.group,
 	}))
-	table.insert(main_children, with_key(ui.col(toolbar_children), "toolbar"))
+	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", busy = state.itemsLoading, disabled = state.itemsLoading, title = "Refresh" }))
+	table.insert(controls, button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }))
+	table.insert(main_children, with_key(ui.node("row", {
+		key = "controls",
+		gap = "xs",
+		align = "center",
+	}, controls), "controls"))
 
 	if #state.repos > 0 then
 		local visible = views.visible(state)
