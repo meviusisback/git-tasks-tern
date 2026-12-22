@@ -1349,30 +1349,6 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
-	elseif act == "setState" and type(value) == "string" then
-		state.filter.state = util.parse_filter_state(value)
-		persist_filter(state)
-		state.selectedKey = nil
-		refresh_list(state, false)
-	elseif act == "setKind" and type(value) == "string" then
-		local previous = state.filter.kind
-		if value == "all" or value == "pr" or value == "issue" or value == "worktree" then
-			state.filter.kind = value
-			persist_filter(state)
-			state.selectedKey = nil
-			if value == "worktree" or previous == "worktree" then
-				refresh_list(state, false)
-			else
-				sync_selection(state)
-			end
-		end
-	elseif act == "cycleSort" then
-		state.filter.sort = cycle({ "updated", "created", "repo" }, state.filter.sort)
-		persist_filter(state)
-		sync_selection(state)
-	elseif act == "toggleGroup" then
-		state.filter.group = not state.filter.group
-		persist_filter(state)
 	elseif act == "detail.back" then
 		state.mode = "list"
 		state.detailItem = nil
@@ -1592,8 +1568,12 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	end
 end
 
+local function ends_with(id: string?, suffix: string): boolean
+	return type(id) == "string" and #id >= #suffix and string.sub(id, -#suffix) == suffix
+end
+
 local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
-	if ev.ev == "change" and ev.id == "main.repo" then
+	if ev.ev == "change" and ends_with(ev.id, "repo") then
 		local picked = if type(ev.value) == "string" then ev.value else ""
 		if picked == "" then
 			state.repoFilter = {}
@@ -1602,6 +1582,23 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		sync_selection(state)
 		cx:render()
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "sort") then
+		if ev.value == "updated" or ev.value == "created" or ev.value == "repo" then
+			state.filter.sort = ev.value
+			persist_filter(state)
+			sync_selection(state)
+			cx:render()
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "group") then
+		if type(ev.value) == "boolean" then
+			state.filter.group = ev.value
+			persist_filter(state)
+			cx:render()
+		end
 		return
 	end
 	if ev.ev == "focus" and ev.id then
@@ -1615,6 +1612,28 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 	if (ev.ev == "action" or ev.ev == "select" or ev.ev == "activate") and state.focus then
 		state.focus = nil
 		cx:frame({ { "focus", tern.json.null } })
+	end
+	if ev.ev == "select" and ev.item and ends_with(ev.id, "stateFilter") then
+		state.filter.state = util.parse_filter_state(ev.item)
+		persist_filter(state)
+		state.selectedKey = nil
+		refresh_list(state, false)
+		return
+	end
+	if ev.ev == "select" and ev.item and ends_with(ev.id, "kindFilter") then
+		local previous = state.filter.kind
+		if ev.item == "all" or ev.item == "pr" or ev.item == "issue" or ev.item == "worktree" then
+			state.filter.kind = ev.item
+			persist_filter(state)
+			state.selectedKey = nil
+			if ev.item == "worktree" or previous == "worktree" then
+				refresh_list(state, false)
+			else
+				sync_selection(state)
+				cx:render()
+			end
+		end
+		return
 	end
 	if (ev.ev == "select" or ev.ev == "activate") and ev.item then
 		if state.mode == "list" and ev.id == "main.items" then

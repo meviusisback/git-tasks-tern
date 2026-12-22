@@ -10,7 +10,7 @@ local STATE_OPTIONS = {
 	{ id = "open", label = "Open" },
 	{ id = "all", label = "All" },
 	{ id = "closed", label = "Closed" },
-	{ id = "changes", label = "Changes req." },
+	{ id = "changes", label = "Changes" },
 }
 
 local KIND_OPTIONS = {
@@ -18,6 +18,12 @@ local KIND_OPTIONS = {
 	{ id = "pr", label = "PRs" },
 	{ id = "issue", label = "Issues" },
 	{ id = "worktree", label = "Worktrees" },
+}
+
+local SORT_OPTIONS = {
+	{ value = "updated", label = "Updated" },
+	{ value = "created", label = "Newest" },
+	{ value = "repo", label = "Repository" },
 }
 
 local function button(label: string, act: string, props: { [string]: any }?): Node
@@ -135,17 +141,21 @@ local function row_node(item: any, grouped: bool?): Node
 	})
 end
 
-local function segment_row(options: { { id: string, label: string } }, current: string, prefix: string): Node
-	local nodes: { Node } = {}
-	for _, o in options do
-		local active = o.id == current
-		table.insert(nodes, button(o.label, prefix .. "=" .. o.id, {
-			size = "sm",
-			variant = if active then "primary" else "default",
-			on = active,
-		}))
-	end
-	return ui.row(nodes)
+local function segmented_filter_row(label: string, key: string, options: { { id: string, label: string } }, current: string): Node
+	return ui.node("row", {
+		key = key .. "_row",
+		justify = "between",
+		align = "center",
+		gap = "sm",
+	}, {
+		ui.text({ ui.span(label, "muted strong") }),
+		ui.node("tabs", {
+			key = key,
+			variant = "segmented",
+			active = current,
+			items = options,
+		}),
+	})
 end
 
 local function list_problem_view(problem: any, state: any): Node
@@ -247,18 +257,14 @@ function views.list(state: any, cx: BlockCx): BlockView
 		icon = "search",
 	}))
 
-	-- Two compact toolbar rows so the block stays usable in a narrow split.
-	table.insert(main_children, with_key(ui.row({
-		segment_row(STATE_OPTIONS, state.filter.state, "setState"),
-		button("Sort: " .. (if state.filter.sort == "updated" then "Updated" elseif state.filter.sort == "created" then "Newest" else "Repo"), "cycleSort", { size = "sm", icon = "swap" }),
-		button("Group", "toggleGroup", { size = "sm", on = state.filter.group, variant = if state.filter.group then "primary" else "default" }),
-	}), "bar_state"))
-	table.insert(main_children, with_key(ui.row({
-		segment_row(KIND_OPTIONS, state.filter.kind, "setKind"),
-		button(if state.itemsLoading then "Refreshing…" else "Refresh", "refresh", { size = "sm", icon = "repeat", disabled = state.itemsLoading, title = "Refresh list" }),
-		button("Settings", "openSettings", { size = "sm", icon = "sliders" }),
-	}), "bar_kind"))
+	-- Controls are grouped like a settings pane: filters first, then display,
+	-- with the two utility actions kept as quiet icon buttons on the right.
+	table.insert(main_children, with_key(ui.section({ ui.span("Filter", "strong") }, {
+		segmented_filter_row("Queue", "stateFilter", STATE_OPTIONS, state.filter.state),
+		segmented_filter_row("Type", "kindFilter", KIND_OPTIONS, state.filter.kind),
+	}), "filter"))
 
+	local display_children: { Node } = {}
 	if #state.repos > 1 then
 		local current_repo = ""
 		if type(state.repoFilter) == "table" then
@@ -275,7 +281,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 		for _, repo in state.repos do
 			table.insert(repo_options, { value = repo, label = repo })
 		end
-		table.insert(main_children, with_key(ui.node("select", {
+		table.insert(display_children, with_key(ui.node("select", {
 			variant = "field",
 			size = "sm",
 			label = "Repo",
@@ -284,6 +290,31 @@ function views.list(state: any, cx: BlockCx): BlockView
 			placeholder = "All repositories",
 		}), "repo"))
 	end
+	table.insert(display_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		label = "Sort",
+		value = state.filter.sort,
+		options = SORT_OPTIONS,
+	}), "sort"))
+	table.insert(display_children, ui.node("row", {
+		key = "display_actions",
+		justify = "between",
+		align = "center",
+		gap = "sm",
+	}, {
+		ui.node("switch", {
+			key = "group",
+			variant = "compact",
+			label = "Group by repository",
+			on = state.filter.group,
+		}),
+		ui.row({
+			button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", busy = state.itemsLoading, disabled = state.itemsLoading, title = "Refresh" }),
+			button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }),
+		}),
+	}))
+	table.insert(main_children, with_key(ui.section({ ui.span("Display", "strong") }, display_children), "display"))
 
 	if #state.repos > 0 then
 		local visible = views.visible(state)
