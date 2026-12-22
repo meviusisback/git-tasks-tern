@@ -252,8 +252,13 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 		cb(items, warnings, nil)
 	end
 
-	local function record_failure(result: any, slot: any, repo: string)
+	local function record_failure(result: any, slot: any, repo: string, kind: string)
 		local p = classify_problem(result)
+		-- Repositories with GitHub Issues disabled are expected to reject
+		-- `gh issue list`; that is not a task-list warning.
+		if kind == "issue" and p.kind == "failed" and string.find(string.lower(tostring(p.detail or "")), "disabled issues", 1, true) then
+			return
+		end
 		task_failed += 1
 		if not problem_kind or (p.kind == "missing" or p.kind == "auth") then
 			problem_kind, problem_text, problem_detail = p.kind, p.text, p.detail
@@ -272,7 +277,7 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 		gh.run(args, nil, function(result: any)
 			local slot = slots[repo_index]
 			if result.spawn_error or result.timed_out or result.status ~= 0 then
-				record_failure(result, slot, repo)
+				record_failure(result, slot, repo, kind)
 			else
 				local ok, data = pcall(tern.json.decode, tostring(result.stdout or ""))
 				if not ok or type(data) ~= "table" then

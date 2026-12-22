@@ -574,14 +574,14 @@ local function reload_detail(state: State)
 	check_detail_worktree(state, item)
 end
 
-local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string)
+local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?)
 	local cx = state.cx
 	local pending = tern.kv.get("pendingOpen")
 	if type(pending) ~= "table" then
 		pending = {}
 	end
 	pending[path] = {
-		prompt = seed,
+		prompt = seed or "",
 		repo = item and item.repo or "",
 		number = item and item.number or 0,
 		branch = branch or "",
@@ -591,15 +591,16 @@ local function request_open_worktree(state: State, item: any, path: string, bran
 	cx:toast("success", "Opening worktree", path)
 end
 
-local function open_existing_worktree(state: State, item: any, path: string, branch: string?)
-	if item.kind == "worktree" then
-		local seed = util.format_free_seed_message(item.repo, item.branch or item.title or branch or "")
-		request_open_worktree(state, item, path, branch or item.branch, seed)
+-- Opens an existing worktree agent tab. The default is idle (no prompt sent);
+-- pass mode "review" to start a read-only PR review in that worktree.
+local function open_existing_worktree(state: State, item: any, path: string, branch: string?, mode: string?)
+	local b = branch or item.headRefName or util.derive_branch_name(item)
+	if item.kind == "pr" and mode == "review" then
+		local seed = util.format_pr_review_message(item, "", body_for(state, item), b)
+		request_open_worktree(state, item, path, b, seed)
 		return
 	end
-	local b = branch or item.headRefName or util.derive_branch_name(item)
-	local seed = util.format_seed_message(item, "", body_for(state, item), b)
-	request_open_worktree(state, item, path, b, seed)
+	request_open_worktree(state, item, path, b, nil)
 end
 
 local function setup_base_choices(item: any): { { value: string, label: string } }
@@ -616,11 +617,12 @@ local function setup_base_choices(item: any): { { value: string, label: string }
 	return choices
 end
 
-local function open_setup(state: State, item: any)
+local function open_setup(state: State, item: any, review: boolean?)
 	local cx = state.cx
 	state.returnMode = if state.mode == "detail" then "detail" else "list"
 	state.mode = "setup"
 	state.setupItem = item
+	state.setupReview = review == true and item.kind == "pr"
 	state.setupBranch = util.derive_branch_name(item)
 	state.setupBase = ""
 	state.setupBaseChoices = setup_base_choices(item)
@@ -656,6 +658,13 @@ local function open_setup(state: State, item: any)
 	end)
 end
 
+local function setup_seed(state: State, item: any, cleanSkill: string, branch: string): string
+	if state.setupReview then
+		return util.format_pr_review_message(item, cleanSkill, body_for(state, item), branch)
+	end
+	return util.format_seed_message(item, cleanSkill, body_for(state, item), branch)
+end
+
 local function finish_setup_open(state: State, item: any, path: string, cloneRoot: string?)
 	local cx = state.cx
 	if state.returnMode == "detail" and state.detailItem == item then
@@ -683,6 +692,7 @@ local function setup_back(state: State)
 	state.setupItem = nil
 	state.setupBusy = false
 	state.setupError = nil
+	state.setupReview = false
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
@@ -732,7 +742,7 @@ local function setup_create(state: State)
 			cx:render()
 			return
 		end
-		local seed = util.format_seed_message(item, cleanSkill, body_for(state, item), usedBranch)
+		local seed = setup_seed(state, item, cleanSkill, usedBranch)
 		request_open_worktree(state, item, path, usedBranch, seed)
 		finish_setup_open(state, item, path, cloneRoot)
 	end)
@@ -791,7 +801,7 @@ local function setup_clone(state: State)
 				cx:render()
 				return
 			end
-			local seed = util.format_seed_message(item, cleanSkill, body_for(state, item), usedBranch)
+			local seed = setup_seed(state, item, cleanSkill, usedBranch)
 			request_open_worktree(state, item, path, usedBranch, seed)
 			finish_setup_open(state, item, path, cloneRoot)
 		end)
@@ -831,9 +841,21 @@ local function setup_open_existing(state: State)
 		return
 	end
 	local branch = state.setupExistingBranch or item.headRefName or util.derive_branch_name(item)
-	local seed = util.format_seed_message(item, cleanSkill, body_for(state, item), branch)
+	local seed = setup_seed(state, item, cleanSkill, branch)
 	request_open_worktree(state, item, path, branch, seed)
 	finish_setup_open(state, item, path, state.setupCloneRoot)
+end
+
+local function launch_pr_review(state: State, item: any)
+	if not item or item.kind ~= "pr" then
+		return
+	end
+	if state.mode == "detail" and type(state.detailWorktree) == "string" then
+		local branch = if type(state.detailCheckout) == "table" and state.detailCheckout.branch ~= "" then state.detailCheckout.branch else (if item.headRefName and item.headRefName ~= "" then item.headRefName else util.derive_branch_name(item))
+		open_existing_worktree(state, item, state.detailWorktree, branch, "review")
+	else
+		open_setup(state, item, true)
+	end
 end
 
 function setup_primary(state: State)
@@ -1212,6 +1234,9 @@ local function handle_detail_key(state: State, key: Key, cx: BlockCx): boolean
 			open_setup(state, state.detailItem)
 			return true
 		end
+	elseif k == "p" and state.detailItem and state.detailItem.kind == "pr" then
+		launch_pr_review(state, state.detailItem)
+		return true
 	elseif k == "r" then
 		if state.detailItem then
 			reload_detail(state)
@@ -1348,19 +1373,6 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	elseif act == "toggleGroup" then
 		state.filter.group = not state.filter.group
 		persist_filter(state)
-	elseif act == "toggleRepo" and type(value) == "string" then
-		if type(state.repoFilter) ~= "table" then
-			state.repoFilter = {}
-		end
-		if state.repoFilter[value] then
-			state.repoFilter[value] = nil
-		else
-			state.repoFilter[value] = true
-		end
-		sync_selection(state)
-	elseif act == "clearRepoFilter" then
-		state.repoFilter = {}
-		sync_selection(state)
 	elseif act == "detail.back" then
 		state.mode = "list"
 		state.detailItem = nil
@@ -1472,6 +1484,8 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 			local branch = if type(state.detailCheckout) == "table" and state.detailCheckout.branch ~= "" then state.detailCheckout.branch else (if item.headRefName and item.headRefName ~= "" then item.headRefName else util.derive_branch_name(item))
 			open_existing_worktree(state, item, state.detailWorktree, branch)
 		end
+	elseif act == "detail.reviewWorktree" then
+		launch_pr_review(state, item)
 	elseif act == "detail.openCheckoutFiles" then
 		if type(state.detailWorktree) == "string" then
 			cx:open(state.detailWorktree)
@@ -1579,6 +1593,17 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 end
 
 local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
+	if ev.ev == "change" and ev.id == "main.repo" then
+		local picked = if type(ev.value) == "string" then ev.value else ""
+		if picked == "" then
+			state.repoFilter = {}
+		else
+			state.repoFilter = { [picked] = true }
+		end
+		sync_selection(state)
+		cx:render()
+		return
+	end
 	if ev.ev == "focus" and ev.id then
 		local name = ID_FIELDS[ev.id]
 		if name then
@@ -1696,6 +1721,7 @@ local def: BlockDef<State> = {
 			pickerReturn = "list",
 			pickerGen = 0,
 			setupItem = nil,
+			setupReview = false,
 			setupBranch = "",
 			setupBase = "",
 			setupBaseChoices = {},

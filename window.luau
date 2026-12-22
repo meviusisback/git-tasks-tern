@@ -56,9 +56,43 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			end
 		end
 	end
-	local prompt = if type(payload) == "table" and type(payload.prompt) == "string" and payload.prompt ~= ""
-		then payload.prompt
-		else "Work in this worktree: " .. path
+	local prompt = if type(payload) == "table" and type(payload.prompt) == "string" then payload.prompt else ""
+
+	-- An empty prompt means plain navigation: open the configured agent block
+	-- in the worktree and leave it idle. Only explicit actions (such as PR
+	-- review) queue a first prompt.
+	local function open_idle()
+		local raw: any = nil
+		pcall(function()
+			raw = cx.settings:get("agent_command")
+		end)
+		local command = if type(raw) == "string" and string.match(raw, "^%s*(.-)%s*$") ~= "" then raw else nil
+		local ok, pane = pcall(function()
+			if command then
+				return cx.layout:new_tab({ cwd = path, command = command })
+			end
+			return cx.layout:new_tab({ cwd = path })
+		end)
+		if ok and pane then
+			cx:toast("success", if command then "Opened worktree agent" else "Opened worktree", path)
+			return true
+		end
+		-- Fall back to a plain shell tab when no agent command is configured.
+		local shell_ok, shell = pcall(function()
+			return cx.layout:new_tab({ cwd = path })
+		end)
+		if shell_ok and shell then
+			cx:toast("success", "Opened worktree", path)
+			return true
+		end
+		cx:toast("error", "Could not open worktree", tostring(shell or pane))
+		return false
+	end
+
+	if prompt == "" then
+		open_idle()
+		return { handled = true }
+	end
 
 	local ok, res = pcall(function()
 		return cx.agents:start({ prompt = prompt, cwd = path, how = "tab" })
@@ -66,7 +100,6 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if ok and res then
 		cx:toast("success", "Opened worktree agent", path)
 	else
-		-- Fall back to a plain shell tab when no agent command is configured.
 		local tab, tab_err = cx.layout:new_tab({ cwd = path })
 		if tab then
 			cx:toast("success", "Opened worktree", path)

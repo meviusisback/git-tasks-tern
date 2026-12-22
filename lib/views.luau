@@ -10,7 +10,7 @@ local STATE_OPTIONS = {
 	{ id = "open", label = "Open" },
 	{ id = "all", label = "All" },
 	{ id = "closed", label = "Closed" },
-	{ id = "changes", label = "Changes" },
+	{ id = "changes", label = "Changes req." },
 }
 
 local KIND_OPTIONS = {
@@ -87,7 +87,7 @@ local function state_spans(item: any): { any }
 	return spans
 end
 
-local function row_node(item: any): Node
+local function row_node(item: any, grouped: bool?): Node
 	local label: { any } = {}
 	if item.kind == "worktree" then
 		table.insert(label, ui.span("worktree  ", "muted"))
@@ -108,7 +108,8 @@ local function row_node(item: any): Node
 	if item.kind == "worktree" then
 		table.insert(detail, ui.span(tostring(item.path or ""), "muted"))
 	else
-		table.insert(detail, ui.span(util.item_ref(item) .. "  @" .. (if tostring(item.author or "") ~= "" then tostring(item.author) else "?"), "muted"))
+		local ref = if grouped then "#" .. tostring(item.number or 0) else util.item_ref(item)
+		table.insert(detail, ui.span(ref .. "  @" .. (if tostring(item.author or "") ~= "" then tostring(item.author) else "?"), "muted"))
 		local labels = util.labels_text(item.labels)
 		if labels ~= "" then
 			table.insert(detail, ui.span("  " .. labels, "muted"))
@@ -203,14 +204,16 @@ local function list_dock(state: any): Node
 		}))
 	end
 	local warnings = state.itemsWarnings or {}
-	for i = 1, math.min(#warnings, 2) do
-		table.insert(lines, ui.text({ ui.span(warnings[i], "warning") }))
-	end
-	if #warnings > 2 then
-		table.insert(lines, ui.text({ ui.span("… and " .. tostring(#warnings - 2) .. " more repo warnings", "muted") }))
+	if #warnings > 0 then
+		local first = tostring(warnings[1] or "")
+		if #first > 150 then
+			first = string.sub(first, 1, 147) .. "…"
+		end
+		local more = if #warnings > 1 then "  (+" .. tostring(#warnings - 1) .. " more)" else ""
+		table.insert(lines, ui.text({ ui.span("! " .. first .. more, "warning") }))
 	end
 	table.insert(lines, ui.text({
-		ui.span("↑↓ move  ⏎ open  / search  r refresh  f filter  t kind  o sort  g group  w worktree  , settings", "dim"),
+		ui.span("↑↓ move  ⏎ open  / search  r refresh  f state  t kind  w worktree  , settings", "dim"),
 	}))
 	return ui.col({ ui.lines(lines) })
 end
@@ -257,37 +260,29 @@ function views.list(state: any, cx: BlockCx): BlockView
 	}), "bar_kind"))
 
 	if #state.repos > 1 then
-		local chips: { Node } = {}
-		local selected_count = 0
+		local current_repo = ""
+		if type(state.repoFilter) == "table" then
+			for _, repo in state.repos do
+				if state.repoFilter[repo] then
+					current_repo = repo
+					break
+				end
+			end
+		end
+		local repo_options: { any } = {
+			{ value = "", label = "All repositories", detail = tostring(#state.repos) .. " repos" },
+		}
 		for _, repo in state.repos do
-			local short = select(2, string.match(repo, "^[^/]+/(.+)$")) or repo
-			local active = type(state.repoFilter) == "table" and state.repoFilter[repo] == true
-			if active then
-				selected_count += 1
-			end
-			table.insert(chips, button(short, "toggleRepo=" .. repo, {
-				size = "sm",
-				on = active,
-				variant = if active then "primary" else "default",
-			}))
+			table.insert(repo_options, { value = repo, label = repo })
 		end
-		if selected_count > 0 then
-			table.insert(chips, button("clear", "clearRepoFilter", { size = "sm", variant = "quiet" }))
-		end
-		-- Chunk chips into short rows so they never overlap in a narrow pane.
-		local chunks: { Node } = {}
-		local row_children: { Node } = {}
-		for i, chip in chips do
-			table.insert(row_children, chip)
-			if i % 3 == 0 then
-				table.insert(chunks, ui.row(row_children))
-				row_children = {}
-			end
-		end
-		if #row_children > 0 then
-			table.insert(chunks, ui.row(row_children))
-		end
-		table.insert(main_children, with_key(ui.col(chunks), "repoFilter"))
+		table.insert(main_children, with_key(ui.node("select", {
+			variant = "field",
+			size = "sm",
+			label = "Repo",
+			value = current_repo,
+			options = repo_options,
+			placeholder = "All repositories",
+		}), "repo"))
 	end
 
 	if #state.repos > 0 then
@@ -329,12 +324,12 @@ function views.list(state: any, cx: BlockCx): BlockView
 						disabled = true,
 					}))
 					for _, it in buckets[repo] do
-						table.insert(rows, row_node(it))
+						table.insert(rows, row_node(it, true))
 					end
 				end
 			else
 				for _, it in visible do
-					table.insert(rows, row_node(it))
+					table.insert(rows, row_node(it, false))
 				end
 			end
 
@@ -416,12 +411,17 @@ local function detail_header(state: any, item: any): Node
 
 	local buttons: { Node } = {}
 	table.insert(buttons, button("Back", "detail.back", { size = "sm", icon = "arrow-left" }))
+	local open_pr = item.kind == "pr" and item.state == "OPEN"
+	local has_worktree = type(state.detailWorktree) == "string"
 	if state.detailWorktree == nil then
 		table.insert(buttons, ui.button("Checking worktree…", { size = "sm", icon = "branch", disabled = true }))
-	elseif type(state.detailWorktree) == "string" then
-		table.insert(buttons, button("Go to worktree", "detail.openWorktree", { size = "sm", icon = "branch", variant = "primary" }))
+	elseif has_worktree then
+		table.insert(buttons, button("Go to worktree", "detail.openWorktree", { size = "sm", icon = "branch", variant = if open_pr then "default" else "primary" }))
 	else
 		table.insert(buttons, button("Start worktree", "detail.setupWorktree", { size = "sm", icon = "branch", variant = "primary" }))
+	end
+	if open_pr then
+		table.insert(buttons, button("PR review", "detail.reviewWorktree", { size = "sm", icon = "message", variant = if has_worktree then "primary" else "default" }))
 	end
 	if item.state == "OPEN" then
 		table.insert(buttons, button("Close", "detail.closeItem", { size = "sm", variant = "danger", disabled = state.busy }))
@@ -672,7 +672,7 @@ function views.detail(state: any, _cx: BlockCx): BlockView
 				disabled = state.busy or util.trim(state.comment) == "",
 			}),
 			ui.text({
-				ui.span("Esc back  c comment  w worktree  r reload", "dim"),
+				ui.span(if item.kind == "pr" then "Esc back  c comment  w worktree  p PR review  r reload" else "Esc back  c comment  w worktree  r reload", "dim"),
 			}),
 		}),
 	}
@@ -835,9 +835,10 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		return { main = ui.col({ ui.text({ ui.span("No task selected", "muted") }) }) }
 	end
 	local kind_label = if item.kind == "pr" then "PR" else "issue"
+	local heading = if state.setupReview then "PR review worktree — " else "Start " .. kind_label .. " worktree — "
 	local main_children: { Node } = {
 		with_key(ui.text({
-			ui.span("Start " .. kind_label .. " worktree — ", "strong"),
+			ui.span(heading, "strong"),
 			ui.span(util.item_ref(item), "accent strong"),
 		}), "title"),
 		with_key(ui.text({ ui.span(tostring(item.title or ""), "muted") }), "subtitle"),
@@ -874,7 +875,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 	end
 	table.insert(main_children, with_key(ui.row(base_buttons), "base_row"))
 
-	table.insert(main_children, with_key(ui.text({ ui.span("Skill on start (optional)", "muted strong") }), "lbl_skill"))
+	table.insert(main_children, with_key(ui.text({ ui.span(if state.setupReview then "Skill for PR review (optional)" else "Skill on start (optional)", "muted strong") }), "lbl_skill"))
 	table.insert(main_children, ui.node("input", {
 		key = "skill",
 		text = state.setupSkill,
@@ -888,7 +889,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			ui.text({ ui.span(tostring(state.setupExisting), "muted") }),
 			ui.text({ ui.span("Branch: " .. tostring(existing_branch), "muted") }),
 			ui.row({
-				button("Open existing worktree", "setup.openExisting", { variant = "primary", size = "sm", icon = "branch" }),
+				button(if state.setupReview then "Use existing worktree for PR review" else "Open existing worktree", "setup.openExisting", { variant = "primary", size = "sm", icon = "branch" }),
 				button("Create another worktree", "setup.fresh", { size = "sm", disabled = state.setupBusy }),
 			}),
 		}, { icon = "branch" }))
@@ -899,27 +900,16 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			ui.span("Worktree in ", "muted"),
 			ui.span(tostring(state.setupCloneRoot), "muted"),
 		}), "clone_info"))
-		if not state.setupExisting then
-			table.insert(main_children, with_key(ui.row({
-				button(if state.setupBusy then "Creating…" else "Create worktree & open agent", "setup.create", {
-					variant = "primary",
-					size = "sm",
-					icon = "branch",
-					busy = state.setupBusy,
-					disabled = state.setupBusy,
-				}),
-			}), "create_row"))
-		else
-			table.insert(main_children, with_key(ui.row({
-				button(if state.setupBusy then "Creating…" else "Create worktree & open agent", "setup.create", {
-					variant = "primary",
-					size = "sm",
-					icon = "branch",
-					busy = state.setupBusy,
-					disabled = state.setupBusy,
-				}),
-			}), "create_row"))
-		end
+		local create_label = if state.setupBusy then "Creating…" elseif state.setupReview then "Create worktree & start PR review" else "Create worktree & open agent"
+		table.insert(main_children, with_key(ui.row({
+			button(create_label, "setup.create", {
+				variant = "primary",
+				size = "sm",
+				icon = "branch",
+				busy = state.setupBusy,
+				disabled = state.setupBusy,
+			}),
+		}), "create_row"))
 	else
 		table.insert(main_children, with_key(ui.text({
 			ui.span("No local clone of " .. tostring(item.repo) .. ". Clone into:", "muted"),
@@ -932,7 +922,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			icon = "folder",
 		}))
 		table.insert(main_children, with_key(ui.row({
-			button(if state.setupBusy then "Cloning…" else "Clone & start " .. kind_label .. " worktree", "setup.clone", {
+			button(if state.setupBusy then "Cloning…" elseif state.setupReview then "Clone & start PR review" else "Clone & start " .. kind_label .. " worktree", "setup.clone", {
 				variant = "primary",
 				size = "sm",
 				icon = "download",

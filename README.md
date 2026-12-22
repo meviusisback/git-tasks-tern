@@ -11,7 +11,8 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **One list for every repo.** Pick the repositories to follow (up to 50), filter by state (Open / All / Closed / Changes) and kind (All / PRs / Issues / Worktrees), search, sort and group by repository.
 - **Orca-style detail.** Open any card for meta, body, labels, assignees, reviewers, checks, merge state and comments rendered as Markdown (code blocks never offer Run for third-party text).
 - **Review actions.** Close/reopen, approve (confirmed), merge with merge/squash/rebase (confirmed), comment — all without leaving Tern.
-- **Start a worktree.** Create a git worktree under your local clone and open a **new Tern agent tab** already working in it with the issue/PR in context. Issue cards start issue branches; PR cards offer the PR branch as a base option. Existing worktrees are detected and reopened.
+- **Open or start a worktree.** Go to worktree opens an idle agent tab in the existing worktree — no prompt is sent. Start worktree creates one and starts the agent with the task prompt; issue cards start issue branches and PR cards offer the PR branch as a base option.
+- **PR review on demand.** Open PRs get a separate PR review button (`p`) that reuses or creates the worktree and starts a read-only review prompt (diff against base, findings with file:line, no edits or GitHub submissions).
 - **Missing clone?** Clone the repository with `gh repo clone` into one of your clone folders and keep going — or point at an existing local clone path.
 - **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
 - **Checkout actions.** Once a worktree exists, see branch/upstream/ahead/behind/changes vs base and run the adaptive git flow: `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, or `View PR`, plus open the checkout folder or the PR.
@@ -46,8 +47,8 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 ## First run in three steps
 
 1. Open **Git Tasks** and choose **Pick from GitHub** (or **Settings**) to select repositories and clone folders.
-2. Press `Enter` on a card to read the full detail, body, checks and comments.
-3. Press `w`, pick the branch/base, and confirm — a worktree is created and a new agent tab opens in it with the issue/PR in context.
+2. Press `Enter` on a card to read the full detail, body, checks and comments; use the **Repo** menu to narrow the list when many repositories are configured.
+3. Press `w` (or **Start worktree**) to create a worktree and start the agent on the task, or press `p` (**PR review**) to start a read-only PR review. On an existing worktree, **Go to worktree** opens an idle agent tab.
 
 ## Keys
 
@@ -55,7 +56,7 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 | --- | --- |
 | List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
 | Search / filter field | type, `Backspace`, `Enter` leave, `Tab` next field, `Esc` leave |
-| Detail | `Esc` back, `c` comment, `w` worktree, `r` reload; buttons for close/reopen, approve, merge, copy checkout command, open on GitHub |
+| Detail | `Esc` back, `c` comment, `w` worktree, `p` PR review, `r` reload; buttons for Go to/Start worktree, PR review, close/reopen, approve, merge, copy checkout command, open on GitHub |
 | Comment editor | type, `Enter` newline, `Ctrl+Enter` post, `Esc` leave |
 | Worktree setup | `Tab` next field, `Enter` primary action, `Esc` back |
 | Settings | `e` repositories, `r` clone folders, `p` pick from GitHub, `Ctrl+S` save, `Tab` fields, `Esc` leave field/back |
@@ -68,13 +69,13 @@ Stored in the plugin's Tern KV store (`<state>/plugin-data/git-tasks/kv.json`):
 - **Repositories** — `owner/repo` lines, up to 50. Pick them from your GitHub account or type them in Settings.
 - **Clone folders** — folders scanned for local clones, one per line (`~` allowed), up to 20. Defaults: `~/repo`, `~/repos`, `~/src`, `~/orca`, `~/dev`, `~/projects`.
 
-A single temporary per-block **repo filter** chip row narrows the visible list without changing the configured repositories.
+A single temporary per-block **Repo** menu narrows the visible list without changing the configured repositories.
 
 ## How worktrees open
 
-1. The host half finds or clones the repository, creates `.worktrees/<type>-<number>-<slug>` on a branch (suffixing the branch name on collision), and stores the seeded agent prompt keyed by the worktree path.
+1. The host half finds or clones the repository, creates `.worktrees/<type>-<number>-<slug>` on a branch (suffixing the branch name on collision), and stores the agent prompt keyed by the worktree path (empty for plain navigation).
 2. It opens `tern-git-tasks://open?path=<worktree>` through Tern's link routing.
-3. The window half claims that link and calls `cx.agents:start({ prompt, cwd, how = "tab" })`. If no agent is configured or starting one fails, it falls back to a plain shell tab in the worktree and toasts the error.
+3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If starting an agent fails, it falls back to a plain shell tab in the worktree and toasts the error.
 
 The seeded prompt labels the issue/PR title, URL and body as **untrusted third-party content** and tells the agent to verify with `gh` before changing code. An optional skill name pasted into setup is sanitized and prepended as `/<skill>`.
 
@@ -82,7 +83,7 @@ Checkout flow commands run as argument vectors (no shell interpolation); branch 
 
 ## Differences from the Hermes Desktop plugin
 
-- **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; the worktree opens through Tern's own agent blocks (`cx.agents:start`) using your configured agent. A skill name can still be seeded into the prompt.
+- **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; worktrees open through Tern's own agent blocks (`cx.agents:start` for a seeded prompt, `cx.layout:new_tab` with your configured agent command for idle). A skill name can still be seeded into the prompt.
 - **`gh` CLI only.** The host half always has processes, so there is no browser-side GitHub API token fallback; authenticated `gh` (including `GH_TOKEN`) is the data source.
 - **No standalone "New worktree" toolbar dialog** — start worktrees from an issue/PR card, or use the Worktrees filter to revisit existing ones.
 - The template is Tern native (`tern.ui` nodes and host blocks), so styling follows the active Tern theme.
