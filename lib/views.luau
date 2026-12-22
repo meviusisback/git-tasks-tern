@@ -141,20 +141,12 @@ local function row_node(item: any, grouped: bool?): Node
 	})
 end
 
-local function segmented_filter_row(label: string, key: string, options: { { id: string, label: string } }, current: string): Node
-	return ui.node("row", {
-		key = key .. "_row",
-		justify = "between",
-		align = "center",
-		gap = "sm",
-	}, {
-		ui.text({ ui.span(label, "muted strong") }),
-		ui.node("tabs", {
-			key = key,
-			variant = "segmented",
-			active = current,
-			items = options,
-		}),
+local function segmented_tabs(key: string, options: { { id: string, label: string } }, current: string): Node
+	return ui.node("tabs", {
+		key = key,
+		variant = "segmented",
+		active = current,
+		items = options,
 	})
 end
 
@@ -257,14 +249,13 @@ function views.list(state: any, cx: BlockCx): BlockView
 		icon = "search",
 	}))
 
-	-- Controls are grouped like a settings pane: filters first, then display,
-	-- with the two utility actions kept as quiet icon buttons on the right.
-	table.insert(main_children, with_key(ui.section({ ui.span("Filter", "strong") }, {
-		segmented_filter_row("Queue", "stateFilter", STATE_OPTIONS, state.filter.state),
-		segmented_filter_row("Type", "kindFilter", KIND_OPTIONS, state.filter.kind),
-	}), "filter"))
+	-- One quiet toolbar: two segmented wells, then selects and utility actions.
+	local toolbar_children: { Node } = {
+		segmented_tabs("stateFilter", STATE_OPTIONS, state.filter.state),
+		segmented_tabs("kindFilter", KIND_OPTIONS, state.filter.kind),
+	}
 
-	local display_children: { Node } = {}
+	local refine_children: { Node } = {}
 	if #state.repos > 1 then
 		local current_repo = ""
 		if type(state.repoFilter) == "table" then
@@ -281,7 +272,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 		for _, repo in state.repos do
 			table.insert(repo_options, { value = repo, label = repo })
 		end
-		table.insert(display_children, with_key(ui.node("select", {
+		table.insert(refine_children, with_key(ui.node("select", {
 			variant = "field",
 			size = "sm",
 			label = "Repo",
@@ -290,23 +281,28 @@ function views.list(state: any, cx: BlockCx): BlockView
 			placeholder = "All repositories",
 		}), "repo"))
 	end
-	table.insert(display_children, with_key(ui.node("select", {
+	table.insert(refine_children, with_key(ui.node("select", {
 		variant = "field",
 		size = "sm",
 		label = "Sort",
 		value = state.filter.sort,
 		options = SORT_OPTIONS,
 	}), "sort"))
-	table.insert(display_children, ui.node("row", {
-		key = "display_actions",
+	table.insert(toolbar_children, ui.node("row", {
+		key = "refine",
+		gap = "sm",
+		align = "center",
+	}, refine_children))
+	table.insert(toolbar_children, ui.node("row", {
+		key = "view_actions",
 		justify = "between",
 		align = "center",
-		gap = "sm",
 	}, {
 		ui.node("switch", {
 			key = "group",
 			variant = "compact",
-			label = "Group by repository",
+			label = "Group",
+			title = "Group by repository",
 			on = state.filter.group,
 		}),
 		ui.row({
@@ -314,7 +310,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 			button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }),
 		}),
 	}))
-	table.insert(main_children, with_key(ui.section({ ui.span("Display", "strong") }, display_children), "display"))
+	table.insert(main_children, with_key(ui.col(toolbar_children), "toolbar"))
 
 	if #state.repos > 0 then
 		local visible = views.visible(state)
