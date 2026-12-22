@@ -238,46 +238,54 @@ local function gui_card(item: any, selected: boolean): Node
 	local is_wt = item.kind == "worktree"
 	local title = tostring(if is_wt then (item.branch or item.title or "") else (item.title or "(untitled)"))
 
-	local chips: { Node } = {}
+	-- Chips live on separate rows so a narrow pane never cuts a pill in half:
+	-- statuses first, then review/checks, then who and when, then labels.
+	local status_chips: { Node } = {}
+	local verdict_chips: { Node } = {}
+	local who_chips: { Node } = {}
 	if is_wt then
+		table.insert(status_chips, ui.badge("worktree", "info"))
+		table.insert(status_chips, ui.badge("open", "success"))
 		local p = tostring(item.path or "")
 		if p ~= "" then
-			table.insert(chips, shrink_text({ ui.span(p, "muted") }))
+			table.insert(who_chips, shrink_text({ ui.span(p, "muted") }))
 		end
-		table.insert(chips, ui.badge("worktree", "info"))
-		table.insert(chips, ui.badge("open", "success"))
 	else
-		table.insert(chips, ui.badge(util.item_ref(item)))
+		table.insert(status_chips, ui.badge(util.item_ref(item)))
 		local st = util.state_text(item)
 		local st_tone = if item.isDraft then "muted" elseif st == "open" then "accent" elseif st == "merged" then "info" else "muted"
-		table.insert(chips, ui.badge(st, st_tone))
+		table.insert(status_chips, ui.badge(st, st_tone))
 		local rl = util.review_label(item.reviewDecision)
 		if rl ~= "" then
 			local rl_tone = if rl == "approved" then "success" elseif rl == "changes requested" then "error" else "warning"
-			table.insert(chips, ui.badge(rl, rl_tone))
+			table.insert(verdict_chips, ui.badge(rl, rl_tone))
 		end
 		local cs = util.check_summary(item)
 		if cs.tone ~= "none" then
 			local ct = if cs.tone == "ok" then "success" elseif cs.tone == "fail" then "error" else "pending"
-			table.insert(chips, ui.badge(cs.label, ct))
+			table.insert(verdict_chips, ui.badge(cs.label, ct))
 		end
 	end
 	local author = tostring(item.author or "")
 	local age = util.fmt_age(item.updatedAt)
 	if author ~= "" then
-		table.insert(chips, ui.node("avatar", { text = author, seed = author, size = "xs", title = "@" .. author }))
+		table.insert(who_chips, ui.node("avatar", { text = author, seed = author, size = "xs", title = "@" .. author }))
 		local who = "@" .. author
 		if age ~= "" then
 			who = who .. " · " .. age
 		end
-		table.insert(chips, shrink_text({ ui.span(who, "muted") }))
+		table.insert(who_chips, shrink_text({ ui.span(who, "muted") }))
 	elseif age ~= "" then
-		table.insert(chips, shrink_text({ ui.span(age, "muted") }))
+		table.insert(who_chips, shrink_text({ ui.span(age, "muted") }))
 	end
 
 	local children: { Node } = {
-		ui.node("row", { key = "chips", gap = "xs", align = "center", wrap = true }, chips),
+		ui.node("row", { key = "chips", gap = "xs", align = "center" }, status_chips),
 	}
+	if #verdict_chips > 0 then
+		table.insert(children, ui.node("row", { key = "verdict", gap = "xs", align = "center" }, verdict_chips))
+	end
+	table.insert(children, ui.node("row", { key = "who", gap = "xs", align = "center" }, who_chips))
 	if type(item.labels) == "table" and #item.labels > 0 then
 		local label_chips: { Node } = {}
 		for i, lab in item.labels do
@@ -289,7 +297,7 @@ local function gui_card(item: any, selected: boolean): Node
 		if #item.labels > 3 then
 			table.insert(label_chips, ui.text({ ui.span("+" .. tostring(#item.labels - 3), "muted") }))
 		end
-		table.insert(children, ui.node("row", { key = "labels", gap = "xs", align = "center", wrap = true }, label_chips))
+		table.insert(children, ui.node("row", { key = "labels", gap = "xs", align = "center" }, label_chips))
 	end
 
 	local card = with_key(ui.card({ ui.span(title, "strong") }, children, {
