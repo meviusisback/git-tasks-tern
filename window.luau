@@ -1,0 +1,78 @@
+--!strict
+-- git-tasks, window half: opens or focuses the Tasks block, and claims the
+-- plugin's `tern-git-tasks://open?path=...` links to start an agent (or a
+-- shell fallback) in a new worktree tab.
+
+local url = require("./lib/url")
+
+local KIND = "git-tasks.tasks"
+local PREFIX = "tern-git-tasks://"
+
+local function open_tasks(cx: WindowCx)
+	-- One Tasks block per window is enough: each open block polls GitHub.
+	for _, pane in cx.session:panes() do
+		if pane.kind == "plugin" and string.sub(pane.title, 1, #"Git Tasks") == "Git Tasks" then
+			cx.layout:focus(pane.pane)
+			return
+		end
+	end
+	if cx:new_block(KIND, nil, "beside") == nil then
+		cx:toast("error", "Git Tasks is not loaded on this host", "Install the plugin where your panes run.")
+	end
+end
+
+tern.command({
+	id = "open",
+	title = "Open Git Tasks",
+	icon = "list",
+	run = open_tasks,
+})
+
+tern.bind("alt+shift+cmd+g", "plugin.git-tasks.open")
+
+tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
+	local target = link.url
+	if string.sub(target, 1, #PREFIX) ~= PREFIX then
+		return nil
+	end
+	local query = string.match(target, "%?(.*)$") or ""
+	local params = url.parse_query(query)
+	local path = params.path or ""
+	if path == "" then
+		cx:toast("error", "Git Tasks link has no worktree path")
+		return { handled = true }
+	end
+
+	local payload: any = nil
+	local pending = tern.kv.get("pendingOpen")
+	if type(pending) == "table" then
+		payload = pending[path]
+		if payload then
+			pending[path] = nil
+			if next(pending) == nil then
+				tern.kv.set("pendingOpen", nil)
+			else
+				tern.kv.set("pendingOpen", pending)
+			end
+		end
+	end
+	local prompt = if type(payload) == "table" and type(payload.prompt) == "string" and payload.prompt ~= ""
+		then payload.prompt
+		else "Work in this worktree: " .. path
+
+	local ok, res = pcall(function()
+		return cx.agents:start({ prompt = prompt, cwd = path, how = "tab" })
+	end)
+	if ok and res then
+		cx:toast("success", "Opened worktree agent", path)
+	else
+		-- Fall back to a plain shell tab when no agent command is configured.
+		local tab, tab_err = cx.layout:new_tab({ cwd = path })
+		if tab then
+			cx:toast("success", "Opened worktree", path)
+		else
+			cx:toast("error", "Could not open worktree", tostring(tab_err or res))
+		end
+	end
+	return { handled = true }
+end)

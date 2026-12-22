@@ -1,0 +1,117 @@
+# git-tasks (Tern)
+
+A Tern plugin that keeps every GitHub issue and pull request from the repositories you follow in one pane, with review actions and git worktree creation — the Tern-native port of the Hermes Desktop `git-tasks` plugin.
+
+![tasks list](docs/tasks.png)
+
+## Why it exists
+
+The loop is the same everywhere: **read** the queue, **decide** what matters, **delegate** the work. This plugin keeps all three in one Tern block: no hopping between `gh` and the browser, no losing the thread while an agent runs.
+
+- **One list for every repo.** Pick the repositories to follow (up to 50), filter by state (Open / All / Closed / Changes) and kind (All / PRs / Issues / Worktrees), search, sort and group by repository.
+- **Orca-style detail.** Open any card for meta, body, labels, assignees, reviewers, checks, merge state and comments rendered as Markdown (code blocks never offer Run for third-party text).
+- **Review actions.** Close/reopen, approve (confirmed), merge with merge/squash/rebase (confirmed), comment — all without leaving Tern.
+- **Start a worktree.** Create a git worktree under your local clone and open a **new Tern agent tab** already working in it with the issue/PR in context. Issue cards start issue branches; PR cards offer the PR branch as a base option. Existing worktrees are detected and reopened.
+- **Missing clone?** Clone the repository with `gh repo clone` into one of your clone folders and keep going — or point at an existing local clone path.
+- **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
+- **Checkout actions.** Once a worktree exists, see branch/upstream/ahead/behind/changes vs base and run the adaptive git flow: `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, or `View PR`, plus open the checkout folder or the PR.
+- **CI and review at a glance.** Check dots on cards (green passing, red failing, yellow running) and review decision labels.
+- **Host widget.** A `Git Tasks` widget offers the open count and opens the pane when clicked.
+- **Stale-work safety.** Parallel repository loads are generation-guarded; worktree creation, clone, comment and action callbacks ignore results after a block restart or close.
+
+## Requirements
+
+- Tern with the plugin SDK (built and tested against Tern `1.0.1`).
+- [`gh`](https://cli.github.com/) authenticated on the machine that runs your panes (`gh auth login`), or a `GH_TOKEN` in its environment.
+- `git` and `sh` on the same machine for clone scanning and worktrees.
+
+The host half runs where the panes run (the session daemon). The window half opens/focuses the block and claims the plugin's custom link to start agent tabs.
+
+## Install
+
+```sh
+tern plugin link ~/repo/git-tasks-tern
+# or, from a git URL:
+tern plugin install github.com/<you>/git-tasks-tern
+```
+
+Then in Tern:
+
+- Command palette → **Open Git Tasks**
+- Default key bind: `alt+shift+cmd+g`
+- Or run `tern plugin reload` after editing the plugin.
+
+If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's environment; otherwise `gh` and the usual install locations are tried.
+
+## First run in three steps
+
+1. Open **Git Tasks** and choose **Pick from GitHub** (or **Settings**) to select repositories and clone folders.
+2. Press `Enter` on a card to read the full detail, body, checks and comments.
+3. Press `w`, pick the branch/base, and confirm — a worktree is created and a new agent tab opens in it with the issue/PR in context.
+
+## Keys
+
+| Where | Keys |
+| --- | --- |
+| List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
+| Search / filter field | type, `Backspace`, `Enter` leave, `Tab` next field, `Esc` leave |
+| Detail | `Esc` back, `c` comment, `w` worktree, `r` reload; buttons for close/reopen, approve, merge, copy checkout command, open on GitHub |
+| Comment editor | type, `Enter` newline, `Ctrl+Enter` post, `Esc` leave |
+| Worktree setup | `Tab` next field, `Enter` primary action, `Esc` back |
+| Settings | `e` repositories, `r` clone folders, `p` pick from GitHub, `Ctrl+S` save, `Tab` fields, `Esc` leave field/back |
+| Repository picker | `↑`/`↓` or `j`/`k` move, `Enter` toggle, `/` filter, `r` refresh, `Esc` back |
+
+## Configuration
+
+Stored in the plugin's Tern KV store (`<state>/plugin-data/git-tasks/kv.json`):
+
+- **Repositories** — `owner/repo` lines, up to 50. Pick them from your GitHub account or type them in Settings.
+- **Clone folders** — folders scanned for local clones, one per line (`~` allowed), up to 20. Defaults: `~/repo`, `~/repos`, `~/src`, `~/orca`, `~/dev`, `~/projects`.
+
+A single temporary per-block **repo filter** chip row narrows the visible list without changing the configured repositories.
+
+## How worktrees open
+
+1. The host half finds or clones the repository, creates `.worktrees/<type>-<number>-<slug>` on a branch (suffixing the branch name on collision), and stores the seeded agent prompt keyed by the worktree path.
+2. It opens `tern-git-tasks://open?path=<worktree>` through Tern's link routing.
+3. The window half claims that link and calls `cx.agents:start({ prompt, cwd, how = "tab" })`. If no agent is configured or starting one fails, it falls back to a plain shell tab in the worktree and toasts the error.
+
+The seeded prompt labels the issue/PR title, URL and body as **untrusted third-party content** and tells the agent to verify with `gh` before changing code. An optional skill name pasted into setup is sanitized and prepended as `/<skill>`.
+
+Checkout flow commands run as argument vectors (no shell interpolation); branch names, base refs and repository names are validated before use.
+
+## Differences from the Hermes Desktop plugin
+
+- **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; the worktree opens through Tern's own agent blocks (`cx.agents:start`) using your configured agent. A skill name can still be seeded into the prompt.
+- **`gh` CLI only.** The host half always has processes, so there is no browser-side GitHub API token fallback; authenticated `gh` (including `GH_TOKEN`) is the data source.
+- **No standalone "New worktree" toolbar dialog** — start worktrees from an issue/PR card, or use the Worktrees filter to revisit existing ones.
+- The template is Tern native (`tern.ui` nodes and host blocks), so styling follows the active Tern theme.
+
+## Development
+
+Single-package Tern plugin, no build step:
+
+```sh
+tern plugin types .          # writes tern.d.luau for luau-lsp (optional)
+tern plugin link .           # load in place; the daemon reloads on save
+tern plugin list             # show loaded plugins and problems
+```
+
+Files:
+
+| File | Holds |
+| --- | --- |
+| `plugin.toml` | Manifest: `git-tasks` plugin, `tasks` block, host + window halves |
+| `host.luau` | Block state, list/detail/setup/settings/picker flows, actions, keys/events, widget |
+| `window.luau` | Open/focus command, key bind, `tern-git-tasks://` link routing to agent tabs |
+| `lib/util.luau` | Pure helpers: validation, parsing, filtering/sorting, seed messages, dates |
+| `lib/gh.luau` | `gh` process runner, JSON normalization, list/detail/actions |
+| `lib/git.luau` | Clone scanning, worktrees, checkout state, commit/push/PR flows |
+| `lib/views.luau` | Tern UI node trees for each screen |
+| `lib/url.luau` | Percent encoding for the custom worktree link |
+
+Security: repository names, branch names and base refs are validated; commands use argument vectors; external links only open `https://github.com/`; third-party Markdown is rendered with code execution disabled; untrusted text is neutralized in agent seeds.
+
+## License
+
+MIT (see `LICENSE`).
