@@ -221,6 +221,123 @@ local function list_dock(state: any): Node
 	return ui.col({ ui.lines(lines) })
 end
 
+local function shrink_text(spans: { any }): Node
+	local n = ui.text(spans)
+	local p: { [string]: any } = n.p or {}
+	p.shrink = 1
+	p.min = 0
+	n.p = p
+	return n
+end
+
+-- Chat-style GUI rendering of one item: a card with badges, author avatar,
+-- and a stable motionKey so the feed glides when filters change.
+local function gui_card(item: any, selected: boolean): Node
+	local token = util.item_token(item)
+	local is_pr = item.kind == "pr"
+	local is_wt = item.kind == "worktree"
+	local title = tostring(if is_wt then (item.branch or item.title or "") else (item.title or "(untitled)"))
+
+	local chips: { Node } = {}
+	if is_wt then
+		local p = tostring(item.path or "")
+		if p ~= "" then
+			table.insert(chips, shrink_text({ ui.span(p, "muted") }))
+		end
+		table.insert(chips, ui.badge("worktree", "info"))
+		table.insert(chips, ui.badge("open", "success"))
+	else
+		table.insert(chips, ui.badge(util.item_ref(item)))
+		local st = util.state_text(item)
+		local st_tone = if item.isDraft then "muted" elseif st == "open" then "accent" elseif st == "merged" then "info" else "muted"
+		table.insert(chips, ui.badge(st, st_tone))
+		local rl = util.review_label(item.reviewDecision)
+		if rl ~= "" then
+			local rl_tone = if rl == "approved" then "success" elseif rl == "changes requested" then "error" else "warning"
+			table.insert(chips, ui.badge(rl, rl_tone))
+		end
+		local cs = util.check_summary(item)
+		if cs.tone ~= "none" then
+			local ct = if cs.tone == "ok" then "success" elseif cs.tone == "fail" then "error" else "pending"
+			table.insert(chips, ui.badge(cs.label, ct))
+		end
+	end
+	local author = tostring(item.author or "")
+	local age = util.fmt_age(item.updatedAt)
+	if author ~= "" then
+		table.insert(chips, ui.node("avatar", { text = author, seed = author, size = "xs", title = "@" .. author }))
+		local who = "@" .. author
+		if age ~= "" then
+			who = who .. " · " .. age
+		end
+		table.insert(chips, shrink_text({ ui.span(who, "muted") }))
+	elseif age ~= "" then
+		table.insert(chips, shrink_text({ ui.span(age, "muted") }))
+	end
+
+	local children: { Node } = {
+		ui.node("row", { key = "chips", gap = "xs", align = "center", wrap = true }, chips),
+	}
+	if type(item.labels) == "table" and #item.labels > 0 then
+		local label_chips: { Node } = {}
+		for i, lab in item.labels do
+			if i > 3 then
+				break
+			end
+			table.insert(label_chips, ui.badge(tostring(lab.name or lab), "neutral"))
+		end
+		if #item.labels > 3 then
+			table.insert(label_chips, ui.text({ ui.span("+" .. tostring(#item.labels - 3), "muted") }))
+		end
+		table.insert(children, ui.node("row", { key = "labels", gap = "xs", align = "center", wrap = true }, label_chips))
+	end
+
+	local card = with_key(ui.card({ ui.span(title, "strong") }, children, {
+		icon = if is_pr then "merge" elseif is_wt then "branch" else "inbox",
+		tone = if selected then "accent" else nil,
+		motionKey = token,
+		grow = 1,
+		actions = { click = "open:" .. token },
+	}), "i" .. token)
+	return ui.node("row", { key = "wrap" .. token, grow = 1 }, { card })
+end
+
+local function gui_header(state: any): Node
+	local open = 0
+	for _, it in (state.items or {}) do
+		if it.kind ~= "worktree" and it.state == "OPEN" then
+			open += 1
+		end
+	end
+	return ui.node("row", { key = "guihead", gap = "sm", align = "center" }, {
+		ui.node("avatar", { variant = "square", icon = "list", seed = "git-tasks", size = "lg", title = "Git Tasks" }),
+		ui.text({ ui.span("Git Tasks", "strong"), ui.span("  " .. tostring(#state.repos) .. if #state.repos == 1 then " repo" else " repos", "muted") }),
+		ui.badge(tostring(open) .. " open", if open > 0 then "accent" else "muted"),
+	})
+end
+
+local function gui_feed(state: any): Node
+	local visible = views.visible(state)
+	local cards: { Node } = {}
+	if #visible == 0 then
+		local msg = if state.filter.kind == "worktree"
+			then "No local worktrees found under your clone folders."
+			else "Nothing matches. Adjust the filters or add repositories."
+		table.insert(cards, with_key(ui.text({ ui.span(msg, "muted") }), "empty"))
+	else
+		for _, it in visible do
+			table.insert(cards, gui_card(it, util.item_key(it) == state.selectedKey))
+		end
+	end
+	return ui.node("col", {
+		key = "feed",
+		transition = "layout",
+		transitionMs = 280,
+		gap = "sm",
+		align = "stretch",
+	}, cards)
+end
+
 function views.list(state: any, cx: BlockCx): BlockView
 	if #state.repos == 0 then
 		local children: { Node } = {
@@ -301,6 +418,21 @@ function views.list(state: any, cx: BlockCx): BlockView
 		gap = "xs",
 		align = "center",
 	}, controls), "controls"))
+
+	if state.look == "gui" then
+		table.insert(main_children, 2, gui_header(state))
+		if state.itemsLoading and #(state.items or {}) == 0 then
+			table.insert(main_children, with_key(ui.progress(nil, "Loading tasks across " .. #state.repos .. " repositories…"), "loading"))
+		elseif state.itemsError and #(state.items or {}) == 0 then
+			table.insert(main_children, with_key(list_problem_view(state.itemsError, state), "problem"))
+		else
+			table.insert(main_children, gui_feed(state))
+		end
+		return {
+			main = ui.col(main_children),
+			dock = list_dock(state),
+		}
+	end
 
 	if #state.repos > 0 then
 		local visible = views.visible(state)
@@ -701,13 +833,22 @@ end
 
 local function settings_header(): Node
 	return ui.card({ ui.span("Settings", "strong") }, {
-		ui.md("Repositories and clone folders live in this plugin's Tern storage. Data comes from the GitHub CLI (`gh`); run `gh auth login` in a shell if it is not signed in."),
+		ui.md("Repositories and clone folders live in this plugin's Tern storage. Data comes from the GitHub CLI (`gh`); run `gh auth login` in a shell if it is not signed in. Appearance switches the main list between the chat-style GUI and the plain terminal look."),
 	})
 end
 
 function views.settings(state: any, _cx: BlockCx): BlockView
 	local main_children: { Node } = {
 		settings_header(),
+		with_key(ui.node("select", {
+			variant = "field",
+			label = "Appearance",
+			value = state.look or "gui",
+			options = {
+				{ value = "gui", label = "Chat (GUI)" },
+				{ value = "tui", label = "Terminal (TUI)" },
+			},
+		}), "look"),
 		with_key(ui.text({ ui.span("Repositories (one owner/repo per line, up to 50)", "muted strong") }), "lbl_repos"),
 		ui.node("editor", {
 			key = "repos",

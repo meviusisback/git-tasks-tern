@@ -62,14 +62,15 @@ local function alive(state: State): boolean
 	return false
 end
 
-local function load_config(): ({ string }, { string }, any)
+local function load_config(): ({ string }, { string }, any, string)
 	local repos = util.parse_repo_array(tern.kv.get("repos"))
 	local roots = util.parse_root_array(tern.kv.get("cloneRoots"))
 	if not roots then
 		roots = table.clone(util.DEFAULT_CLONE_ROOTS)
 	end
 	local filter = util.sanitize_filter(tern.kv.get("filter"))
-	return repos, roots, filter
+	local look = if tern.kv.get("look") == "tui" then "tui" else "gui"
+	return repos, roots, filter, look
 end
 
 local function persist_repos(state: State)
@@ -78,6 +79,10 @@ end
 
 local function persist_roots(state: State)
 	tern.kv.set("cloneRoots", tern.json.array(state.cloneRoots))
+end
+
+local function persist_look(state: State)
+	tern.kv.set("look", state.look or "gui")
 end
 
 local function persist_filter(state: State)
@@ -93,6 +98,7 @@ local function persist_config(state: State)
 	persist_repos(state)
 	persist_roots(state)
 	persist_filter(state)
+	persist_look(state)
 end
 
 -- Host-side widget data: the count of open items from the last load.
@@ -1349,6 +1355,16 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
+	elseif string.sub(act, 1, 5) == "open:" then
+		local it = find_item_by_token(state, string.sub(act, 6))
+		if it then
+			state.selectedKey = util.item_key(it)
+			if it.kind == "worktree" then
+				open_existing_worktree(state, it, it.path, it.branch)
+			else
+				open_detail(state, it)
+			end
+		end
 	elseif act == "detail.back" then
 		state.mode = "list"
 		state.detailItem = nil
@@ -1617,6 +1633,14 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "change" and ends_with(ev.id, "look") then
+		if ev.value == "gui" or ev.value == "tui" then
+			state.look = ev.value
+			persist_look(state)
+			cx:render()
+		end
+		return
+	end
 	if ev.ev == "change" and ends_with(ev.id, "group") then
 		if type(ev.value) == "boolean" then
 			state.filter.group = ev.value
@@ -1696,7 +1720,7 @@ local def: BlockDef<State> = {
 		if previous then
 			retire(previous)
 		end
-		local repos, roots, filter = load_config()
+		local repos, roots, filter, look = load_config()
 		local state: State = {
 			cx = cx,
 			pane = cx.pane,
@@ -1706,6 +1730,7 @@ local def: BlockDef<State> = {
 			repos = repos,
 			cloneRoots = roots,
 			filter = filter,
+			look = look,
 			repoFilter = {},
 			items = {},
 			itemsLoading = false,

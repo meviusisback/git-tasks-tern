@@ -68,6 +68,7 @@ Stored in the plugin's Tern KV store (`<state>/plugin-data/git-tasks/kv.json`):
 
 - **Repositories** — `owner/repo` lines, up to 50. Pick them from your GitHub account or type them in Settings.
 - **Clone folders** — folders scanned for local clones, one per line (`~` allowed), up to 20. Defaults: `~/repo`, `~/repos`, `~/src`, `~/orca`, `~/dev`, `~/projects`.
+- **Appearance** — **Chat (GUI)** (default) renders the main list as animated cards with avatars and badges; **Terminal (TUI)** renders the plain compact list. Pick in Settings; the choice applies to the main list.
 
 A single temporary per-block **Repo** menu narrows the visible list without changing the configured repositories.
 
