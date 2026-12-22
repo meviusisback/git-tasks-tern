@@ -221,6 +221,22 @@ local function list_dock(state: any): Node
 	return ui.col({ ui.lines(lines) })
 end
 
+-- Cuts `s` to at most `max` characters (UTF-8 aware), ending in an ellipsis.
+local function fit_text(s: string, max: number): string
+	if max <= 1 then
+		return "…"
+	end
+	local len = utf8.len(s)
+	if not len or len <= max then
+		return s
+	end
+	local cut = utf8.offset(s, max)
+	if not cut then
+		return s
+	end
+	return string.sub(s, 1, cut - 1) .. "…"
+end
+
 local function shrink_text(spans: { any }): Node
 	local n = ui.text(spans)
 	local p: { [string]: any } = n.p or {}
@@ -232,11 +248,14 @@ end
 
 -- Chat-style GUI rendering of one item: a card with badges, author avatar,
 -- and a stable motionKey so the feed glides when filters change.
-local function gui_card(item: any, selected: boolean): Node
+local function gui_card(item: any, selected: boolean, cols: number): Node
 	local token = util.item_token(item)
 	local is_pr = item.kind == "pr"
 	local is_wt = item.kind == "worktree"
-	local title = tostring(if is_wt then (item.branch or item.title or "") else (item.title or "(untitled)"))
+	local full_title = tostring(if is_wt then (item.branch or item.title or "") else (item.title or "(untitled)"))
+	-- The card head is one unwrapped line: fit it to the pane so the text
+	-- ends in an ellipsis instead of being clipped by the card edge.
+	local title = fit_text(full_title, math.max(12, cols - 8))
 
 	-- Chips live on separate rows so a narrow pane never cuts a pill in half:
 	-- statuses first, then review/checks, then who and when, then labels.
@@ -251,7 +270,14 @@ local function gui_card(item: any, selected: boolean): Node
 			table.insert(who_chips, shrink_text({ ui.span(p, "muted") }))
 		end
 	else
-		table.insert(status_chips, ui.badge(util.item_ref(item)))
+		local ref = util.item_ref(item)
+		if cols < 46 then
+			local slash = string.find(ref, "/", 1, true)
+			if slash then
+				ref = string.sub(ref, slash + 1)
+			end
+		end
+		table.insert(status_chips, ui.badge(ref))
 		local st = util.state_text(item)
 		local st_tone = if item.isDraft then "muted" elseif st == "open" then "accent" elseif st == "merged" then "info" else "muted"
 		table.insert(status_chips, ui.badge(st, st_tone))
@@ -302,6 +328,7 @@ local function gui_card(item: any, selected: boolean): Node
 
 	local card = with_key(ui.card({ ui.span(title, "strong") }, children, {
 		icon = if is_pr then "merge" elseif is_wt then "branch" else "inbox",
+		title = full_title,
 		tone = if selected then "accent" else nil,
 		motionKey = token,
 		grow = 1,
@@ -324,7 +351,7 @@ local function gui_header(state: any): Node
 	})
 end
 
-local function gui_feed(state: any): Node
+local function gui_feed(state: any, cols: number): Node
 	local visible = views.visible(state)
 	local cards: { Node } = {}
 	if #visible == 0 then
@@ -334,7 +361,7 @@ local function gui_feed(state: any): Node
 		table.insert(cards, with_key(ui.text({ ui.span(msg, "muted") }), "empty"))
 	else
 		for _, it in visible do
-			table.insert(cards, gui_card(it, util.item_key(it) == state.selectedKey))
+			table.insert(cards, gui_card(it, util.item_key(it) == state.selectedKey, cols))
 		end
 	end
 	return ui.node("col", {
@@ -434,7 +461,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 		elseif state.itemsError and #(state.items or {}) == 0 then
 			table.insert(main_children, with_key(list_problem_view(state.itemsError, state), "problem"))
 		else
-			table.insert(main_children, gui_feed(state))
+			table.insert(main_children, gui_feed(state, cx.cols))
 		end
 		return {
 			main = ui.col(main_children),
