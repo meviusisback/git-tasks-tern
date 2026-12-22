@@ -192,10 +192,7 @@ local function list_dock(state: any): Node
 	end
 	table.insert(status, "  ")
 	table.insert(status, ui.span(#state.repos .. " repos", "muted"))
-	if state.itemsLoading then
-		table.insert(status, "  ")
-		table.insert(status, ui.span("refreshing…", "muted"))
-	elseif state.fetchedAt then
+	if state.fetchedAt then
 		table.insert(status, "  ")
 		table.insert(status, ui.span("updated " .. os.date("%H:%M", state.fetchedAt), "muted"))
 	end
@@ -469,7 +466,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 		title = "Group by repository",
 		on = state.filter.group,
 	}))
-	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", busy = state.itemsLoading, disabled = state.itemsLoading, title = "Refresh" }))
+	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", title = "Refresh" }))
 	table.insert(controls, button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }))
 	table.insert(main_children, with_key(ui.node("row", {
 		key = "controls",
