@@ -51,6 +51,193 @@ function util.pending_open_prune(pending: any, now: number?): { { key: string, a
 	return queued
 end
 
+local function decode_codepoints(s: string): { number }
+	local cps: { number } = {}
+	local i = 1
+	local n = #s
+	while i <= n do
+		local b1 = string.byte(s, i) or 0
+		if b1 < 0x80 then
+			table.insert(cps, b1)
+			i += 1
+		elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			if b2 >= 0x80 and b2 <= 0xBF then
+				table.insert(cps, (b1 - 0xC0) * 64 + (b2 - 0x80))
+				i += 2
+			else
+				i += 1
+			end
+		elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			local b3 = string.byte(s, i + 2) or 0
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+				local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+				if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) then
+					table.insert(cps, cp)
+					i += 3
+				else
+					i += 1
+				end
+			else
+				i += 1
+			end
+		elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			local b3 = string.byte(s, i + 2) or 0
+			local b4 = string.byte(s, i + 3) or 0
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+				local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+				if cp >= 0x10000 and cp <= 0x10FFFF then
+					table.insert(cps, cp)
+					i += 4
+				else
+					i += 1
+				end
+			else
+				i += 1
+			end
+		else
+			i += 1
+		end
+	end
+	return cps
+end
+
+local function encode_codepoint(cp: number): string
+	if cp < 0x80 then
+		return string.char(cp)
+	elseif cp < 0x800 then
+		return string.char(0xC0 + cp // 64, 0x80 + cp % 64)
+	elseif cp < 0x10000 then
+		return string.char(0xE0 + cp // 4096, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
+	end
+	return string.char(0xF0 + cp // 262144, 0x80 + (cp // 4096) % 64, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
+end
+
+local function is_space_cp(cp: number): boolean
+	return cp == 32 or (cp >= 9 and cp <= 13) or cp == 0x2028 or cp == 0x2029
+end
+
+local function is_format_cp(cp: number): boolean
+	return cp == 0x00AD
+		or cp == 0x034F
+		or cp == 0x061C
+		or cp == 0x180E
+		or (cp >= 0x200B and cp <= 0x200F)
+		or (cp >= 0x202A and cp <= 0x202E)
+		or (cp >= 0x2060 and cp <= 0x206F)
+		or (cp >= 0xFE00 and cp <= 0xFE0F)
+		or cp == 0xFEFF
+		or (cp >= 0xFFF9 and cp <= 0xFFFB)
+		or (cp >= 0xFDD0 and cp <= 0xFDEF)
+		or (cp % 0x10000 == 0xFFFE)
+		or (cp % 0x10000 == 0xFFFF)
+		or (cp >= 0xE0100 and cp <= 0xE01EF)
+		or (cp >= 0x1BCA0 and cp <= 0x1BCA3)
+		or (cp >= 0x1D173 and cp <= 0x1D17A)
+		or cp == 0xE0001
+		or (cp >= 0xE0020 and cp <= 0xE007F)
+end
+
+-- Single safe display-text sanitizer: strips C0/C1/DEL controls, ANSI escape
+-- sequences, bidi controls and other format characters. Numeric `max_len`
+-- (or default 80) collapses whitespace and caps by codepoints without
+-- splitting UTF-8. Boolean `true` preserves newlines/tabs for Markdown and
+-- `false` collapses whitespace without a cap.
+function util.safe_text(text: any, opt: any?): string
+	if type(text) ~= "string" or text == "" then
+		return ""
+	end
+	local keep_newlines = false
+	local max_len: number? = 80
+	if type(opt) == "boolean" then
+		keep_newlines = opt
+		max_len = nil
+	elseif type(opt) == "number" then
+		max_len = opt
+	end
+	if max_len ~= nil and max_len <= 0 then
+		return ""
+	end
+	local cps = decode_codepoints(text)
+	local out: { number } = {}
+	local last_space = true
+	local i = 1
+	local n = #cps
+	while i <= n do
+		local cp = cps[i] or 0
+		if cp == 0x1B then
+			local nxt = cps[i + 1]
+			if nxt == 0x5B then
+				i += 2
+				while i <= n do
+					local c = cps[i] or 0
+					i += 1
+					if c >= 0x40 and c <= 0x7E then
+						break
+					end
+				end
+			elseif nxt == 0x5D then
+				i += 2
+				while i <= n do
+					local c = cps[i] or 0
+					if c == 0x07 then
+						i += 1
+						break
+					elseif c == 0x1B and cps[i + 1] == 0x5C then
+						i += 2
+						break
+					end
+					i += 1
+				end
+			elseif nxt ~= nil and nxt >= 0x40 and nxt <= 0x5F then
+				i += 2
+			else
+				i += 1
+			end
+		elseif cp == 0x7F or (cp >= 0x80 and cp <= 0x9F) then
+			i += 1
+		elseif keep_newlines and (cp == 9 or cp == 10 or cp == 13) then
+			if max_len == nil or #out < max_len then
+				table.insert(out, cp)
+			end
+			last_space = false
+			i += 1
+		elseif is_space_cp(cp) then
+			if keep_newlines then
+				if max_len == nil or #out < max_len then
+					table.insert(out, cp)
+				end
+				last_space = false
+			elseif not last_space and (max_len == nil or #out < max_len) then
+				table.insert(out, 32)
+				last_space = true
+			end
+			i += 1
+		elseif cp < 0x20 or is_format_cp(cp) then
+			i += 1
+		else
+			if max_len == nil or #out < max_len then
+				table.insert(out, cp)
+				last_space = false
+			end
+			i += 1
+		end
+	end
+	if not keep_newlines then
+		while #out > 0 and out[#out] == 32 do
+			table.remove(out)
+		end
+	end
+	local parts: { string } = {}
+	for _, cp in out do
+		table.insert(parts, encode_codepoint(cp))
+	end
+	return table.concat(parts)
+end
+
+
 function util.repo_ok(r: any): boolean
 	if type(r) ~= "string" then
 		return false
@@ -289,71 +476,6 @@ function util.neutralize_untrusted(text: string?, max: number?): string
 	return s
 end
 
--- Decodes one UTF-8 scalar at byte `i`; returns (codepoint, byte length) or
--- (nil, 1) for an invalid sequence. Range checks reject overlongs/surrogates.
-local function decode_utf8(s: string, i: number, n: number): (number?, number)
-	local b1 = string.byte(s, i)
-	if b1 < 0x80 then
-		return b1, 1
-	end
-	if b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
-		local b2 = string.byte(s, i + 1)
-		if b2 >= 0x80 and b2 <= 0xBF then
-			return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
-		end
-	elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
-		local b2 = string.byte(s, i + 1)
-		local b3 = string.byte(s, i + 2)
-		local ok2 = b2 >= 0x80 and b2 <= 0xBF
-		if b1 == 0xE0 then
-			ok2 = b2 >= 0xA0 and b2 <= 0xBF
-		elseif b1 == 0xED then
-			ok2 = b2 >= 0x80 and b2 <= 0x9F
-		end
-		if ok2 and b3 >= 0x80 and b3 <= 0xBF then
-			return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
-		end
-	elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
-		local b2 = string.byte(s, i + 1)
-		local b3 = string.byte(s, i + 2)
-		local b4 = string.byte(s, i + 3)
-		local ok2 = b2 >= 0x80 and b2 <= 0xBF
-		if b1 == 0xF0 then
-			ok2 = b2 >= 0x90 and b2 <= 0xBF
-		elseif b1 == 0xF4 then
-			ok2 = b2 >= 0x80 and b2 <= 0x8F
-		end
-		if ok2 and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
-			return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
-		end
-	end
-	return nil, 1
-end
-
-local function is_format_codepoint(cp: number): boolean
-	return cp == 0x00AD
-		or (cp >= 0x0600 and cp <= 0x0605)
-		or cp == 0x061C
-		or cp == 0x06DD
-		or cp == 0x070F
-		or (cp >= 0x0890 and cp <= 0x0891)
-		or cp == 0x08E2
-		or cp == 0x180E
-		or (cp >= 0x200B and cp <= 0x200F)
-		or (cp >= 0x202A and cp <= 0x202E)
-		or (cp >= 0x2060 and cp <= 0x2064)
-		or (cp >= 0x2066 and cp <= 0x206F)
-		or cp == 0xFEFF
-		or (cp >= 0xFFF9 and cp <= 0xFFFB)
-		or cp == 0x110BD
-		or cp == 0x110CD
-		or (cp >= 0x13430 and cp <= 0x1343F)
-		or (cp >= 0x1BCA0 and cp <= 0x1BCA3)
-		or (cp >= 0x1D173 and cp <= 0x1D17A)
-		or cp == 0xE0001
-		or (cp >= 0xE0020 and cp <= 0xE007F)
-end
-
 function util.truncate_utf8(s: string, limit: number): string
 	if limit <= 0 then
 		return ""
@@ -361,53 +483,15 @@ function util.truncate_utf8(s: string, limit: number): string
 	if #s <= limit then
 		return s
 	end
-	local i = 1
-	local last = 0
-	local n = #s
-	while i <= n do
-		local _, len = decode_utf8(s, i, n)
-		if i + len - 1 > limit then
+	local out: { string } = {}
+	local used = 0
+	for _, cp in decode_codepoints(s) do
+		local enc = encode_codepoint(cp)
+		if used + #enc > limit then
 			break
 		end
-		i += len
-		last = i - 1
-	end
-	return string.sub(s, 1, last)
-end
-
--- Strips control, bidi and other Unicode format characters from untrusted text
--- while keeping valid UTF-8 sequences intact.
-function util.safe_text(value: any, keep_newlines: boolean?): string
-	local s = tostring(value or "")
-	local out: { string } = {}
-	local n = #s
-	local i = 1
-	local last_break = false
-	while i <= n do
-		local cp, len = decode_utf8(s, i, n)
-		if cp == nil then
-			i += len
-			last_break = false
-		else
-			if cp == 9 or cp == 10 or cp == 13 then
-				if keep_newlines then
-					table.insert(out, string.sub(s, i, i + len - 1))
-					last_break = false
-				else
-					if not last_break then
-						table.insert(out, " ")
-					end
-					last_break = true
-				end
-			else
-				last_break = false
-				local control = cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)
-				if not control and not is_format_codepoint(cp) then
-					table.insert(out, string.sub(s, i, i + len - 1))
-				end
-			end
-			i += len
-		end
+		table.insert(out, enc)
+		used += #enc
 	end
 	return table.concat(out)
 end
@@ -438,7 +522,7 @@ local NAMED_ENTITIES: { [string]: string } = {
 	nbsp = " ",
 }
 
-local function encode_codepoint(cp: number): string
+local function encode_entity_char(cp: number): string
 	if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
 		return "\239\191\189"
 	end
@@ -460,14 +544,14 @@ local function decode_entities(s: string): string
 		s = string.gsub(s, "&#[xX]([0-9A-Fa-f]+);?", function(hex: string): string
 			local cp = tonumber(hex, 16)
 			if cp then
-				return encode_codepoint(cp)
+				return encode_entity_char(cp)
 			end
 			return "&#" .. hex .. ";"
 		end)
 		s = string.gsub(s, "&#([0-9]+);?", function(dec: string): string
 			local cp = tonumber(dec, 10)
 			if cp then
-				return encode_codepoint(cp)
+				return encode_entity_char(cp)
 			end
 			return "&#" .. dec .. ";"
 		end)
@@ -1302,6 +1386,7 @@ function util.filter_items(items: { any }, filter: { state: string, kind: string
 				tostring(it.repo or ""),
 				tostring(it.branch or ""),
 				tostring(it.path or ""),
+				tostring(it.displayName or ""),
 				util.labels_text(it.labels),
 			}, " ")
 			keep = string.find(string.lower(hay), q, 1, true) ~= nil

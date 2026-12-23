@@ -1,0 +1,14 @@
+# Smoke scenario: open Git Tasks, open the standalone New worktree mode,
+# exercise the fixed focus field for the starting note, and go back.
+plugins run plugin.git-tasks.open
+plugins expect "No repositories selected"
+key n
+plugins expect "New worktree"
+plugins expect "Create & open"
+plugins expect "Create only"
+key Tab
+type "hello"
+plugins expect "hello"
+key Escape
+key Escape
+plugins expect "No repositories selected"

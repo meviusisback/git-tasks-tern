@@ -13,7 +13,7 @@ trap 'rm -f "$out"' EXIT
 {
 	printf 'local PROBE_SOURCES = {\n'
 	printf '\tmodules = {\n'
-	for pair in "util:lib/util.luau" "url:lib/url.luau" "gh:lib/gh.luau" "git:lib/git.luau" "views:lib/views.luau"; do
+	for pair in "util:lib/util.luau" "url:lib/url.luau" "gh:lib/gh.luau" "git:lib/git.luau" "worktree:lib/worktree.luau" "views:lib/views.luau"; do
 		name="${pair%%:*}"
 		file="${pair#*:}"
 		printf '\t\t%s = [====================[\n' "$name"

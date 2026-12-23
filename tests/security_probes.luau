@@ -243,12 +243,26 @@ do
 		toasts = {},
 		opened = {},
 		agent_starts = {},
+		exists_paths = {},
 		handler = nil,
 	}
 	local function fake_tern_window()
 		return {
 			command = function() end,
 			bind = function() end,
+			chrome = {
+				tab_title = function() end,
+				refresh = function() end,
+			},
+			on = function() end,
+			timer = function()
+				return { cancel = function() end }
+			end,
+			fs = {
+				exists = function(path)
+					return win.exists_paths[path] == true
+				end,
+			},
 			route = {
 				link = function(fn)
 					win.handler = fn
@@ -266,7 +280,10 @@ do
 	end
 	local win_cx = {
 		settings = { get = function() return nil end },
-		session = { panes = function() return {} end },
+		session = {
+			panes = function() return {} end,
+			tabs = function() return {} end,
+		},
 		layout = {
 			focus = function() end,
 			new_tab = function(_, opts)
@@ -298,11 +315,26 @@ do
 		win.toasts = {}
 		win.opened = {}
 		win.agent_starts = {}
+		win.exists_paths = {}
+	end
+
+	local function add_win_meta(path: string)
+		win.exists_paths[path] = true
+		win.kv.worktreeMeta = win.kv.worktreeMeta or {}
+		win.kv.worktreeMeta[path] = {
+			repo = "owner/repo",
+			repoRoot = "/tmp/repo",
+			displayName = "worktree",
+			nameSource = "auto",
+			provisionalBranch = false,
+			createdAt = 1,
+		}
 	end
 
 	-- valid fresh pending -> opens idle tab and consumes entry
 	local path_ok = "/tmp/worktrees/ok"
 	reset_win()
+	add_win_meta(path_ok)
 	win.kv.pendingOpen = { [path_ok] = { prompt = "", at = os.time() } }
 	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_ok) }, win_cx)
 	eq("F2 window opens fresh pending tab", #win.opened, 1)
@@ -312,6 +344,7 @@ do
 	-- stale entry -> refused, removed, no tab
 	local path_stale = "/tmp/worktrees/stale"
 	reset_win()
+	add_win_meta(path_stale)
 	win.kv.pendingOpen = { [path_stale] = { prompt = "", at = os.time() - util.PENDING_OPEN_TTL - 5 } }
 	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_stale) }, win_cx)
 	eq("F2 window refuses expired link", #win.opened, 0)
@@ -321,6 +354,7 @@ do
 	-- legacy entry without timestamp -> refused, removed, no tab
 	local path_legacy = "/tmp/worktrees/legacy"
 	reset_win()
+	add_win_meta(path_legacy)
 	win.kv.pendingOpen = { [path_legacy] = { prompt = "" } }
 	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_legacy) }, win_cx)
 	eq("F2 window refuses legacy pending entry", #win.opened, 0)
@@ -330,13 +364,29 @@ do
 	-- crafted unqueued path -> refused
 	local path_crafted = "/tmp/worktrees/crafted"
 	reset_win()
+	add_win_meta(path_crafted)
 	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_crafted) }, win_cx)
 	eq("F2 window refuses unqueued crafted link", #win.opened, 0)
 	eq("F2 window unqueued toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link is not pending")
 
+	-- pending path unknown to disk/meta metadata is still refused (PR #2 fail-closed).
+	local path_unknown = "/tmp/worktrees/unknown"
+	reset_win()
+	win.kv.pendingOpen = { [path_unknown] = { prompt = "", at = os.time() } }
+	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_unknown) }, win_cx)
+	eq("F2 window refuses unknown worktree path", #win.opened, 0)
+	eq("F2 window unknown path toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link points to an unknown worktree path")
+
+	-- unsafe canonical path is refused before opening (PR #2 fail-closed).
+	reset_win()
+	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode("/tmp/worktrees/../evil") }, win_cx)
+	eq("F2 window refuses dotdot path", #win.opened, 0)
+	eq("F2 window unsafe path toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link has an unsafe worktree path")
+
 	-- fresh pending with prompt starts agent and consumes
 	local path_prompt = "/tmp/worktrees/prompt"
 	reset_win()
+	add_win_meta(path_prompt)
 	win.kv.pendingOpen = { [path_prompt] = { prompt = "do the task", at = os.time() } }
 	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_prompt) }, win_cx)
 	eq("F2 window starts queued agent prompt", #win.agent_starts, 1)
