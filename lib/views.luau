@@ -2,6 +2,7 @@
 
 local util = require("./util")
 local git = require("./git")
+local worktree = require("./worktree")
 
 local ui = tern.ui
 local views = {}
@@ -43,6 +44,41 @@ local function with_key(node: Node, key: string): Node
 	p.key = key
 	node.p = p
 	return node
+end
+
+local function worktree_name(item: any): string
+	local name = item and (item.displayName or (item.meta and item.meta.displayName))
+	if type(name) == "string" and name ~= "" then
+		return worktree.safe_text(name, 80)
+	end
+	local fallback = item and (item.branch or item.title)
+	if type(fallback) == "string" and fallback ~= "" then
+		return worktree.safe_text(fallback, 80)
+	end
+	return "worktree"
+end
+
+local function worktree_prompt(item: any): any
+	local meta = if type(item) == "table" then item.meta else nil
+	if type(meta) ~= "table" and type(item) == "table" and item.prNumber then
+		meta = {
+			prNumber = item.prNumber,
+			prState = item.prState,
+			cleanupDismissedKey = item.cleanupDismissedKey,
+		}
+	end
+	return worktree.cleanup_prompt(meta)
+end
+
+local function worktree_pr_badge(item: any): (string?, string?)
+	local meta = if type(item) == "table" then item.meta else nil
+	local n = tonumber((meta and meta.prNumber) or (item and item.prNumber))
+	local st = string.upper(tostring((meta and meta.prState) or (item and item.prState) or ""))
+	if not n or st == "" then
+		return nil, nil
+	end
+	local tone = if st == "OPEN" then "accent" elseif st == "MERGED" then "success" else "muted"
+	return "PR #" .. tostring(n) .. " " .. string.lower(st), tone
 end
 
 local function repo_filter_list(state: any): { string }?
@@ -97,7 +133,7 @@ local function row_node(item: any, grouped: bool?): Node
 	local label: { any } = {}
 	if item.kind == "worktree" then
 		table.insert(label, ui.span("worktree  ", "muted"))
-		table.insert(label, ui.span(tostring(item.branch or item.title or ""), "strong"))
+		table.insert(label, ui.span(worktree_name(item), "strong"))
 	else
 		local cs = util.check_summary(item)
 		if cs.tone ~= "none" then
@@ -107,16 +143,21 @@ local function row_node(item: any, grouped: bool?): Node
 		if item.isDraft then
 			table.insert(label, ui.span("draft ", "muted"))
 		end
-		table.insert(label, ui.span(tostring(item.title or "(untitled)"), "strong"))
+		local safe_title = worktree.safe_text(item.title, 300)
+		table.insert(label, ui.span(if safe_title ~= "" then safe_title else "(untitled)", "strong"))
 	end
 
 	local detail: { any } = {}
 	if item.kind == "worktree" then
-		table.insert(detail, ui.span(tostring(item.path or ""), "muted"))
+		local branch = worktree.safe_text(item.branch, 200)
+		local path = worktree.safe_text(item.path, 500)
+		local text = if branch ~= "" and branch ~= worktree_name(item) then branch .. "  " .. path else path
+		table.insert(detail, ui.span(text, "muted"))
 	else
-		local ref = if grouped then "#" .. tostring(item.number or 0) else util.item_ref(item)
-		table.insert(detail, ui.span(ref .. "  @" .. (if tostring(item.author or "") ~= "" then tostring(item.author) else "?"), "muted"))
-		local labels = util.labels_text(item.labels)
+		local ref = if grouped then "#" .. tostring(item.number or 0) else worktree.safe_text(util.item_ref(item), 300)
+		local author = worktree.safe_text(item.author, 100)
+		table.insert(detail, ui.span(ref .. "  @" .. (if author ~= "" then author else "?"), "muted"))
+		local labels = worktree.safe_text(util.labels_text(item.labels), 300)
 		if labels ~= "" then
 			table.insert(detail, ui.span("  " .. labels, "muted"))
 		end
@@ -124,7 +165,17 @@ local function row_node(item: any, grouped: bool?): Node
 
 	local value: { any }
 	if item.kind == "worktree" then
-		value = { ui.span("open", "muted") }
+		local prompt = worktree_prompt(item)
+		if prompt then
+			value = { ui.span(prompt.label, if prompt.highlight then "warning strong" else "info strong") }
+		else
+			local badge, tone = worktree_pr_badge(item)
+			if badge then
+				value = { ui.span(badge, tone) }
+			else
+				value = { ui.span("open", "muted") }
+			end
+		end
 	else
 		value = state_spans(item)
 	end
@@ -205,7 +256,7 @@ local function list_dock(state: any): Node
 	end
 	local warnings = state.itemsWarnings or {}
 	if #warnings > 0 then
-		local first = tostring(warnings[1] or "")
+		local first = worktree.safe_text(warnings[1], 300)
 		if #first > 150 then
 			first = string.sub(first, 1, 147) .. "…"
 		end
@@ -213,7 +264,7 @@ local function list_dock(state: any): Node
 		table.insert(lines, ui.text({ ui.span("! " .. first .. more, "warning") }))
 	end
 	table.insert(lines, ui.text({
-		ui.span("↑↓ move  ⏎ open  / search  r refresh  f state  t kind  w worktree  , settings", "dim"),
+		ui.span("↑↓ move  ⏎ open  / search  r refresh  n new worktree  f state  t kind  w worktree  , settings", "dim"),
 	}))
 	return ui.col({ ui.lines(lines) })
 end
@@ -249,7 +300,7 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 	local token = util.item_token(item)
 	local is_pr = item.kind == "pr"
 	local is_wt = item.kind == "worktree"
-	local full_title = tostring(if is_wt then (item.branch or item.title or "") else (item.title or "(untitled)"))
+	local full_title = if is_wt then worktree_name(item) else (if worktree.safe_text(item.title, 300) ~= "" then worktree.safe_text(item.title, 300) else "(untitled)")
 	-- The card head is one unwrapped line: fit it to the pane so the text
 	-- ends in an ellipsis instead of being clipped by the card edge.
 	local title = fit_text(full_title, math.max(12, cols - 8))
@@ -266,7 +317,16 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 	end
 	if is_wt then
 		chip_badge("worktree", "info")
-		chip_badge("open", "success")
+		local branch = worktree.safe_text(item.branch, 200)
+		if branch ~= "" and branch ~= worktree_name(item) then
+			chip_badge(branch, "neutral")
+		end
+		local pr_badge, pr_tone = worktree_pr_badge(item)
+		if pr_badge then
+			chip_badge(pr_badge, pr_tone)
+		else
+			chip_badge("open", "success")
+		end
 	else
 		local ref = util.item_ref(item)
 		if cols < 46 then
@@ -305,7 +365,7 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 		chip(shrink_text({ ui.span(age, "muted") }), utf8.len(age) or #age)
 	end
 	if is_wt then
-		local p = tostring(item.path or "")
+		local p = worktree.safe_text(item.path, 500)
 		if p ~= "" then
 			chip(shrink_text({ ui.span(p, "muted") }), utf8.len(p) or #p)
 		end
@@ -315,7 +375,10 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 			if i > 3 then
 				break
 			end
-			chip_badge(tostring(lab.name or lab), "neutral")
+			local safe_lab = worktree.safe_text(if type(lab) == "table" then (lab.name or "") else lab, 100)
+			if safe_lab ~= "" then
+				chip_badge(safe_lab, "neutral")
+			end
 		end
 		if #item.labels > 3 then
 			local more = "+" .. tostring(#item.labels - 3)
@@ -345,6 +408,17 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 		used += need
 	end
 	flush()
+	if is_wt then
+		local prompt = worktree_prompt(item)
+		if prompt then
+			local row_children: { Node } = {
+				ui.text({ ui.span(prompt.message, if prompt.highlight then "warning strong" else "info strong") }),
+				button("Clean up worktree", "wt.cleanup:" .. token, { size = "sm", variant = if prompt.highlight then "primary" else "default" }),
+				button("Keep", "wt.keep:" .. token, { size = "sm" }),
+			}
+			table.insert(children, with_key(ui.node("row", { gap = "xs", align = "center" }, row_children), "wtprompt"))
+		end
+	end
 
 	local card = with_key(ui.card({ ui.span(title, "strong") }, children, {
 		icon = if is_pr then "merge" elseif is_wt then "branch" else "inbox",
@@ -393,6 +467,45 @@ local function gui_feed(state: any, cols: number): Node
 	}, cards)
 end
 
+local function worktree_action_bar(item: any): Node?
+	if not item or item.kind ~= "worktree" then
+		return nil
+	end
+	local token = util.item_token(item)
+	local meta = if type(item.meta) == "table" then item.meta else {}
+	local prompt = worktree_prompt(item)
+	local children: { Node } = {}
+	if prompt then
+		table.insert(children, ui.text({ ui.span(prompt.message, if prompt.highlight then "warning strong" else "info strong") }))
+		table.insert(children, ui.row({
+			button("Clean up worktree", "wt.cleanup:" .. token, { size = "sm", variant = if prompt.highlight then "primary" else "default" }),
+			button("Keep", "wt.keep:" .. token, { size = "sm" }),
+		}))
+	end
+	local actions: { Node } = {
+		button("Rename", "wt.rename:" .. token, { size = "sm" }),
+	}
+	if meta.nameSource == "manual" or item.nameSource == "manual" then
+		table.insert(actions, button("Reset to auto", "wt.resetName:" .. token, { size = "sm" }))
+	end
+	if not prompt then
+		table.insert(actions, button("Clean up worktree", "wt.cleanup:" .. token, { size = "sm" }))
+	end
+	table.insert(children, ui.row(actions))
+	local head: { any } = {
+		ui.span("Selected worktree: ", "muted"),
+		ui.span(worktree_name(item), "strong"),
+	}
+	local branch = worktree.safe_text(item.branch, 200)
+	if branch ~= "" and branch ~= worktree_name(item) then
+		table.insert(head, ui.span("  " .. branch, "muted"))
+	end
+	return with_key(ui.card(head, children, {
+		icon = "branch",
+		tone = if prompt and prompt.highlight then "warning" else nil,
+	}), "wtactions")
+end
+
 function views.list(state: any, cx: BlockCx): BlockView
 	if #state.repos == 0 then
 		local children: { Node } = {
@@ -400,6 +513,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 			ui.row({
 				button("Choose repositories", "openSettings", { variant = "primary", size = "sm", icon = "folder" }),
 				button("Pick from GitHub", "openPicker", { size = "sm", icon = "search" }),
+				button("+ New worktree", "newWorktree", { size = "sm", icon = "branch" }),
 			}),
 		}
 		return {
@@ -441,7 +555,8 @@ function views.list(state: any, cx: BlockCx): BlockView
 			{ value = "", label = "All repos", detail = tostring(#state.repos) .. " repos" },
 		}
 		for _, repo in state.repos do
-			table.insert(repo_options, { value = repo, label = repo })
+			local safe_repo = worktree.safe_text(repo, 200)
+			table.insert(repo_options, { value = safe_repo, label = safe_repo })
 		end
 		table.insert(controls, with_key(ui.node("select", {
 			variant = "field",
@@ -466,13 +581,31 @@ function views.list(state: any, cx: BlockCx): BlockView
 		title = "Group by repository",
 		on = state.filter.group,
 	}))
-	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", title = "Refresh" }))
+	table.insert(controls, button("+ New worktree", "newWorktree", {
+		size = "sm",
+		icon = "branch",
+		variant = if state.filter.kind == "worktree" then "primary" else "default",
+		keys = { "n" },
+		title = "Create a new git worktree",
+	}))
+	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", title = "Refresh", keys = { "r" } }))
 	table.insert(controls, button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }))
 	table.insert(main_children, with_key(ui.node("row", {
 		key = "controls",
 		gap = "xs",
 		align = "center",
 	}, controls), "controls"))
+
+	local visible_now = views.visible(state)
+	for _, it in visible_now do
+		if it.kind == "worktree" and util.item_key(it) == state.selectedKey then
+			local bar = worktree_action_bar(it)
+			if bar then
+				table.insert(main_children, bar)
+			end
+			break
+		end
+	end
 
 	if state.look == "gui" then
 		table.insert(main_children, 1, gui_header(state))
@@ -586,17 +719,26 @@ local function string_list(list: any, empty_text: string): string
 	if type(list) ~= "table" or #list == 0 then
 		return empty_text
 	end
-	return table.concat(list, ", ")
+	local parts: { string } = {}
+	for _, v in list do
+		local t = worktree.safe_text(v, 120)
+		if t ~= "" then
+			table.insert(parts, t)
+		end
+	end
+	return if #parts > 0 then table.concat(parts, ", ") else empty_text
 end
 
 local function detail_header(state: any, item: any): Node
 	local detail = state.detail
-	local title = if type(detail) == "table" and detail.title and detail.title ~= "" then detail.title else item.title
+	local raw_title = if type(detail) == "table" and type(detail.title) == "string" and detail.title ~= "" then detail.title else item.title
+	local title = worktree.safe_text(raw_title, 300)
 	local is_draft = item.isDraft or (type(detail) == "table" and detail.isDraft)
-	local state_label = if is_draft then "draft" else string.lower(tostring((if type(detail) == "table" and detail.state and detail.state ~= "" then detail.state else item.state) or ""))
+	local raw_state = if type(detail) == "table" and type(detail.state) == "string" and detail.state ~= "" then detail.state else item.state
+	local state_label = if is_draft then "draft" else string.lower(worktree.safe_text(raw_state, 20))
 	local state_tone = if is_draft then "muted" elseif string.upper(state_label) == "OPEN" then "accent" elseif string.upper(state_label) == "MERGED" then "info" else "muted"
 	local kind_label = if item.kind == "pr" then "Pull request" else "Issue"
-	local ref = util.item_ref(item)
+	local ref = worktree.safe_text(util.item_ref(item), 300)
 
 	local head_spans: { any } = {
 		ui.span(kind_label, "muted"),
@@ -659,7 +801,7 @@ local function detail_header(state: any, item: any): Node
 		table.insert(action_rows, ui.row(row_two))
 	end
 	local children: { Node } = {
-		with_key(ui.text({ ui.span(tostring(title or ""), "strong") }), "title"),
+		with_key(ui.text({ ui.span(if title ~= "" then title else "(untitled)", "strong") }), "title"),
 	}
 	for _, n in action_rows do
 		table.insert(children, n)
@@ -668,7 +810,7 @@ local function detail_header(state: any, item: any): Node
 		table.insert(children, ui.text({ ui.span("Working…", "muted") }))
 	end
 	if state.err and state.err ~= "" then
-		table.insert(children, with_key(ui.text({ ui.span(tostring(state.err), "error") }), "err"))
+		table.insert(children, with_key(ui.text({ ui.span(worktree.safe_text(state.err, 500), "error") }), "err"))
 	end
 	return ui.card(head_spans, children, { icon = if item.kind == "pr" then "merge" else "inbox" })
 end
@@ -679,25 +821,32 @@ local function detail_info(state: any, item: any): Node
 	local author = if detail.author and detail.author ~= "" then detail.author else item.author
 	local created = if detail.createdAt and detail.createdAt ~= "" then detail.createdAt else item.createdAt
 	local updated = if detail.updatedAt and detail.updatedAt ~= "" then detail.updatedAt else item.updatedAt
+	local safe_repo = worktree.safe_text(item.repo, 200)
+	local safe_author = worktree.safe_text(author, 100)
+	local safe_created = worktree.safe_text(created, 40)
+	local safe_updated = worktree.safe_text(updated, 40)
 	local kv: { any } = {
-		{ { "Repository" }, { ui.span(item.repo) } },
+		{ { "Repository" }, { ui.span(if safe_repo ~= "" then safe_repo else "—") } },
 		{ { "Type" }, { ui.span(if item.kind == "pr" then "Pull request" else "Issue") } },
-		{ { "Author" }, { ui.span(tostring(author or "—")) } },
-		{ { "Created" }, { ui.span(tostring(created or "—")) } },
-		{ { "Updated" }, { ui.span(tostring(updated or "—")) } },
+		{ { "Author" }, { ui.span(if safe_author ~= "" then safe_author else "—") } },
+		{ { "Created" }, { ui.span(if safe_created ~= "" then safe_created else "—") } },
+		{ { "Updated" }, { ui.span(if safe_updated ~= "" then safe_updated else "—") } },
 	}
-	if (detail.headRefName and detail.headRefName ~= "") or (detail.baseRefName and detail.baseRefName ~= "") then
+	local safe_head = worktree.safe_text(detail.headRefName, 200)
+	local safe_base = worktree.safe_text(detail.baseRefName, 200)
+	if safe_head ~= "" or safe_base ~= "" then
 		local branch = ""
-		if detail.headRefName and detail.headRefName ~= "" then
-			branch = detail.headRefName
+		if safe_head ~= "" then
+			branch = safe_head
 		end
-		if detail.baseRefName and detail.baseRefName ~= "" then
-			branch = (if branch ~= "" then branch .. " → " else "") .. detail.baseRefName
+		if safe_base ~= "" then
+			branch = (if branch ~= "" then branch .. " → " else "") .. safe_base
 		end
 		table.insert(kv, { { "Branch" }, { ui.span(branch) } })
 	end
-	if detail.mergeable and detail.mergeable ~= "" and detail.mergeable ~= "UNKNOWN" then
-		table.insert(kv, { { "Mergeable" }, { ui.span(string.lower(detail.mergeable)) } })
+	local safe_mergeable = worktree.safe_text(detail.mergeable, 20)
+	if safe_mergeable ~= "" and string.upper(safe_mergeable) ~= "UNKNOWN" then
+		table.insert(kv, { { "Mergeable" }, { ui.span(string.lower(safe_mergeable)) } })
 	end
 	table.insert(kv, { { "Labels" }, { ui.span(string_list(labels, "None"), if #labels == 0 then "muted" else "strong") } })
 	table.insert(kv, { { "Assignees" }, { ui.span(string_list(detail.assignees, "No one assigned"), if type(detail.assignees) ~= "table" or #detail.assignees == 0 then "muted" else "strong") } })
@@ -708,16 +857,20 @@ local function detail_info(state: any, item: any): Node
 	if #labels > 0 then
 		local badges: { Node } = {}
 		for _, l in labels do
-			table.insert(badges, ui.badge(tostring(l), "neutral"))
+			local safe_l = worktree.safe_text(l, 100)
+			if safe_l ~= "" then
+				table.insert(badges, ui.badge(safe_l, "neutral"))
+			end
 		end
 		table.insert(children, ui.row(badges))
 	end
 	if #checks > 0 then
 		local badges: { Node } = {}
 		for _, c in checks do
-			local conclusion = string.upper(tostring(c.conclusion or c.state or c.status or "pending"))
+			local conclusion = string.upper(worktree.safe_text(c.conclusion or c.state or c.status or "pending", 40))
 			local tone = if conclusion == "SUCCESS" or conclusion == "NEUTRAL" or conclusion == "SKIPPED" then "success" elseif conclusion == "FAILURE" or conclusion == "ERROR" or conclusion == "TIMED_OUT" then "error" else "pending"
-			table.insert(badges, ui.badge(tostring(c.name or "check") .. " · " .. string.lower(conclusion), tone))
+			local cname = worktree.safe_text(c.name or "check", 100)
+			table.insert(badges, ui.badge((if cname ~= "" then cname else "check") .. " · " .. string.lower(conclusion), tone))
 		end
 		table.insert(children, ui.text({ ui.span("Checks", "muted strong") }))
 		table.insert(children, ui.row(badges))
@@ -757,8 +910,9 @@ local function detail_checkout(state: any, item: any): Node?
 	if type(path) ~= "string" then
 		return nil
 	end
+	local safe_path = worktree.safe_text(path, 500)
 	local children: { Node } = {
-		ui.text({ ui.span("Worktree: ", "muted"), ui.span(path, "muted") }),
+		ui.text({ ui.span("Worktree: ", "muted"), ui.span(safe_path, "muted") }),
 	}
 	if state.detailCheckoutLoading or state.detailCheckout == nil then
 		table.insert(children, ui.text({ ui.span("Checking checkout…", "muted") }))
@@ -771,7 +925,7 @@ local function detail_checkout(state: any, item: any): Node?
 			local info: { any } = {
 				ui.text({
 					ui.span("Branch: ", "muted"),
-					ui.span(if st.branch ~= "" then st.branch else "detached", "strong"),
+					ui.span(if st.branch ~= "" then worktree.safe_text(st.branch, 200) else "detached", "strong"),
 					if st.dirty then ui.span("  dirty", "warning") else ui.span("  clean", "success"),
 					if st.ahead > 0 then ui.span("  ↑" .. tostring(st.ahead), "muted") else "",
 					if st.behind > 0 then ui.span("  ↓" .. tostring(st.behind), "muted") else "",
@@ -779,7 +933,7 @@ local function detail_checkout(state: any, item: any): Node?
 			}
 			if st.base and st.base ~= "" then
 				table.insert(info, ui.text({
-					ui.span("Changes vs " .. tostring(st.base) .. ": ", "muted"),
+					ui.span("Changes vs " .. worktree.safe_text(st.base, 200) .. ": ", "muted"),
 					ui.span("+" .. tostring(st.adds or 0), "ins"),
 					" ",
 					ui.span("-" .. tostring(st.dels or 0), "del"),
@@ -810,7 +964,7 @@ local function detail_description(state: any): Node
 	if state.detailLoading and state.detail == nil then
 		table.insert(children, ui.text({ ui.span("Loading…", "muted") }))
 	elseif state.detailError and state.detailError ~= "" then
-		table.insert(children, ui.text({ ui.span("Detail failed: " .. tostring(state.detailError), "error") }))
+		table.insert(children, ui.text({ ui.span("Detail failed: " .. worktree.safe_text(state.detailError, 500), "error") }))
 		table.insert(children, ui.row({ button("Retry", "detail.reload", { size = "sm", icon = "repeat" }) }))
 	else
 		local body = tostring(detail.body or "")
@@ -831,11 +985,25 @@ local function detail_comments(state: any): Node?
 	end
 	local children: { Node } = {}
 	for i, c in comments do
-		local head = "@" .. tostring(c.author or "unknown") .. " · " .. tostring(c.createdAt or "")
+		local head = "@" .. (if worktree.safe_text(c.author, 100) ~= "" then worktree.safe_text(c.author, 100) else "unknown") .. " · " .. worktree.safe_text(c.createdAt, 40)
 		local card_children: { Node } = { ui.md(tostring(c.body or ""), { run = false }) }
 		table.insert(children, with_key(ui.card({ ui.span(head, "muted") }, card_children), "c" .. tostring(i)))
 	end
 	return ui.card({ ui.span("Comments (" .. tostring(#comments) .. ")", "strong") }, children, { icon = "message" })
+end
+
+local function detail_cleanup_prompt(state: any): Node?
+	local prompt = worktree.cleanup_prompt(state.detailWorktreeMeta)
+	if not prompt then
+		return nil
+	end
+	return ui.card({ ui.span("Worktree cleanup", "strong") }, {
+		ui.text({ ui.span(prompt.message, if prompt.highlight then "warning strong" else "info strong") }),
+		ui.row({
+			button("Clean up worktree", "detail.cleanupWorktree", { size = "sm", variant = "primary" }),
+			button("Keep", "detail.keepWorktree", { size = "sm" }),
+		}),
+	}, { icon = "branch", tone = prompt.tone })
 end
 
 function views.detail(state: any, _cx: BlockCx): BlockView
@@ -847,6 +1015,10 @@ function views.detail(state: any, _cx: BlockCx): BlockView
 		detail_header(state, item),
 		detail_info(state, item),
 	}
+	local cleanup_prompt = detail_cleanup_prompt(state)
+	if cleanup_prompt then
+		table.insert(main_children, cleanup_prompt)
+	end
 	local merge = detail_merge(state, item)
 	if merge then
 		table.insert(main_children, merge)
@@ -940,7 +1112,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 		table.insert(main_children, with_key(ui.text({ ui.span("Saved.", "success") }), "saved"))
 	end
 	if state.err and state.err ~= "" then
-		table.insert(main_children, with_key(ui.text({ ui.span(tostring(state.err), "error") }), "err"))
+		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.err, 500), "error") }), "err"))
 	end
 	return {
 		main = ui.col(main_children),
@@ -951,7 +1123,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 end
 
 local function picker_row(state: any, r: any): Node
-	local repo = tostring(r.repo)
+	local repo = worktree.safe_text(r.repo, 200)
 	local selected = false
 	for _, existing in state.repos do
 		if existing == repo then
@@ -982,7 +1154,7 @@ function views.picker_visible(state: any): { any }
 	local out: { any } = {}
 	local q = string.lower(util.trim(state.pickerQuery))
 	for _, r in (state.pickerRepos or {}) do
-		if q == "" or string.find(string.lower(tostring(r.repo)), q, 1, true) ~= nil then
+		if q == "" or string.find(string.lower(worktree.safe_text(r.repo, 200)), q, 1, true) ~= nil then
 			table.insert(out, r)
 		end
 	end
@@ -1008,7 +1180,7 @@ function views.picker(state: any, cx: BlockCx): BlockView
 		table.insert(main_children, with_key(ui.progress(nil, "Loading repositories from GitHub…"), "loading"))
 	elseif state.pickerError and state.pickerError ~= "" then
 		table.insert(main_children, ui.card({ ui.span("Could not list repositories", "strong") }, {
-			ui.text({ ui.span(tostring(state.pickerError), "error") }),
+			ui.text({ ui.span(worktree.safe_text(state.pickerError, 500), "error") }),
 			ui.row({ button("Retry", "picker.refresh", { variant = "primary", size = "sm", icon = "repeat" }) }),
 		}, { tone = "error" }))
 	else
@@ -1060,7 +1232,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			ui.span(heading, "strong"),
 			ui.span(util.item_ref(item), "accent strong"),
 		}), "title"),
-		with_key(ui.text({ ui.span(tostring(item.title or ""), "muted") }), "subtitle"),
+		with_key(ui.text({ ui.span(worktree.safe_text(item.title, 300), "muted") }), "subtitle"),
 	}
 
 	if state.setupScanning then
@@ -1106,7 +1278,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		local existing_branch = state.setupExistingBranch or state.setupBranch
 		table.insert(main_children, ui.card({ ui.span("Existing worktree", "strong") }, {
 			ui.text({ ui.span(tostring(state.setupExisting), "muted") }),
-			ui.text({ ui.span("Branch: " .. tostring(existing_branch), "muted") }),
+			ui.text({ ui.span("Branch: " .. worktree.safe_text(existing_branch, 200), "muted") }),
 			ui.row({
 				button(if state.setupReview then "Use existing worktree for PR review" else "Open existing worktree", "setup.openExisting", { variant = "primary", size = "sm", icon = "branch" }),
 				button("Create another worktree", "setup.fresh", { size = "sm", disabled = state.setupBusy }),
@@ -1131,7 +1303,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		}), "create_row"))
 	else
 		table.insert(main_children, with_key(ui.text({
-			ui.span("No local clone of " .. tostring(item.repo) .. ". Clone into:", "muted"),
+			ui.span("No local clone of " .. worktree.safe_text(item.repo, 200) .. ". Clone into:", "muted"),
 		}), "no_clone"))
 		table.insert(main_children, with_key(ui.text({ ui.span("Target folder (or path of an existing clone)", "muted strong") }), "lbl_target"))
 		table.insert(main_children, ui.node("input", {
@@ -1156,7 +1328,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 	}))
 
 	if state.setupError and state.setupError ~= "" then
-		table.insert(main_children, with_key(ui.text({ ui.span(tostring(state.setupError), "error") }), "err"))
+		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.setupError, 500), "error") }), "err"))
 	end
 
 	return {
@@ -1164,6 +1336,287 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		dock = ui.col({
 			ui.text({ ui.span("Tab next field  Enter primary action  Esc back", "dim") }),
 		}),
+	}
+end
+
+function views.new_worktree(state: any, _cx: BlockCx): BlockView
+	local main_children: { Node } = {
+		with_key(ui.text({ ui.span("New worktree", "strong") }), "title"),
+	}
+	if state.nwLoading then
+		table.insert(main_children, with_key(ui.progress(nil, "Scanning local clones…"), "loading"))
+		table.insert(main_children, ui.node("row", { key = "nav" }, {
+			button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left" }),
+		}))
+		return {
+			main = ui.col(main_children),
+			dock = ui.col({ ui.text({ ui.span("Esc back", "dim") }) }),
+		}
+	end
+	if state.nwError and state.nwError ~= "" then
+		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.nwError, 500), "error") }), "err"))
+	end
+	local entries = state.nwEntries or {}
+	if #entries == 0 then
+		table.insert(main_children, ui.md("No local clones found under your clone folders. Pick repositories or change clone folders in Settings."))
+		table.insert(main_children, ui.row({
+			button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left" }),
+			button("Settings", "openSettings", { size = "sm", icon = "sliders" }),
+		}))
+		return {
+			main = ui.col(main_children),
+			dock = ui.col({ ui.text({ ui.span("Esc back", "dim") }) }),
+		}
+	end
+	local repo_options: { any } = {}
+	local selected_entry: any = nil
+	for _, e in entries do
+		local safe_repo = worktree.safe_text(e.repo, 200)
+		local detail = if e.root and not e.missing then worktree.safe_text(e.root, 500) else "not cloned locally"
+		table.insert(repo_options, {
+			value = e.repo,
+			label = if e.missing then safe_repo .. " (not cloned)" else safe_repo,
+			detail = detail,
+		})
+		if e.repo == state.nwRepo then
+			selected_entry = e
+		end
+	end
+	table.insert(main_children, with_key(ui.text({ ui.span("Repository", "muted strong") }), "lbl_nwRepo"))
+	table.insert(main_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		aria = "Repository",
+		value = state.nwRepo,
+		options = repo_options,
+		placeholder = "Choose a repository",
+		disabled = state.nwCloning or state.nwBusy,
+	}), "nwRepo"))
+
+	if selected_entry then
+		if selected_entry.missing then
+			local root = if state.cloneRoots[1] then state.cloneRoots[1] else util.DEFAULT_CLONE_ROOTS[1]
+			local safe_repo = worktree.safe_text(selected_entry.repo, 200)
+			local repo_name = string.match(safe_repo, "^[^/]+/(.+)$") or safe_repo
+			table.insert(main_children, with_key(ui.text({
+				ui.span("Not cloned locally. Clone it into " .. worktree.safe_text(root, 500) .. "/" .. repo_name .. " first.", "warning"),
+			}), "nw_missing"))
+			table.insert(main_children, ui.row({
+				button(if state.nwCloning then "Cloning…" else "Clone first", "newWorktree.cloneFirst", {
+					size = "sm",
+					icon = "download",
+					variant = "primary",
+					busy = state.nwCloning,
+					disabled = state.nwCloning or state.nwBusy,
+				}),
+			}))
+		else
+			table.insert(main_children, with_key(ui.text({
+				ui.span("Local clone: ", "muted"),
+				ui.span(worktree.safe_text(selected_entry.root, 500), "muted"),
+			}), "nw_path"))
+		end
+	end
+
+	table.insert(main_children, with_key(ui.text({ ui.span("Base branch", "muted strong") }), "lbl_nwBase"))
+	if state.nwBaseLoading then
+		table.insert(main_children, with_key(ui.text({ ui.span("Loading branches…", "muted") }), "nw_baseloading"))
+	elseif state.nwBaseError and state.nwBaseError ~= "" then
+		table.insert(main_children, with_key(ui.text({ ui.span(tostring(state.nwBaseError), "warning") }), "nw_baseerr"))
+	end
+	local base_options: { any } = {}
+	for _, ref in (state.nwBaseRefs or {}) do
+		table.insert(base_options, { value = ref, label = ref })
+	end
+	local missing_local = selected_entry ~= nil and selected_entry.missing == true
+	table.insert(main_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		aria = "Base branch",
+		value = state.nwBase or "",
+		options = base_options,
+		placeholder = if state.nwBaseLoading then "Loading…" else "Choose a base branch",
+		disabled = state.nwBaseLoading or state.nwBusy or missing_local,
+	}), "nwBase"))
+
+	table.insert(main_children, with_key(ui.text({ ui.span("Starting label / note (optional)", "muted strong") }), "lbl_nwNote"))
+	table.insert(main_children, ui.node("input", {
+		key = "nwNote",
+		text = state.nwNote or "",
+		placeholder = "What are you working on? (optional)",
+		icon = "file",
+	}))
+
+	if selected_entry and not selected_entry.missing then
+		table.insert(main_children, with_key(ui.text({
+			ui.span("Worktree folder: ", "muted"),
+			ui.span(worktree.safe_text(selected_entry.root, 500) .. "/.worktrees/<short-id>", "mono"),
+		}), "nw_where"))
+		local can_create = not state.nwBusy and not state.nwBaseLoading and (state.nwBase or "") ~= ""
+		table.insert(main_children, with_key(ui.row({
+			button("Create & open", "newWorktree.createOpen", {
+				variant = "primary",
+				size = "sm",
+				icon = "branch",
+				busy = state.nwBusy,
+				disabled = not can_create,
+			}),
+			button("Create only", "newWorktree.createOnly", {
+				size = "sm",
+				icon = "branch",
+				disabled = not can_create,
+			}),
+		}), "nw_actions"))
+	end
+	table.insert(main_children, ui.node("row", { key = "nav" }, {
+		button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left", disabled = state.nwBusy or state.nwCloning }),
+	}))
+
+	return {
+		main = ui.col(main_children),
+		dock = ui.col({
+			ui.text({ ui.span("Tab next field  Enter primary action  Esc back", "dim") }),
+		}),
+	}
+end
+
+function views.rename_worktree(state: any, _cx: BlockCx): BlockView
+	local main_children: { Node } = {
+		with_key(ui.text({ ui.span("Rename worktree", "strong") }), "title"),
+		with_key(ui.text({ ui.span(worktree.safe_text(state.renamePath, 500), "muted") }), "path"),
+		with_key(ui.text({ ui.span("Display name", "muted strong") }), "lbl_rename"),
+		ui.node("input", {
+			key = "renameText",
+			text = state.renameText or "",
+			placeholder = "Worktree name",
+			icon = "file",
+		}),
+	}
+	if state.renameError and state.renameError ~= "" then
+		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.renameError, 500), "error") }), "err"))
+	end
+	table.insert(main_children, ui.node("row", { key = "actions" }, {
+		button("Save", "wt.renameSave", { variant = "primary", size = "sm", icon = "save" }),
+		button("Reset to auto", "wt.renameReset", { size = "sm" }),
+		button("Cancel", "wt.renameCancel", { size = "sm", icon = "arrow-left" }),
+	}))
+	return {
+		main = ui.col(main_children),
+		dock = ui.col({ ui.text({ ui.span("Enter save  Tab focus  Esc cancel", "dim") }) }),
+	}
+end
+
+function views.cleanup(state: any, _cx: BlockCx): BlockView
+	local meta = if type(state.cleanupMeta) == "table" then state.cleanupMeta else {}
+	local display = if type(meta.displayName) == "string" and meta.displayName ~= "" then worktree.safe_text(meta.displayName, 80) else worktree.safe_text(state.cleanupPath, 500)
+	local main_children: { Node } = {
+		with_key(ui.text({
+			ui.span("Clean up worktree", "strong"),
+			ui.span("  " .. display, "accent"),
+		}), "title"),
+		with_key(ui.text({ ui.span("Path: ", "muted"), ui.span(worktree.safe_text(state.cleanupPath, 500), "muted") }), "path"),
+		with_key(ui.text({
+			ui.span("Branch: ", "muted"),
+			ui.span(worktree.safe_text(state.cleanupBranch, 200), if state.cleanupBranch and state.cleanupBranch ~= "" then "strong" else "muted"),
+		}), "branch"),
+	}
+	if state.cleanupLoading then
+		table.insert(main_children, with_key(ui.progress(nil, "Checking worktree…"), "loading"))
+		table.insert(main_children, ui.node("row", { key = "actions" }, {
+			button("Cancel", "cleanup.cancel", { size = "sm", icon = "arrow-left" }),
+		}))
+		return {
+			main = ui.col(main_children),
+			dock = ui.col({ ui.text({ ui.span("Esc cancel", "dim") }) }),
+		}
+	end
+	if state.cleanupError and state.cleanupError ~= "" then
+		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.cleanupError, 500), "error") }), "err"))
+	end
+	local inspect_error = state.cleanupInspectError and state.cleanupInspectError ~= ""
+	if inspect_error then
+		table.insert(main_children, with_key(ui.text({ ui.span("Pre-flight failed: " .. worktree.safe_text(state.cleanupInspectError, 500), "warning") }), "inspect_err"))
+	end
+	local pre = worktree.cleanup_preflight(state.cleanupDirtyCount, state.cleanupUnpushedCount)
+	local dirty_text = if pre.known then tostring(pre.dirty) else "unknown"
+	local unpushed_text = if pre.known then tostring(pre.unpushed) else "unknown"
+	local dirty_tone = if not pre.known or pre.dirty > 0 then "warning strong" else "success"
+	local unpushed_tone = if not pre.known or pre.unpushed > 0 then "warning strong" else "success"
+	local kv: { any } = {
+		{ { "Dirty / untracked files" }, { ui.span(dirty_text, dirty_tone) } },
+		{ { "Unpushed commits" }, { ui.span(unpushed_text, unpushed_tone) } },
+	}
+	if state.cleanupUpstream and state.cleanupUpstream ~= "" then
+		table.insert(kv, { { "Upstream" }, { ui.span(worktree.safe_text(state.cleanupUpstream, 200), "muted") } })
+	elseif state.cleanupBase and state.cleanupBase ~= "" then
+		table.insert(kv, { { "Compared to" }, { ui.span(worktree.safe_text(state.cleanupBase, 200), "muted") } })
+	end
+	table.insert(main_children, ui.kv(kv))
+
+	local active_count = state.cleanupActiveCount or 0
+	if active_count > 0 then
+		local titles = table.concat(state.cleanupActiveTitles or {}, ", ")
+		local lines: { Node } = {
+			ui.text({ ui.span(tostring(active_count) .. " live pane(s) use this worktree" .. (if titles ~= "" then ": " .. titles else ""), "warning") }),
+			ui.text({ ui.span("Close these panes before deleting the worktree.", "muted") }),
+		}
+		table.insert(main_children, with_key(ui.card({ ui.span("Active panes warning", "warning strong") }, lines, { tone = "warning" }), "active_warn"))
+	end
+
+	local branch_name = worktree.safe_text(state.cleanupBranch, 200)
+	if branch_name ~= "" then
+		table.insert(main_children, ui.node("switch", {
+			key = "cleanupDeleteBranch",
+			variant = "compact",
+			label = "Also delete local branch " .. branch_name,
+			on = state.cleanupDeleteBranch == true,
+			disabled = state.cleanupBusy or inspect_error,
+		}))
+		if state.cleanupDeleteBranch == true and pre.known and pre.unpushed > 0 then
+			local unpushed_n = tostring(pre.unpushed)
+			table.insert(main_children, ui.node("switch", {
+				key = "cleanupForceBranch",
+				variant = "compact",
+				label = "Force delete local branch " .. branch_name .. " (discards " .. unpushed_n .. " unpushed commit(s))",
+				on = state.cleanupForceBranchDelete == true,
+				disabled = state.cleanupBusy,
+			}))
+			if state.cleanupForceBranchDelete ~= true then
+				table.insert(main_children, with_key(ui.text({
+					ui.span("Local branch will be kept unless force branch deletion is enabled.", "muted"),
+				}), "branch_keep_note"))
+			end
+		end
+	end
+
+	local blocked = inspect_error or not pre.known or active_count > 0
+	local actions: { Node } = {}
+	if blocked then
+		local reason = if active_count > 0
+			then "Close live panes using this worktree first"
+			else "Pre-flight check did not complete"
+		table.insert(actions, ui.button("Delete worktree", { size = "sm", variant = "danger", disabled = reason }))
+	elseif pre.needs_force then
+		table.insert(actions, ui.button("Delete worktree", { size = "sm", variant = "danger", disabled = "Worktree has local changes; use Force delete" }))
+		table.insert(actions, button("Force delete (discard local changes)", "cleanup.force", {
+			size = "sm",
+			variant = "danger",
+			disabled = state.cleanupBusy,
+		}))
+	else
+		table.insert(actions, button("Delete worktree", "cleanup.delete", {
+			size = "sm",
+			variant = "danger",
+			busy = state.cleanupBusy,
+			disabled = state.cleanupBusy,
+		}))
+	end
+	table.insert(actions, button("Cancel", "cleanup.cancel", { size = "sm", disabled = state.cleanupBusy }))
+	table.insert(main_children, ui.node("row", { key = "actions" }, actions))
+
+	return {
+		main = ui.col(main_children),
+		dock = ui.col({ ui.text({ ui.span("Esc cancel  Toggle branch deletion before deleting", "dim") }) }),
 	}
 end
 
@@ -1176,6 +1629,12 @@ function views.render(state: any, cx: BlockCx): BlockView
 		return views.picker(state, cx)
 	elseif state.mode == "setup" then
 		return views.setup(state, cx)
+	elseif state.mode == "newWorktree" then
+		return views.new_worktree(state, cx)
+	elseif state.mode == "renameWorktree" then
+		return views.rename_worktree(state, cx)
+	elseif state.mode == "cleanup" then
+		return views.cleanup(state, cx)
 	end
 	return views.list(state, cx)
 end

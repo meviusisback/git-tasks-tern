@@ -7,6 +7,7 @@ local util = require("./lib/util")
 local url = require("./lib/url")
 local gh = require("./lib/gh")
 local git = require("./lib/git")
+local worktree = require("./lib/worktree")
 local views = require("./lib/views")
 
 type State = { [string]: any }
@@ -25,6 +26,8 @@ local FIELD_IDS: { [string]: string } = {
 	setupSkill = "main.skill",
 	setupTarget = "main.target",
 	pickerQuery = "main.pquery",
+	newWorktreeNote = "main.nwNote",
+	renameText = "main.renameText",
 }
 
 local ID_FIELDS: { [string]: string } = {}
@@ -48,6 +51,11 @@ local function retire(state: State)
 	state.detailGen += 1
 	state.setupGen += 1
 	state.pickerGen += 1
+	state.nwScanGen += 1
+	state.nwBaseGen += 1
+	state.wtCreateGen += 1
+	state.wtMetaGen += 1
+	state.cleanupGen += 1
 end
 
 local function alive(state: State): boolean
@@ -243,6 +251,10 @@ local function update_field_after_change(state: State, field: string)
 		state.settingsSaved = false
 	elseif field == "setupBranch" or field == "setupSkill" or field == "setupTarget" then
 		state.setupError = nil
+	elseif field == "newWorktreeNote" then
+		state.nwError = nil
+	elseif field == "renameText" then
+		state.renameError = nil
 	end
 end
 
@@ -265,6 +277,10 @@ local function get_field_text(state: State, field: string): string
 		return state.setupTarget
 	elseif field == "pickerQuery" then
 		return state.pickerQuery
+	elseif field == "newWorktreeNote" then
+		return state.nwNote or ""
+	elseif field == "renameText" then
+		return state.renameText or ""
 	end
 	return ""
 end
@@ -288,6 +304,10 @@ local function set_field_text(state: State, field: string, value: string)
 		state.setupTarget = value
 	elseif field == "pickerQuery" then
 		state.pickerQuery = value
+	elseif field == "newWorktreeNote" then
+		state.nwNote = value
+	elseif field == "renameText" then
+		state.renameText = value
 	end
 end
 
@@ -334,6 +354,8 @@ local function max_len_for(field: string): number
 		return 64
 	elseif field == "setupTarget" then
 		return 400
+	elseif field == "newWorktreeNote" or field == "renameText" then
+		return 120
 	end
 	return 4096
 end
@@ -343,6 +365,157 @@ local function body_for(state: State, item: any): string?
 		return state.detail.body
 	end
 	return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Worktree metadata attachment and background PR/name refresh
+-- ---------------------------------------------------------------------------
+
+local function attach_meta_to_item(item: any, meta: any)
+	if not item or not meta then
+		return
+	end
+	item.meta = meta
+	item.displayName = meta.displayName
+	item.prNumber = meta.prNumber
+	item.prUrl = meta.prUrl
+	item.prState = meta.prState
+	item.cleanupDismissedKey = meta.cleanupDismissedKey
+	item.nameSource = meta.nameSource
+	if (not item.repoRoot or item.repoRoot == "") and meta.repoRoot ~= "" then
+		item.repoRoot = meta.repoRoot
+	end
+	if (not item.repo or item.repo == "") and meta.repo ~= "" then
+		item.repo = meta.repo
+	end
+end
+
+local function adopt_worktree_items(items: any)
+	local map = worktree.read_meta_map()
+	local changed = false
+	for _, it in (items or {}) do
+		if it.kind == "worktree" then
+			local key = worktree.canonical_path(it.path)
+			local meta = if key ~= "" then map[key] else nil
+			if not meta then
+				meta = worktree.new_meta({
+					repo = it.repo,
+					repoRoot = it.repoRoot or "",
+					displayName = tostring(it.branch or it.title or worktree.fallback_display(it.repo)),
+					nameSource = "auto",
+					provisionalBranch = false,
+					createdAt = os.time(),
+				})
+				if key ~= "" then
+					map[key] = meta
+					changed = true
+				end
+			end
+			attach_meta_to_item(it, meta)
+		end
+	end
+	if changed then
+		worktree.write_meta_map(map)
+	end
+end
+
+local function sync_attached_meta(state: State, path: string, meta: any)
+	if not meta then
+		return
+	end
+	local key = worktree.canonical_path(path)
+	for _, it in (state.items or {}) do
+		if it.kind == "worktree" and worktree.canonical_path(it.path or "") == key then
+			attach_meta_to_item(it, meta)
+		end
+	end
+	if type(state.detailWorktree) == "string" and worktree.canonical_path(state.detailWorktree) == key then
+		state.detailWorktreeMeta = meta
+	end
+	if state.mode == "cleanup" and type(state.cleanupPath) == "string" and worktree.canonical_path(state.cleanupPath) == key then
+		state.cleanupMeta = meta
+	end
+end
+
+local refresh_worktree_meta_batch: (State, any) -> ()
+local refresh_worktree_meta_single: (State, string, any) -> ()
+
+function refresh_worktree_meta_batch(state: State, opts: any)
+	if state.retired then
+		return
+	end
+	local o = opts or {}
+	local tasks = {}
+	for _, entry in worktree.entries() do
+		if not o.paths or o.paths[entry.path] then
+			table.insert(tasks, entry)
+		end
+	end
+	if #tasks == 0 then
+		return
+	end
+	state.wtMetaGen += 1
+	local gen = state.wtMetaGen
+	local guard = function(): boolean
+		return alive(state) and state.wtMetaGen == gen
+	end
+	local remaining = #tasks
+	local finished = false
+	local function done_one()
+		remaining -= 1
+		if remaining <= 0 and not finished then
+			finished = true
+			if alive(state) and state.wtMetaGen == gen then
+				state.cx:render()
+			end
+		end
+	end
+	for _, entry in tasks do
+		worktree.inspect_and_update(entry.path, {
+			pr_items = o.pr_items,
+			check_pr = o.check_pr == true,
+			reset_auto = type(o.reset_auto_paths) == "table" and o.reset_auto_paths[entry.path] == true,
+			guard = guard,
+		}, function(meta: any, _err: string?)
+			if not alive(state) or state.wtMetaGen ~= gen then
+				return
+			end
+			if meta then
+				sync_attached_meta(state, entry.path, meta)
+			end
+			done_one()
+		end)
+	end
+end
+
+function refresh_worktree_meta_single(state: State, path: string, opts: any)
+	if state.retired then
+		return
+	end
+	state.wtMetaGen += 1
+	local gen = state.wtMetaGen
+	local guard = function(): boolean
+		return alive(state) and state.wtMetaGen == gen
+	end
+	local o = opts or {}
+	worktree.inspect_and_update(path, {
+		pr = o.pr,
+		pr_items = o.pr_items,
+		check_pr = o.check_pr == true,
+		branch = o.branch,
+		upstream = o.upstream,
+		base_ref = o.base_ref,
+		reset_auto = o.reset_auto == true,
+		guard = guard,
+	}, function(meta: any, _err: string?)
+		if not alive(state) or state.wtMetaGen ~= gen then
+			return
+		end
+		if meta then
+			sync_attached_meta(state, path, meta)
+			state.cx:render()
+		end
+	end)
 end
 
 -- Starts or refreshes the list for the current filter.
@@ -362,6 +535,7 @@ local function refresh_list(state: State, silent: boolean)
 			if not alive(state) or state.listGen ~= gen then
 				return
 			end
+			adopt_worktree_items(items)
 			state.itemsLoading = false
 			state.items = items
 			state.itemsWarnings = warnings
@@ -370,6 +544,7 @@ local function refresh_list(state: State, silent: boolean)
 			sync_selection(state)
 			publish_widget(state)
 			cx:render()
+			refresh_worktree_meta_batch(state, { check_pr = true })
 		end)
 		if cx then
 			cx:render()
@@ -412,6 +587,9 @@ local function refresh_list(state: State, silent: boolean)
 		sync_selection(state)
 		publish_widget(state)
 		cx:render()
+		if not fatal then
+			refresh_worktree_meta_batch(state, { pr_items = items, check_pr = false })
+		end
 	end)
 	if cx then
 		cx:render()
@@ -429,6 +607,9 @@ local function schedule_poll(state: State)
 		state.timer = nil
 		if state.mode == "list" and not state.itemsLoading then
 			refresh_list(state, true)
+			refresh_worktree_meta_batch(state, { check_pr = true })
+		elseif state.mode == "detail" then
+			refresh_worktree_meta_batch(state, { check_pr = true })
 		end
 		schedule_poll(state)
 	end)
@@ -519,6 +700,9 @@ function load_checkout(state: State, item: any, path: string, gen: number)
 			state.detailCheckoutPr = pr
 			state.detailCheckoutLoading = false
 			state.cx:render()
+			if st.isGit and st.branch ~= "" then
+				refresh_worktree_meta_single(state, path, { pr = pr, branch = st.branch, check_pr = false })
+			end
 		end
 		if st.isGit and st.branch ~= "" then
 			gh.pr_for_branch(item.repo, st.branch, function(pr: any)
@@ -526,7 +710,7 @@ function load_checkout(state: State, item: any, path: string, gen: number)
 					return
 				end
 				if not pr and item.kind == "pr" and item.state == "OPEN" then
-					pr = { number = item.number, url = item.url, title = item.title }
+					pr = { number = item.number, url = item.url, title = item.title, state = "OPEN" }
 				end
 				finish(pr)
 			end)
@@ -542,6 +726,7 @@ function check_detail_worktree(state: State, item: any)
 	local cx = state.cx
 	local gen = state.detailGen
 	state.detailWorktree = nil
+	state.detailWorktreeMeta = nil
 	state.detailCloneRoot = nil
 	state.detailCheckout = nil
 	state.detailCheckoutPr = nil
@@ -553,6 +738,21 @@ function check_detail_worktree(state: State, item: any)
 		state.detailWorktree = res.path or false
 		state.detailCloneRoot = res.cloneRoot
 		if res.path then
+			local branch = ""
+			for _, e in (res.entries or {}) do
+				if e.path == res.path then
+					branch = tostring(e.branch or "")
+					break
+				end
+			end
+			local meta = worktree.ensure_meta(res.path, {
+				repo = item.repo,
+				repoRoot = res.cloneRoot or "",
+				displayName = if branch ~= "" then branch else worktree.initial_display_name("", item.repo),
+				nameSource = "auto",
+				provisionalBranch = false,
+			})
+			state.detailWorktreeMeta = meta
 			load_checkout(state, item, res.path, gen)
 		end
 		cx:render()
@@ -574,6 +774,7 @@ local function open_detail(state: State, item: any)
 	state.busy = false
 	state.focus = nil
 	state.detailWorktree = nil
+	state.detailWorktreeMeta = nil
 	state.detailCloneRoot = nil
 	state.detailCheckout = nil
 	state.detailCheckoutPr = nil
@@ -704,6 +905,17 @@ local function finish_setup_open(state: State, item: any, path: string, cloneRoo
 	cx:render()
 end
 
+local function ensure_setup_meta(path: string, item: any, cloneRoot: string)
+	local title = worktree.clean_text(item and item.title, 80)
+	worktree.ensure_meta(path, {
+		repo = item and item.repo or "",
+		repoRoot = cloneRoot or "",
+		displayName = if title ~= "" then title else worktree.initial_display_name("", item and item.repo),
+		nameSource = "auto",
+		provisionalBranch = false,
+	})
+end
+
 local function setup_back(state: State)
 	local cx = state.cx
 	state.setupGen += 1
@@ -761,6 +973,7 @@ local function setup_create(state: State)
 			cx:render()
 			return
 		end
+		ensure_setup_meta(path, item, cloneRoot)
 		local seed = setup_seed(state, item, cleanSkill, usedBranch)
 		request_open_worktree(state, item, path, usedBranch, seed)
 		finish_setup_open(state, item, path, cloneRoot)
@@ -820,6 +1033,7 @@ local function setup_clone(state: State)
 				cx:render()
 				return
 			end
+			ensure_setup_meta(path, item, cloneRoot)
 			local seed = setup_seed(state, item, cleanSkill, usedBranch)
 			request_open_worktree(state, item, path, usedBranch, seed)
 			finish_setup_open(state, item, path, cloneRoot)
@@ -885,6 +1099,714 @@ function setup_primary(state: State)
 	else
 		setup_clone(state)
 	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Standalone New worktree flow
+-- ---------------------------------------------------------------------------
+
+local function pick_default_base_ref(refs: { string }): string
+	local set: { [string]: boolean } = {}
+	for _, ref in refs do
+		set[ref] = true
+	end
+	for _, preferred in { "origin/main", "origin/master", "main", "master" } do
+		if set[preferred] then
+			return preferred
+		end
+	end
+	for _, ref in refs do
+		if string.sub(ref, 1, 7) == "origin/" then
+			return ref
+		end
+	end
+	return if refs[1] then refs[1] else ""
+end
+
+local function load_new_worktree_bases(state: State, root: string?)
+	state.nwBaseGen += 1
+	local gen = state.nwBaseGen
+	state.nwBaseRefs = {}
+	state.nwBase = ""
+	state.nwBaseError = nil
+	if not root or root == "" then
+		state.nwBaseLoading = false
+		return
+	end
+	state.nwBaseLoading = true
+	state.cx:render()
+	git.list_base_refs(root, function(refs: { string }, err: string?)
+		if not alive(state) or state.mode ~= "newWorktree" or state.nwBaseGen ~= gen then
+			return
+		end
+		state.nwBaseLoading = false
+		if err then
+			state.nwBaseRefs = {}
+			state.nwBase = ""
+			state.nwBaseError = "Could not list branches: " .. tostring(err)
+		else
+			state.nwBaseError = nil
+			state.nwBaseRefs = refs
+			state.nwBase = pick_default_base_ref(refs)
+		end
+		state.cx:render()
+	end)
+end
+
+local function scan_new_worktree_repos(state: State, preselect_repo: string?)
+	local cx = state.cx
+	state.nwScanGen += 1
+	local gen = state.nwScanGen
+	state.nwLoading = true
+	state.nwError = nil
+	cx:render()
+	git.scan_clones(state.cloneRoots, function(clones: any, scan_err: string?)
+		if not alive(state) or state.mode ~= "newWorktree" or state.nwScanGen ~= gen then
+			return
+		end
+		state.nwLoading = false
+		if scan_err and #clones == 0 then
+			state.nwError = scan_err
+		end
+		local clone_by_repo: { [string]: any } = {}
+		for _, c in clones do
+			local key = string.lower(tostring(c.repo or ""))
+			if key ~= "" and not clone_by_repo[key] then
+				clone_by_repo[key] = c
+			end
+		end
+		local entries: { any } = {}
+		if #state.repos > 0 then
+			for _, repo in state.repos do
+				local clone = clone_by_repo[string.lower(repo)]
+				table.insert(entries, {
+					repo = repo,
+					root = if clone then clone.path else nil,
+					missing = clone == nil,
+				})
+			end
+		else
+			for _, c in clones do
+				table.insert(entries, { repo = c.repo, root = c.path, missing = false })
+			end
+		end
+		state.nwEntries = entries
+		local selected = ""
+		local wanted = util.trim(preselect_repo or "")
+		if wanted ~= "" then
+			for _, e in entries do
+				if e.repo == wanted then
+					selected = e.repo
+					break
+				end
+			end
+		end
+		if selected == "" and type(state.repoFilter) == "table" then
+			for _, repo in state.repos do
+				if state.repoFilter[repo] then
+					for _, e in entries do
+						if e.repo == repo then
+							selected = e.repo
+							break
+						end
+					end
+					if selected ~= "" then
+						break
+					end
+				end
+			end
+		end
+		if selected == "" then
+			local local_repos = {}
+			for _, e in entries do
+				if e.root and not e.missing then
+					table.insert(local_repos, e)
+				end
+			end
+			if #local_repos == 1 then
+				selected = local_repos[1].repo
+			elseif #local_repos > 0 then
+				selected = local_repos[1].repo
+			elseif entries[1] then
+				selected = entries[1].repo
+			end
+		end
+		state.nwRepo = selected
+		local entry: any = nil
+		for _, e in entries do
+			if e.repo == selected then
+				entry = e
+				break
+			end
+		end
+		if entry and entry.root and not entry.missing then
+			load_new_worktree_bases(state, entry.root)
+		else
+			state.nwBaseRefs = {}
+			state.nwBase = ""
+			state.nwBaseLoading = false
+			state.nwBaseError = nil
+		end
+		cx:render()
+	end)
+end
+
+local function open_new_worktree(state: State)
+	local cx = state.cx
+	state.mode = "newWorktree"
+	state.returnMode = "list"
+	state.nwNote = ""
+	state.nwError = nil
+	state.nwBaseError = nil
+	state.nwBusy = false
+	state.nwCloning = false
+	state.nwEntries = {}
+	state.nwRepo = ""
+	state.nwBaseRefs = {}
+	state.nwBase = ""
+	state.nwBaseLoading = false
+	state.focus = nil
+	state.wtCreateGen += 1
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+	scan_new_worktree_repos(state, nil)
+end
+
+local function new_worktree_back(state: State)
+	local cx = state.cx
+	state.nwScanGen += 1
+	state.nwBaseGen += 1
+	state.wtCreateGen += 1
+	state.mode = "list"
+	state.nwBusy = false
+	state.nwCloning = false
+	state.nwLoading = false
+	state.nwError = nil
+	state.nwBaseError = nil
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function new_worktree_select_repo(state: State, repo: string)
+	state.nwRepo = repo
+	state.nwError = nil
+	local entry: any = nil
+	for _, e in (state.nwEntries or {}) do
+		if e.repo == repo then
+			entry = e
+			break
+		end
+	end
+	if entry and entry.root and not entry.missing then
+		load_new_worktree_bases(state, entry.root)
+	else
+		state.nwBaseGen += 1
+		state.nwBaseRefs = {}
+		state.nwBase = ""
+		state.nwBaseLoading = false
+		state.nwBaseError = nil
+	end
+	state.cx:render()
+end
+
+local function new_worktree_clone_first(state: State)
+	local cx = state.cx
+	if state.nwBusy or state.nwCloning then
+		return
+	end
+	local entry: any = nil
+	for _, e in (state.nwEntries or {}) do
+		if e.repo == state.nwRepo then
+			entry = e
+			break
+		end
+	end
+	if not entry or not entry.missing then
+		return
+	end
+	if not util.repo_ok(entry.repo) then
+		state.nwError = "Invalid repository name."
+		cx:render()
+		return
+	end
+	local root = if state.cloneRoots[1] then state.cloneRoots[1] else util.DEFAULT_CLONE_ROOTS[1]
+	if not util.root_ok(root) then
+		state.nwError = "Invalid clone folder."
+		cx:render()
+		return
+	end
+	local home = tern.getenv("HOME") or ""
+	local dest = util.clone_target_path(root, entry.repo, home)
+	local parent = util.dirname(dest)
+	pcall(tern.fs.mkdir, parent)
+	local gen = state.nwScanGen
+	state.nwCloning = true
+	state.nwError = nil
+	cx:render()
+	gh.clone_repo(entry.repo, dest, function(err: string?)
+		if not alive(state) or state.mode ~= "newWorktree" or state.nwScanGen ~= gen then
+			return
+		end
+		state.nwCloning = false
+		if err then
+			state.nwError = "Clone failed: " .. tostring(err)
+			cx:toast("error", state.nwError)
+			cx:render()
+			return
+		end
+		cx:toast("success", "Cloned " .. entry.repo, dest)
+		scan_new_worktree_repos(state, entry.repo)
+	end)
+end
+
+local function create_new_worktree(state: State, open_after: boolean)
+	local cx = state.cx
+	if state.nwBusy then
+		return
+	end
+	local entry: any = nil
+	for _, e in (state.nwEntries or {}) do
+		if e.repo == state.nwRepo then
+			entry = e
+			break
+		end
+	end
+	if not entry then
+		state.nwError = "Choose a repository."
+		cx:render()
+		return
+	end
+	if not entry.root or entry.missing then
+		state.nwError = "Clone the repository first."
+		cx:render()
+		return
+	end
+	local base = util.trim(state.nwBase or "")
+	if base == "" then
+		state.nwError = "Choose a base branch."
+		cx:render()
+		return
+	end
+	if not util.base_ref_ok(base) then
+		state.nwError = "Invalid base ref."
+		cx:render()
+		return
+	end
+	if #(state.nwBaseRefs or {}) > 0 then
+		local found = false
+		for _, ref in state.nwBaseRefs do
+			if ref == base then
+				found = true
+				break
+			end
+		end
+		if not found then
+			state.nwError = "Choose a base branch from the list."
+			cx:render()
+			return
+		end
+	end
+	local repo_root = tostring(entry.root)
+	if repo_root == "" or string.find(repo_root, "[\r\n]") then
+		state.nwError = "Invalid local clone folder."
+		cx:render()
+		return
+	end
+	local note = util.trim(state.nwNote or "")
+	state.nwBusy = true
+	state.nwError = nil
+	state.wtCreateGen += 1
+	local gen = state.wtCreateGen
+	cx:render()
+	local seed = table.concat({ repo_root, base, note, tostring(tern.now()), tostring(gen) }, "|")
+	local short_id = string.sub(tern.sha256(seed), 1, 8)
+	local preferred = worktree.provisional_branch(note, short_id)
+	local fallback = "wt/" .. short_id
+	local function guard(): boolean
+		return alive(state) and state.wtCreateGen == gen and state.mode == "newWorktree"
+	end
+	worktree.choose_unique_branch(repo_root, preferred, fallback, guard, function(branch: string?, branch_err: string?)
+		if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newWorktree" then
+			return
+		end
+		if branch_err or not branch then
+			state.nwBusy = false
+			state.nwError = branch_err or "Could not pick a branch name."
+			cx:toast("error", state.nwError)
+			cx:render()
+			return
+		end
+		git.create_isolated_worktree(repo_root, { short_id = short_id, branch = branch, base_ref = base, guard = guard }, function(path: string?, err: string?)
+			if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newWorktree" then
+				return
+			end
+			if err or not path then
+				state.nwBusy = false
+				state.nwError = err or "Could not create worktree."
+				cx:toast("error", state.nwError)
+				cx:render()
+				return
+			end
+			local key = worktree.canonical_path(path)
+			local meta = worktree.new_meta({
+				repo = entry.repo,
+				repoRoot = worktree.canonical_path(repo_root),
+				displayName = worktree.initial_display_name(note, entry.repo),
+				nameSource = "auto",
+				provisionalBranch = true,
+				createdAt = os.time(),
+			})
+			local map = worktree.read_meta_map()
+			map[key] = meta
+			worktree.write_meta_map(map)
+			state.nwBusy = false
+			if open_after then
+				request_open_worktree(state, { repo = entry.repo, number = 0, kind = "worktree" }, path, branch, nil)
+			end
+			cx:toast("success", if open_after then "Worktree created; opening tab" else "Worktree created", branch .. " · " .. path)
+			state.mode = "list"
+			state.focus = nil
+			cx:frame({ { "focus", tern.json.null } })
+			refresh_list(state, true)
+			cx:render()
+		end)
+	end)
+end
+
+-- ---------------------------------------------------------------------------
+-- Worktree naming override, keep and cleanup flows
+-- ---------------------------------------------------------------------------
+
+local function worktree_meta_for_item(item: any, path_override: string?): any
+	local path = path_override or (item and item.path) or ""
+	local meta = worktree.get_meta(path)
+	if not meta and item then
+		meta = worktree.ensure_meta(path, {
+			repo = item.repo or "",
+			repoRoot = item.repoRoot or "",
+			displayName = item.displayName or item.branch or worktree.initial_display_name("", item.repo),
+			nameSource = "auto",
+			provisionalBranch = false,
+		})
+	end
+	if meta and item and item.kind == "worktree" then
+		attach_meta_to_item(item, meta)
+	end
+	return meta
+end
+
+local function open_rename_worktree(state: State, item: any)
+	if not item or item.kind ~= "worktree" then
+		return
+	end
+	local cx = state.cx
+	local meta = worktree_meta_for_item(item)
+	state.renameReturnMode = if state.mode == "detail" then "detail" else "list"
+	state.mode = "renameWorktree"
+	state.renamePath = item.path
+	state.renameToken = util.item_token(item)
+	state.renameText = if meta and meta.displayName ~= "" then meta.displayName else util.safe_text(item.branch or item.displayName or "", 80)
+	state.renameError = nil
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function rename_back(state: State)
+	local cx = state.cx
+	state.mode = state.renameReturnMode or "list"
+	state.renamePath = nil
+	state.renameToken = nil
+	state.renameError = nil
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function rename_save(state: State, cx: BlockCx)
+	local path = state.renamePath
+	if not path then
+		rename_back(state)
+		return
+	end
+	local name = worktree.clean_text(state.renameText, 80)
+	if name == "" then
+		state.renameError = "Name cannot be empty."
+		cx:render()
+		return
+	end
+	local meta, err = worktree.set_manual_name(path, name)
+	if not meta then
+		state.renameError = tostring(err or "Could not rename worktree.")
+		cx:render()
+		return
+	end
+	sync_attached_meta(state, path, meta)
+	state.mode = state.renameReturnMode or "list"
+	state.renamePath = nil
+	state.renameToken = nil
+	state.renameError = nil
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:toast("success", "Renamed worktree", name)
+	cx:render()
+end
+
+local function rename_reset(state: State, cx: BlockCx)
+	local path = state.renamePath
+	if not path then
+		rename_back(state)
+		return
+	end
+	local meta, err = worktree.update_meta(path, nil, function(m: any)
+		m.nameSource = "auto"
+		return m
+	end)
+	if not meta then
+		state.renameError = tostring(err or "Could not reset name.")
+		cx:render()
+		return
+	end
+	sync_attached_meta(state, path, meta)
+	state.mode = state.renameReturnMode or "list"
+	state.renamePath = nil
+	state.renameToken = nil
+	state.renameError = nil
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+	refresh_worktree_meta_single(state, path, { check_pr = true, reset_auto = true })
+end
+
+local function reset_worktree_name(state: State, item: any)
+	local path = item and item.path or ""
+	local meta, err = worktree.update_meta(path, nil, function(m: any)
+		m.nameSource = "auto"
+		return m
+	end)
+	if not meta then
+		state.cx:toast("error", tostring(err or "Could not reset name."))
+		return
+	end
+	sync_attached_meta(state, path, meta)
+	state.cx:render()
+	refresh_worktree_meta_single(state, path, { check_pr = true, reset_auto = true })
+end
+
+local function dismiss_cleanup_prompt(state: State, path: string, meta: any)
+	if not path or not meta or not meta.prNumber then
+		return
+	end
+	local updated, err = worktree.set_dismissed(path, meta.prNumber, meta.prState)
+	if not updated then
+		state.cx:toast("error", tostring(err or "Could not dismiss cleanup prompt."))
+		return
+	end
+	sync_attached_meta(state, path, updated)
+	state.cx:render()
+end
+
+local function open_cleanup(state: State, item: any, path_override: string?)
+	local cx = state.cx
+	local path = worktree.canonical_path(path_override or (item and item.path) or "")
+	if path == "" then
+		return
+	end
+	local meta = worktree_meta_for_item(item, path)
+	if not meta then
+		cx:toast("error", "No worktree metadata found.")
+		return
+	end
+	state.cleanupReturnMode = if state.mode == "detail" then "detail" else "list"
+	state.mode = "cleanup"
+	state.cleanupPath = path
+	state.cleanupMeta = meta
+	state.cleanupItem = item
+	state.cleanupLoading = true
+	state.cleanupBusy = false
+	state.cleanupError = nil
+	state.cleanupInspectError = nil
+	state.cleanupDirtyCount = nil
+	state.cleanupUnpushedCount = nil
+	state.cleanupBranch = ""
+	state.cleanupUpstream = nil
+	state.cleanupBase = nil
+	state.cleanupActiveCount = 0
+	state.cleanupActiveTitles = {}
+	state.cleanupDeleteBranch = worktree.default_delete_branch(meta.prState)
+	state.cleanupForceBranchDelete = false
+	state.focus = nil
+	state.wtMetaGen += 1
+	state.cleanupGen += 1
+	local gen = state.cleanupGen
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+	local function guard(): boolean
+		return alive(state) and state.cleanupGen == gen and state.mode == "cleanup" and state.cleanupPath == path
+	end
+	worktree.inspect_cleanup_state(path, guard, function(fresh: any, err: string?)
+		if not guard() then
+			return
+		end
+		if err or not fresh then
+			state.cleanupLoading = false
+			state.cleanupInspectError = tostring(err or "could not inspect worktree")
+			state.cleanupDirtyCount = nil
+			state.cleanupUnpushedCount = nil
+			state.cleanupBranch = ""
+			state.cleanupUpstream = nil
+			state.cleanupBase = nil
+			state.cleanupActiveCount = 0
+			state.cleanupActiveTitles = {}
+			state.cleanupForceBranchDelete = false
+			cx:render()
+			return
+		end
+		state.cleanupDirtyCount = fresh.dirty
+		state.cleanupUnpushedCount = fresh.unpushed
+		state.cleanupBranch = fresh.branch
+		state.cleanupUpstream = fresh.upstream
+		state.cleanupBase = fresh.base
+		state.cleanupForceBranchDelete = false
+		worktree.check_active_panes(path, tern.pane.list(), guard, function(active_count: number, active_titles: { string }, pane_err: string?)
+			if not guard() then
+				return
+			end
+			state.cleanupLoading = false
+			if pane_err then
+				state.cleanupInspectError = tostring(pane_err)
+				state.cleanupActiveCount = 0
+				state.cleanupActiveTitles = {}
+				cx:render()
+				return
+			end
+			state.cleanupInspectError = nil
+			state.cleanupActiveCount = active_count
+			state.cleanupActiveTitles = active_titles
+			cx:render()
+		end)
+	end)
+end
+
+local function cleanup_back(state: State)
+	local cx = state.cx
+	state.wtMetaGen += 1
+	state.cleanupGen += 1
+	state.mode = state.cleanupReturnMode or "list"
+	state.cleanupPath = nil
+	state.cleanupItem = nil
+	state.cleanupMeta = nil
+	state.cleanupLoading = false
+	state.cleanupBusy = false
+	state.cleanupError = nil
+	state.cleanupInspectError = nil
+	state.cleanupDirtyCount = nil
+	state.cleanupUnpushedCount = nil
+	state.cleanupActiveCount = 0
+	state.cleanupActiveTitles = {}
+	state.cleanupForceBranchDelete = false
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
+	if state.cleanupBusy or state.cleanupLoading then
+		return
+	end
+	local path = state.cleanupPath
+	local meta = state.cleanupMeta
+	if not path or not meta then
+		return
+	end
+	if state.cleanupInspectError then
+		state.cleanupError = "Cannot delete without a successful pre-flight check."
+		cx:render()
+		return
+	end
+	local pre = worktree.cleanup_preflight(state.cleanupDirtyCount, state.cleanupUnpushedCount)
+	if not pre.known then
+		state.cleanupError = "Cannot delete without a valid pre-flight check."
+		cx:render()
+		return
+	end
+	if pre.needs_force and not force then
+		state.cleanupError = "Worktree has local changes; use Force delete."
+		cx:render()
+		return
+	end
+	if not pre.needs_force and force then
+		state.cleanupError = "Force delete is only for dirty or unpushed worktrees."
+		cx:render()
+		return
+	end
+	if (state.cleanupActiveCount or 0) > 0 then
+		state.cleanupError = "Close live panes using this worktree before deleting."
+		cx:render()
+		return
+	end
+	local repo_root = tostring(meta.repoRoot or (state.cleanupItem and state.cleanupItem.repoRoot) or "")
+	if repo_root == "" then
+		state.cleanupError = "Missing repository root for this worktree."
+		cx:render()
+		return
+	end
+	state.wtMetaGen += 1
+	state.cleanupGen += 1
+	local gen = state.cleanupGen
+	state.cleanupBusy = true
+	state.cleanupError = nil
+	cx:render()
+	local delete_branch = state.cleanupDeleteBranch == true
+	local force_branch = state.cleanupForceBranchDelete == true
+	local guard = function(): boolean
+		return alive(state) and state.cleanupGen == gen and state.mode == "cleanup" and state.cleanupPath == path
+	end
+	worktree.delete_worktree(path, {
+		repoRoot = repo_root,
+		deleteBranch = delete_branch,
+		forceBranch = force_branch,
+		force = force,
+		guard = guard,
+	}, function(err: string?, info: any)
+		if not alive(state) then
+			return
+		end
+		if state.cleanupGen ~= gen or state.mode ~= "cleanup" then
+			refresh_list(state, true)
+			state.cx:render()
+			return
+		end
+		state.cleanupBusy = false
+		if err then
+			state.cleanupError = tostring(err)
+			cx:toast("error", state.cleanupError)
+			cx:render()
+			return
+		end
+		local warning = if type(info) == "table" then info.branch_warning else nil
+		state.mode = state.cleanupReturnMode or "list"
+		state.cleanupPath = nil
+		state.cleanupItem = nil
+		state.cleanupMeta = nil
+		state.cleanupError = nil
+		state.cleanupInspectError = nil
+		state.cleanupDirtyCount = nil
+		state.cleanupUnpushedCount = nil
+		state.cleanupActiveCount = 0
+		state.cleanupActiveTitles = {}
+		state.cleanupForceBranchDelete = false
+		state.focus = nil
+		cx:frame({ { "focus", tern.json.null } })
+		if warning and warning ~= "" then
+			cx:toast("warning", "Worktree deleted; branch not deleted", tostring(warning))
+		else
+			cx:toast("success", "Worktree deleted", tostring(meta.displayName or path))
+		end
+		refresh_list(state, true)
+		cx:render()
+	end)
 end
 
 local function open_settings(state: State)
@@ -1053,6 +1975,10 @@ local function action_field_next(state: State, dir: number): string?
 		order = { "comment" }
 	elseif state.mode == "picker" then
 		order = { "pickerQuery" }
+	elseif state.mode == "newWorktree" then
+		order = { "newWorktreeNote" }
+	elseif state.mode == "renameWorktree" then
+		order = { "renameText" }
 	else
 		order = { "query" }
 	end
@@ -1113,6 +2039,9 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 		elseif state.mode == "setup" then
 			focus_field(state, cx, nil)
 			setup_primary(state)
+		elseif state.mode == "renameWorktree" and field == "renameText" then
+			focus_field(state, cx, nil)
+			rename_save(state, cx)
 		else
 			focus_field(state, cx, nil)
 		end
@@ -1155,6 +2084,10 @@ end
 
 local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 	local k = key.name
+	if k == "n" then
+		open_new_worktree(state)
+		return true
+	end
 	if #state.repos == 0 then
 		if k == "," then
 			open_settings(state)
@@ -1186,7 +2119,12 @@ local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 		end
 		return true
 	elseif k == "r" then
-		refresh_list(state, false)
+		local selected = find_visible_item(state, state.selectedKey)
+		if selected and selected.kind == "worktree" then
+			open_rename_worktree(state, selected)
+		else
+			refresh_list(state, false)
+		end
 		return true
 	elseif k == "/" then
 		focus_field(state, cx, "query")
@@ -1363,6 +2301,41 @@ local function handle_setup_key(state: State, key: Key, cx: BlockCx): boolean
 	return false
 end
 
+local function handle_new_worktree_key(state: State, key: Key, cx: BlockCx): boolean
+	local k = key.name
+	if k == "escape" then
+		new_worktree_back(state)
+		return true
+	elseif k == "tab" then
+		focus_field(state, cx, "newWorktreeNote")
+		return true
+	end
+	return false
+end
+
+local function handle_rename_key(state: State, key: Key, cx: BlockCx): boolean
+	local k = key.name
+	if k == "escape" then
+		rename_back(state)
+		return true
+	elseif k == "tab" then
+		focus_field(state, cx, "renameText")
+		return true
+	elseif k == "enter" then
+		rename_save(state, cx)
+		return true
+	end
+	return false
+end
+
+local function handle_cleanup_key(state: State, key: Key, _cx: BlockCx): boolean
+	if key.name == "escape" then
+		cleanup_back(state)
+		return true
+	end
+	return false
+end
+
 local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	local act = ev.act
 	local value = ev.value
@@ -1373,10 +2346,62 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 
 	if act == "refresh" then
 		refresh_list(state, false)
+	elseif act == "newWorktree" then
+		open_new_worktree(state)
+	elseif act == "newWorktree.back" then
+		new_worktree_back(state)
+	elseif act == "newWorktree.cloneFirst" then
+		new_worktree_clone_first(state)
+	elseif act == "newWorktree.createOpen" then
+		create_new_worktree(state, true)
+	elseif act == "newWorktree.createOnly" then
+		create_new_worktree(state, false)
 	elseif act == "openSettings" then
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
+	elseif string.sub(act, 1, 10) == "wt.rename:" then
+		local it = find_item_by_token(state, string.sub(act, 11))
+		if it and it.kind == "worktree" then
+			open_rename_worktree(state, it)
+		end
+	elseif string.sub(act, 1, 13) == "wt.resetName:" then
+		local it = find_item_by_token(state, string.sub(act, 14))
+		if it and it.kind == "worktree" then
+			reset_worktree_name(state, it)
+		end
+	elseif string.sub(act, 1, 11) == "wt.cleanup:" then
+		local it = find_item_by_token(state, string.sub(act, 12))
+		if it and it.kind == "worktree" then
+			open_cleanup(state, it)
+		end
+	elseif string.sub(act, 1, 8) == "wt.keep:" then
+		local it = find_item_by_token(state, string.sub(act, 9))
+		if it and it.kind == "worktree" then
+			local meta = worktree_meta_for_item(it)
+			dismiss_cleanup_prompt(state, it.path, meta)
+		end
+	elseif act == "wt.renameSave" then
+		rename_save(state, cx)
+	elseif act == "wt.renameCancel" then
+		rename_back(state)
+	elseif act == "wt.renameReset" then
+		rename_reset(state, cx)
+	elseif act == "cleanup.cancel" then
+		cleanup_back(state)
+	elseif act == "cleanup.delete" then
+		cleanup_delete(state, cx, false)
+	elseif act == "cleanup.force" then
+		cleanup_delete(state, cx, true)
+	elseif act == "detail.cleanupWorktree" then
+		if type(state.detailWorktree) == "string" then
+			open_cleanup(state, { path = state.detailWorktree, repo = item and item.repo or "", repoRoot = state.detailCloneRoot or "" }, state.detailWorktree)
+		end
+	elseif act == "detail.keepWorktree" then
+		if type(state.detailWorktree) == "string" then
+			local meta = state.detailWorktreeMeta or worktree.get_meta(state.detailWorktree)
+			dismiss_cleanup_prompt(state, state.detailWorktree, meta)
+		end
 	elseif string.sub(act, 1, 5) == "open:" then
 		local it = find_item_by_token(state, string.sub(act, 6))
 		if it then
@@ -1543,6 +2568,29 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				cx:toast("error", err)
 			else
 				state.err = nil
+				if pr_url then
+					local n = worktree.parse_pr_url(pr_url)
+					if n then
+						worktree.ensure_meta(path, {
+							repo = item.repo,
+							repoRoot = state.detailCloneRoot or "",
+							displayName = worktree.initial_display_name("", item.repo),
+							nameSource = "auto",
+							provisionalBranch = false,
+						})
+						local updated = worktree.apply_pr_sync(path, {
+							number = n,
+							url = pr_url,
+							title = git.commit_title(item, st.branch),
+							state = "OPEN",
+						}, function(): boolean
+							return alive(state)
+						end)
+						if updated then
+							sync_attached_meta(state, path, updated)
+						end
+					end
+				end
 				cx:toast("success", if pr_url then "PR created: " .. pr_url else "Checkout updated.")
 				load_checkout(state, item, path, gen)
 				refresh_list(state, true)
@@ -1611,6 +2659,37 @@ local function ends_with(id: string?, suffix: string): boolean
 end
 
 local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
+	if ev.ev == "change" and ev.id == "main.nwRepo" then
+		if type(ev.value) == "string" then
+			new_worktree_select_repo(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ev.id == "main.nwBase" then
+		if type(ev.value) == "string" then
+			state.nwBase = ev.value
+			state.nwError = nil
+			cx:render()
+		end
+		return
+	end
+	if ev.ev == "change" and ev.id == "main.cleanupDeleteBranch" then
+		if type(ev.value) == "boolean" then
+			state.cleanupDeleteBranch = ev.value
+			if not ev.value then
+				state.cleanupForceBranchDelete = false
+			end
+			cx:render()
+		end
+		return
+	end
+	if ev.ev == "change" and ev.id == "main.cleanupForceBranch" then
+		if type(ev.value) == "boolean" then
+			state.cleanupForceBranchDelete = ev.value
+			cx:render()
+		end
+		return
+	end
 	if ev.ev == "change" and ends_with(ev.id, "repo") then
 		local picked = if type(ev.value) == "string" then ev.value else ""
 		if picked == "" then
@@ -1732,6 +2811,12 @@ local function block_key(state: State, key: Key, cx: BlockCx): boolean?
 		return handle_picker_key(state, key, cx)
 	elseif state.mode == "setup" then
 		return handle_setup_key(state, key, cx)
+	elseif state.mode == "newWorktree" then
+		return handle_new_worktree_key(state, key, cx)
+	elseif state.mode == "renameWorktree" then
+		return handle_rename_key(state, key, cx)
+	elseif state.mode == "cleanup" then
+		return handle_cleanup_key(state, key, cx)
 	end
 	return handle_list_key(state, key, cx)
 end
@@ -1764,12 +2849,51 @@ local def: BlockDef<State> = {
 			selectedKey = if type(saved) == "table" and type(saved.selectedKey) == "string" and saved.selectedKey ~= "" then saved.selectedKey else nil,
 			query = "",
 			focus = nil,
+			nwScanGen = 0,
+			nwBaseGen = 0,
+			nwLoading = false,
+			nwEntries = {},
+			nwRepo = "",
+			nwBaseRefs = {},
+			nwBase = "",
+			nwBaseLoading = false,
+			nwBaseError = nil,
+			nwNote = "",
+			nwBusy = false,
+			nwCloning = false,
+			nwError = nil,
+			wtCreateGen = 0,
+			wtMetaGen = 0,
+			renameReturnMode = "list",
+			renamePath = nil,
+			renameToken = nil,
+			renameText = "",
+			renameError = nil,
+			cleanupGen = 0,
+			cleanupReturnMode = "list",
+			cleanupPath = nil,
+			cleanupMeta = nil,
+			cleanupItem = nil,
+			cleanupLoading = false,
+			cleanupBusy = false,
+			cleanupError = nil,
+			cleanupInspectError = nil,
+			cleanupDirtyCount = 0,
+			cleanupUnpushedCount = 0,
+			cleanupBranch = "",
+			cleanupUpstream = nil,
+			cleanupBase = nil,
+			cleanupActiveCount = 0,
+			cleanupActiveTitles = {},
+			cleanupDeleteBranch = false,
+			cleanupForceBranchDelete = false,
 			detailItem = nil,
 			detail = nil,
 			detailLoading = false,
 			detailError = nil,
 			detailGen = 0,
 			detailWorktree = nil,
+			detailWorktreeMeta = nil,
 			detailCloneRoot = nil,
 			detailCheckout = nil,
 			detailCheckoutPr = nil,
@@ -1822,6 +2946,12 @@ local def: BlockDef<State> = {
 			return "Git Tasks · settings"
 		elseif state.mode == "picker" then
 			return "Git Tasks · repositories"
+		elseif state.mode == "newWorktree" then
+			return "Git Tasks · new worktree"
+		elseif state.mode == "renameWorktree" then
+			return "Git Tasks · rename worktree"
+		elseif state.mode == "cleanup" then
+			return "Git Tasks · clean up worktree"
 		end
 		if state.itemsLoading and #(state.items or {}) == 0 then
 			return "Git Tasks"
