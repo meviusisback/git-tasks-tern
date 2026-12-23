@@ -4,6 +4,7 @@
 -- shell fallback) in a new worktree tab.
 
 local url = require("./lib/url")
+local util = require("./lib/util")
 
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
@@ -81,7 +82,17 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 	local payload = pending[path]
-	local prompt = if type(payload) == "table" and type(payload.prompt) == "string" then payload.prompt else ""
+	if not util.pending_open_valid(payload) then
+		pending[path] = nil
+		if next(pending) == nil then
+			tern.kv.set("pendingOpen", nil)
+		else
+			tern.kv.set("pendingOpen", pending)
+		end
+		cx:toast("error", "Git Tasks link has expired")
+		return { handled = true }
+	end
+	local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
 
 	local consumed = false
 	local function consume()

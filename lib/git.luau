@@ -226,7 +226,8 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 				end
 				local n = 1
 				repeat
-					path = root .. "/" .. dir .. "-" .. tostring(n)
+					dir = ".worktrees/" .. slug .. "-" .. tostring(n)
+					path = root .. "/" .. dir
 					n += 1
 				until not tern.fs.exists(path)
 			end
@@ -235,7 +236,7 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 					cb(nil, nil, "git fetch failed: " .. err_text(fetch))
 					return
 				end
-				local argv = { "git", "-C", root, "worktree", "add", dir, "-b", used }
+				local argv = { "git", "-C", root, "worktree", "add", "-b", used, dir }
 				if base ~= "" then
 					table.insert(argv, base)
 				end

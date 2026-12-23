@@ -31,6 +31,7 @@ end
 gh.LIMIT = 30
 gh.TIMEOUT_MS = 30000
 gh.CLONE_TIMEOUT_MS = 120000
+gh.MAX_COMMENTS = 30
 
 local PR_FIELDS =
 	"number,title,state,isDraft,author,createdAt,updatedAt,labels,url,reviewDecision,statusCheckRollup,headRefName,baseRefName,isCrossRepository"
@@ -158,7 +159,11 @@ local function normalize_checks(checks: any): { { name: string, conclusion: stri
 		if type(c) == "table" then
 			local conclusion = string.upper(tostring(c.conclusion or c.state or c.status or ""))
 			local status = string.lower(tostring(c.status or ""))
-			local name = tostring(c.name or c.context or "check")
+			local name = util.safe_text(c.name or c.context or "check")
+			name = util.neutralize_untrusted(name, 200)
+			if name == "" then
+				name = "check"
+			end
 			table.insert(out, { name = name, conclusion = conclusion, status = status })
 		end
 	end
@@ -390,7 +395,7 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				for _, a in data.assignees do
 					local login = if type(a) == "string" then a else (if type(a) == "table" then tostring(a.login or a.name or "") else "")
 					if login ~= "" then
-						table.insert(assignees, login)
+						table.insert(assignees, util.safe_text(login))
 					end
 				end
 			end
@@ -399,19 +404,22 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				for _, r in data.reviewRequests do
 					local login = if type(r) == "table" then tostring((r.requestedReviewer and r.requestedReviewer.login) or r.login or r.name or "") else ""
 					if login ~= "" then
-						table.insert(reviewers, login)
+						table.insert(reviewers, util.safe_text(login))
 					end
 				end
 			end
 			local comments: { { author: string, body: string, createdAt: string } } = {}
 			if type(data.comments) == "table" then
 				for _, c in data.comments do
+					if #comments >= gh.MAX_COMMENTS then
+						break
+					end
 					if type(c) == "table" then
 						local author = if type(c.author) == "table" then tostring(c.author.login or "") else tostring(c.author or "")
 						table.insert(comments, {
-							author = author,
-							body = tostring(c.body or ""),
-							createdAt = tostring(c.createdAt or c.created_at or ""),
+							author = util.safe_text(author),
+							body = util.safe_text(tostring(c.body or ""), true),
+							createdAt = util.safe_text(tostring(c.createdAt or c.created_at or "")),
 						})
 					end
 				end
@@ -424,8 +432,8 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				state = string.upper(tostring(data.state or item.state or "")),
 				isDraft = data.isDraft == true,
 				author = util.safe_text(author),
-				createdAt = tostring(data.createdAt or ""),
-				updatedAt = tostring(data.updatedAt or ""),
+				createdAt = util.safe_text(tostring(data.createdAt or "")),
+				updatedAt = util.safe_text(tostring(data.updatedAt or "")),
 				url = tostring(data.url or item.url or ""),
 				labels = labels,
 				assignees = assignees,

@@ -16,6 +16,41 @@ function util.trim(s: string?): string
 	return (string.match(s, "^%s*(.-)%s*$") or "")
 end
 
+util.PENDING_OPEN_TTL = 3600
+util.PENDING_OPEN_MAX = 20
+
+-- A pending-open entry is valid only with a numeric timestamp within the TTL
+-- and not in the future; legacy entries without `at` are stale.
+function util.pending_open_valid(payload: any, now: number?): boolean
+	if type(payload) ~= "table" then
+		return false
+	end
+	local at = payload.at
+	if type(at) ~= "number" or at ~= math.floor(at) then
+		return false
+	end
+	local t = now or os.time()
+	local age = t - at
+	return age >= 0 and age <= util.PENDING_OPEN_TTL
+end
+
+-- Removes stale entries in place and returns the valid ones sorted-ready.
+function util.pending_open_prune(pending: any, now: number?): { { key: string, at: number } }
+	if type(pending) ~= "table" then
+		return {}
+	end
+	local t = now or os.time()
+	local queued: { { key: string, at: number } } = {}
+	for key, value in pending do
+		if util.pending_open_valid(value, t) then
+			table.insert(queued, { key = key, at = value.at })
+		else
+			pending[key] = nil
+		end
+	end
+	return queued
+end
+
 function util.repo_ok(r: any): boolean
 	if type(r) ~= "string" then
 		return false
@@ -219,42 +254,182 @@ end
 
 function util.neutralize_untrusted(text: string?, max: number?): string
 	local limit = max or 500
-	local s = tostring(text or "")
-	s = string.gsub(s, "[\r\n]+", " ")
-	-- Rewrite every untrusted-tag lookalike, whatever its case or spacing after
-	-- the slash, so the block delimiters cannot be forged from inside the data.
-	s = string.gsub(s, "<(/?)%s*([Uu][Nn][Tt][Rr][Uu][Ss][Tt][Ee][Dd][^>]*)>", function(slash: string, rest: string): string
-		return "[" .. slash .. string.lower(rest) .. "]"
+	local s = util.safe_text(text, false)
+	-- Rewrite every untrusted-tag lookalike, whatever its case or spacing
+	-- (including around the slash and between letters), so the block
+	-- delimiters cannot be forged from inside the data.
+	local function rewrite(inner: string): string?
+		local compact = string.gsub(inner, "%s+", "")
+		local slash = ""
+		if string.sub(compact, 1, 1) == "/" then
+			slash = "/"
+			compact = string.sub(compact, 2)
+		end
+		local lower = string.lower(compact)
+		if string.sub(lower, 1, 9) == "untrusted" then
+			local after = string.sub(lower, 10, 10)
+			if after == "" or not string.match(after, "[A-Za-z0-9]") then
+				return "[" .. slash .. lower .. "]"
+			end
+		end
+		return nil
+	end
+	s = string.gsub(s, "<([^<>]*)>", function(inner: string): string
+		local out = rewrite(inner)
+		return if out ~= nil then out else "<" .. inner .. ">"
+	end)
+	s = string.gsub(s, "<([^<>]*)", function(inner: string): string
+		local out = rewrite(inner)
+		return if out ~= nil then out else "<" .. inner
 	end)
 	s = util.trim(s)
 	if #s > limit then
-		s = string.sub(s, 1, limit)
+		s = util.truncate_utf8(s, limit)
 	end
 	return s
 end
 
--- Strips control, bidi and zero-width characters from untrusted display text.
+-- Decodes one UTF-8 scalar at byte `i`; returns (codepoint, byte length) or
+-- (nil, 1) for an invalid sequence. Range checks reject overlongs/surrogates.
+local function decode_utf8(s: string, i: number, n: number): (number?, number)
+	local b1 = string.byte(s, i)
+	if b1 < 0x80 then
+		return b1, 1
+	end
+	if b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
+		local b2 = string.byte(s, i + 1)
+		if b2 >= 0x80 and b2 <= 0xBF then
+			return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+		end
+	elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
+		local b2 = string.byte(s, i + 1)
+		local b3 = string.byte(s, i + 2)
+		local ok2 = b2 >= 0x80 and b2 <= 0xBF
+		if b1 == 0xE0 then
+			ok2 = b2 >= 0xA0 and b2 <= 0xBF
+		elseif b1 == 0xED then
+			ok2 = b2 >= 0x80 and b2 <= 0x9F
+		end
+		if ok2 and b3 >= 0x80 and b3 <= 0xBF then
+			return (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80), 3
+		end
+	elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
+		local b2 = string.byte(s, i + 1)
+		local b3 = string.byte(s, i + 2)
+		local b4 = string.byte(s, i + 3)
+		local ok2 = b2 >= 0x80 and b2 <= 0xBF
+		if b1 == 0xF0 then
+			ok2 = b2 >= 0x90 and b2 <= 0xBF
+		elseif b1 == 0xF4 then
+			ok2 = b2 >= 0x80 and b2 <= 0x8F
+		end
+		if ok2 and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+			return (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80), 4
+		end
+	end
+	return nil, 1
+end
+
+local function is_format_codepoint(cp: number): boolean
+	return cp == 0x00AD
+		or (cp >= 0x0600 and cp <= 0x0605)
+		or cp == 0x061C
+		or cp == 0x06DD
+		or cp == 0x070F
+		or (cp >= 0x0890 and cp <= 0x0891)
+		or cp == 0x08E2
+		or cp == 0x180E
+		or (cp >= 0x200B and cp <= 0x200F)
+		or (cp >= 0x202A and cp <= 0x202E)
+		or (cp >= 0x2060 and cp <= 0x2064)
+		or (cp >= 0x2066 and cp <= 0x206F)
+		or cp == 0xFEFF
+		or (cp >= 0xFFF9 and cp <= 0xFFFB)
+		or cp == 0x110BD
+		or cp == 0x110CD
+		or (cp >= 0x13430 and cp <= 0x1343F)
+		or (cp >= 0x1BCA0 and cp <= 0x1BCA3)
+		or (cp >= 0x1D173 and cp <= 0x1D17A)
+		or cp == 0xE0001
+		or (cp >= 0xE0020 and cp <= 0xE007F)
+end
+
+function util.truncate_utf8(s: string, limit: number): string
+	if limit <= 0 then
+		return ""
+	end
+	if #s <= limit then
+		return s
+	end
+	local i = 1
+	local last = 0
+	local n = #s
+	while i <= n do
+		local _, len = decode_utf8(s, i, n)
+		if i + len - 1 > limit then
+			break
+		end
+		i += len
+		last = i - 1
+	end
+	return string.sub(s, 1, last)
+end
+
+-- Strips control, bidi and other Unicode format characters from untrusted text
+-- while keeping valid UTF-8 sequences intact.
 function util.safe_text(value: any, keep_newlines: boolean?): string
 	local s = tostring(value or "")
-	s = string.gsub(s, "[%z\1-\8\11\12\14-\31\127]", "")
-	if not keep_newlines then
-		s = string.gsub(s, "[\r\n\t]+", " ")
+	local out: { string } = {}
+	local n = #s
+	local i = 1
+	local last_break = false
+	while i <= n do
+		local cp, len = decode_utf8(s, i, n)
+		if cp == nil then
+			i += len
+			last_break = false
+		else
+			if cp == 9 or cp == 10 or cp == 13 then
+				if keep_newlines then
+					table.insert(out, string.sub(s, i, i + len - 1))
+					last_break = false
+				else
+					if not last_break then
+						table.insert(out, " ")
+					end
+					last_break = true
+				end
+			else
+				last_break = false
+				local control = cp < 0x20 or (cp >= 0x7F and cp <= 0x9F)
+				if not control and not is_format_codepoint(cp) then
+					table.insert(out, string.sub(s, i, i + len - 1))
+				end
+			end
+			i += len
+		end
 	end
-	s = string.gsub(s, "\226\128[\139-\143\170-\174]", "")
-	s = string.gsub(s, "\226\129[\166-\169]", "")
-	return s
+	return table.concat(out)
 end
 
 -- Sanitizes untrusted Markdown before a renderer draws it. Code execution off
 -- is not enough: images are still fetched when shown (a remote image is a
 -- beacon), and a file: link opens a local path.
 function util.sanitize_markdown(text: any): string
-	local s = tostring(text or "")
+	local s = util.safe_text(text, true)
 	s = string.gsub(s, "!%[([^%]]*)%]%b()", "%1")
 	s = string.gsub(s, "!%[([^%]]*)%]%[([^%]]*)%]", "%1")
 	s = string.gsub(s, "!%[([^%]]*)%]", "%1")
 	s = string.gsub(s, "<[Ii][Mm][Gg][^>]*>", "")
-	s = string.gsub(s, "%[([^%]]*)%]%(%s*[Ff][Ii][Ll][Ee]:[^%)]*%)", "%1")
+	-- Reference definitions whose destination is file: are removed entirely,
+	-- including destinations wrapped onto the following line.
+	s = string.gsub(s, "%[[^%]]+%]:%s*<?%s*[Ff][Ii][Ll][Ee]:[^\n]*", "")
+	-- Inline file: links, including angle-bracket destinations.
+	s = string.gsub(s, "%[([^%]]*)%]%(%s*<?%s*[Ff][Ii][Ll][Ee]:[^%)]*%)", "%1")
+	-- Autolinks such as <file:///etc/passwd>.
+	s = string.gsub(s, "<%s*[Ff][Ii][Ll][Ee]:[^>]*>", "")
+	-- HTML anchors pointing at a local file.
+	s = string.gsub(s, "<[^>]*[Hh][Rr][Ee][Ff]%s*=%s*[\"']?%s*[Ff][Ii][Ll][Ee]:[^>]*>", "")
 	return s
 end
 
