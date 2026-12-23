@@ -124,6 +124,7 @@ function git.scan_worktree_items(roots: { string }, cb: ({ any }, { string }) ->
 							table.insert(items, {
 								kind = "worktree",
 								repo = clone.repo,
+								repoRoot = clone.path,
 								number = 0,
 								title = e.branch,
 								branch = e.branch,
@@ -232,6 +233,266 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 				end)
 			end)
 		end)
+	end)
+end
+
+-- Lists local and origin remote refs for the base branch selector.
+function git.list_base_refs(repo_root: string, cb: ({ string }, string?) -> ()): ()
+	if not repo_root or repo_root == "" then
+		cb({}, "missing clone folder")
+		return
+	end
+	run({ "git", "-C", repo_root, "for-each-ref", "--format=%(refname:short)", "refs/heads", "refs/remotes/origin" }, 20000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb({}, err_text(result))
+			return
+		end
+		local refs: { string } = {}
+		local seen: { [string]: boolean } = {}
+		for _, line in split_lines(result.stdout) do
+			local ref = util.trim(line)
+			if ref ~= "" and ref ~= "HEAD" and ref ~= "origin/HEAD" and util.base_ref_ok(ref) and not seen[ref] then
+				seen[ref] = true
+				table.insert(refs, ref)
+			end
+		end
+		cb(refs, nil)
+	end)
+end
+
+-- Checks whether a local branch exists using `git show-ref --verify`.
+function git.branch_exists(repo_root: string, branch: string, cb: (boolean) -> ()): ()
+	if not repo_root or repo_root == "" or not util.branch_ok(branch) then
+		cb(false)
+		return
+	end
+	run({ "git", "-C", repo_root, "show-ref", "--verify", "--quiet", "refs/heads/" .. branch }, 10000, function(result: any)
+		cb(not result.spawn_error and not result.timed_out and result.status == 0)
+	end)
+end
+
+-- Reads the current branch and upstream of a worktree.
+function git.branch_and_upstream(path: string, cb: (string, string?, string?) -> ()): ()
+	if not path or path == "" then
+		cb("", nil, "missing worktree path")
+		return
+	end
+	run({ "git", "-C", path, "symbolic-ref", "--short", "-q", "HEAD" }, 10000, function(head: any)
+		if head.spawn_error or head.timed_out then
+			cb("", nil, err_text(head))
+			return
+		end
+		local branch = if head.status == 0 then util.trim(head.stdout) else ""
+		run({ "git", "-C", path, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}" }, 10000, function(up: any)
+			if up.spawn_error or up.timed_out then
+				cb(branch, nil, err_text(up))
+				return
+			end
+			local upstream = if up.status == 0 then util.trim(up.stdout) else ""
+			if upstream == "HEAD" or upstream == "@{upstream}" then
+				upstream = ""
+			end
+			cb(branch, if upstream ~= "" then upstream else nil, nil)
+		end)
+	end)
+end
+
+-- Runs a safe detached argv sequence for branch listing/removal helpers.
+function git.status_entries(path: string, cb: ({ { status: string, path: string } }, string?) -> ()): ()
+	if not path or path == "" or string.find(path, "[\r\n]") then
+		cb({}, "invalid worktree path")
+		return
+	end
+	run({ "git", "-C", path, "status", "--porcelain" }, 20000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb({}, err_text(result))
+			return
+		end
+		local entries: { { status: string, path: string } } = {}
+		for line in string.gmatch(tostring(result.stdout or ""), "[^\r\n]+") do
+			if #line >= 4 then
+				local status = string.sub(line, 1, 2)
+				local raw = util.trim(string.sub(line, 4))
+				local artifact = string.match(raw, "%-> (.*)$") or raw
+				if artifact ~= "" then
+					table.insert(entries, { status = status, path = artifact })
+				end
+			end
+		end
+		cb(entries, nil)
+	end)
+end
+
+-- Finds a reasonable base ref in a worktree (remote default first).
+function git.detect_base_ref(path: string, cb: (string?) -> ()): ()
+	local candidates = git.base_candidates({})
+	local index = 0
+	local function next_candidate()
+		index += 1
+		local ref = candidates[index]
+		if not ref then
+			cb(nil)
+			return
+		end
+		run({ "git", "-C", path, "rev-parse", "--verify", "--quiet", ref .. "^{commit}" }, 10000, function(result: any)
+			if not result.spawn_error and not result.timed_out and result.status == 0 then
+				cb(ref)
+				return
+			end
+			next_candidate()
+		end)
+	end
+	next_candidate()
+end
+
+-- Counts commits in `base..HEAD` (base may be the fixed upstream shorthand).
+function git.count_ahead(path: string, base_ref: string, cb: (number, string?) -> ()): ()
+	if base_ref ~= "@{u}" and not util.base_ref_ok(base_ref) then
+		cb(0, "invalid base ref")
+		return
+	end
+	if base_ref == "" then
+		cb(0, nil)
+		return
+	end
+	run({ "git", "-C", path, "rev-list", "--count", base_ref .. "..HEAD", "--" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(0, err_text(result))
+			return
+		end
+		cb(math.max(0, tonumber(util.trim(result.stdout)) or 0), nil)
+	end)
+end
+
+-- Returns the subject of the first non-merge commit ahead of `base_ref`.
+function git.first_commit_subject(path: string, base_ref: string, cb: (string?, string?) -> ()): ()
+	if not util.base_ref_ok(base_ref) or base_ref == "" then
+		cb(nil, "invalid base ref")
+		return
+	end
+	run({ "git", "-C", path, "log", "--reverse", "--no-merges", "--format=%s", "-n", "1", base_ref .. "..HEAD", "--" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local subject = util.trim(string.match(tostring(result.stdout or ""), "^[^\r\n]*") or "")
+		cb(if subject ~= "" then subject else nil, nil)
+	end)
+end
+
+-- Creates an immutable `.worktrees/<short-id>` worktree on a new branch.
+-- The fetch is best effort; the add uses an argument vector with `--` before
+-- the path and validates every ref/path component first.
+function git.create_isolated_worktree(repo_root: string, opts: any, cb: (string?, string?) -> ()): ()
+	local o = opts or {}
+	if not repo_root or repo_root == "" then
+		cb(nil, "missing clone folder")
+		return
+	end
+	if string.find(repo_root, "[\r\n]") then
+		cb(nil, "invalid clone folder")
+		return
+	end
+	local root = string.gsub(repo_root, "/+$", "")
+	local short_id = tostring(o.short_id or "")
+	if not string.match(short_id, "^[A-Za-z0-9][A-Za-z0-9_-]*$") or short_id == "." or short_id == ".." then
+		cb(nil, "invalid worktree id")
+		return
+	end
+	local branch = tostring(o.branch or "")
+	if not util.branch_ok(branch) then
+		cb(nil, "invalid branch name: " .. string.sub(branch, 1, 60))
+		return
+	end
+	local base = util.trim(tostring(o.base_ref or ""))
+	if base ~= "" and not util.base_ref_ok(base) then
+		cb(nil, "refusing unsafe base ref: " .. string.sub(base, 1, 60))
+		return
+	end
+	local rel = ".worktrees/" .. short_id
+	local path = root .. "/" .. rel
+	local exists = false
+	pcall(function()
+		exists = tern.fs.exists(path)
+	end)
+	if exists then
+		cb(nil, "worktree directory already exists: " .. rel)
+		return
+	end
+	-- Best-effort fetch; offline/remote failures are ignored.
+	run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(_fetch: any)
+		local argv: { string } = { "git", "-C", root, "worktree", "add", "--no-track", "-b", branch, "--", rel }
+		if base ~= "" then
+			table.insert(argv, base)
+		end
+		run(argv, 60000, function(add: any)
+			if add.spawn_error or add.timed_out or add.status ~= 0 then
+				cb(nil, "git worktree add failed: " .. err_text(add))
+				return
+			end
+			cb(path, nil)
+		end)
+	end)
+end
+
+-- Renames a local branch inside a worktree with `--` before both refs.
+function git.rename_branch(path: string, old_branch: string, new_branch: string, cb: (string?) -> ()): ()
+	if not path or path == "" or not util.branch_ok(old_branch) or not util.branch_ok(new_branch) then
+		cb("invalid branch rename")
+		return
+	end
+	run({ "git", "-C", path, "branch", "-m", "--", old_branch, new_branch }, 20000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
+-- Removes a worktree; the caller must run the strict deletion guard first.
+function git.remove_worktree_raw(repo_root: string, worktree_path: string, force: boolean, cb: (string?) -> ()): ()
+	if not repo_root or repo_root == "" or not worktree_path or worktree_path == "" then
+		cb("missing repository or worktree path")
+		return
+	end
+	local argv: { string } = { "git", "-C", repo_root, "worktree", "remove" }
+	if force then
+		table.insert(argv, "--force")
+	end
+	table.insert(argv, "--")
+	table.insert(argv, worktree_path)
+	run(argv, 60000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
+function git.prune_worktrees(repo_root: string, cb: (string?) -> ()): ()
+	run({ "git", "-C", repo_root, "worktree", "prune" }, 30000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
+-- Deletes a local branch (`-d` clean, `-D` force) with `--` before the name.
+function git.delete_branch_raw(repo_root: string, branch: string, force: boolean, cb: (string?) -> ()): ()
+	if not repo_root or repo_root == "" or not util.branch_ok(branch) then
+		cb("invalid branch name")
+		return
+	end
+	run({ "git", "-C", repo_root, "branch", if force then "-D" else "-d", "--", branch }, 20000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
 	end)
 end
 

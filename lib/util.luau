@@ -480,6 +480,7 @@ function util.filter_items(items: { any }, filter: { state: string, kind: string
 				tostring(it.repo or ""),
 				tostring(it.branch or ""),
 				tostring(it.path or ""),
+				tostring(it.displayName or ""),
 				util.labels_text(it.labels),
 			}, " ")
 			keep = string.find(string.lower(hay), q, 1, true) ~= nil

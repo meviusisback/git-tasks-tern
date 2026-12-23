@@ -12,9 +12,12 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **Orca-style detail.** Open any card for meta, body, labels, assignees, reviewers, checks, merge state and comments rendered as Markdown (code blocks never offer Run for third-party text).
 - **Review actions.** Close/reopen, approve (confirmed), merge with merge/squash/rebase (confirmed), comment — all without leaving Tern.
 - **Open or start a worktree.** Go to worktree opens an idle agent tab in the existing worktree — no prompt is sent. Start worktree creates one and starts the agent with the task prompt; issue cards start issue branches and PR cards offer the PR branch as a base option.
+- **Standalone `+ New worktree` flow.** The list toolbar (GUI and TUI) opens a repo/base selector for local clones, marks repos that need **Clone first**, takes an optional starting note, and creates an immutable `.worktrees/<short-id>` worktree on a provisional `wt/...` branch with **Create & open** or **Create only**.
 - **PR review on demand.** Open PRs get a separate PR review button (`p`) that reuses or creates the worktree and starts a read-only review prompt (diff against base, findings with file:line, no edits or GitHub submissions).
 - **Missing clone?** Clone the repository with `gh repo clone` into one of your clone folders and keep going — or point at an existing local clone path.
 - **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
+- **Automatic names and safe branch renames.** Worktrees are named from their linked PR, first non-merge commit subject, uncommitted summary, or starting note; an unpushed provisional branch follows the commit subject, while pushed/PR-linked branches stay put. Rename manually (`r` or **Rename**) or reset to auto; open Tern tab titles follow the display name.
+- **PR cleanup prompts.** Open PRs show a non-blocking cleanup banner; merged/closed PRs show a prominent prompt in the list and detail view. Cleanup pre-flights dirty files, unpushed commits and open panes, defaults branch deletion on for merged PRs, guards the exact secondary worktree, and requires **Force delete** when local changes would be discarded.
 - **Checkout actions.** Once a worktree exists, see branch/upstream/ahead/behind/changes vs base and run the adaptive git flow: `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, or `View PR`, plus open the checkout folder or the PR.
 - **CI and review at a glance.** Check dots on cards (green passing, red failing, yellow running) and review decision labels.
 - **Host widget.** A `Git Tasks` widget offers the open count and opens the pane when clicked.
@@ -54,11 +57,14 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 
 | Where | Keys |
 | --- | --- |
-| List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
+| List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh (or rename when a worktree is selected), `n` new worktree, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
 | Search / filter field | type, `Backspace`, `Enter` leave, `Tab` next field, `Esc` leave |
 | Detail | `Esc` back, `c` comment, `w` worktree, `p` PR review, `r` reload; buttons for Go to/Start worktree, PR review, close/reopen, approve, merge, copy checkout command, open on GitHub |
 | Comment editor | type, `Enter` newline, `Ctrl+Enter` post, `Esc` leave |
 | Worktree setup | `Tab` next field, `Enter` primary action, `Esc` back |
+| New worktree | `Tab` note field, buttons for `Create & open`, `Create only`, `Clone first`; `Esc` back |
+| Rename worktree | `Tab` name field, `Enter` save, `Reset to auto`, `Esc` cancel |
+| Cleanup | buttons for `Delete worktree` / `Force delete (discard local changes)` / `Cancel`; `Esc` cancel |
 | Settings | `e` repositories, `r` clone folders, `p` pick from GitHub, `Ctrl+S` save, `Tab` fields, `Esc` leave field/back |
 | Repository picker | `↑`/`↓` or `j`/`k` move, `Enter` toggle, `/` filter, `r` refresh, `Esc` back |
 
@@ -75,7 +81,7 @@ A single temporary per-block **Repo** menu narrows the visible list without chan
 
 ## How worktrees open
 
-1. The host half finds or clones the repository, creates `.worktrees/<type>-<number>-<slug>` on a branch (suffixing the branch name on collision), and stores the agent prompt keyed by the worktree path (empty for plain navigation).
+1. The host half finds or clones the repository, creates a worktree under `.worktrees/` (task worktrees use `.worktrees/<type>-<number>-<slug>`; the standalone flow uses an immutable `.worktrees/<short-id>` with a collision-checked `wt/...` provisional branch), and stores the agent prompt keyed by the worktree path (empty for plain navigation). Standalone worktrees persist metadata in `tern.kv` under `worktreeMeta` (display name, PR state, cleanup dismissal).
 2. It opens `tern-git-tasks://open?path=<worktree>` through Tern's link routing.
 3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, command, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If the configured command fails, the seeded action retries with Tern's default agent; if that fails too, it falls back to a plain shell tab in the worktree and toasts the error.
 
@@ -87,7 +93,7 @@ Checkout flow commands run as argument vectors (no shell interpolation); branch 
 
 - **Agent sessions are Tern tabs.** Hermes profiles, model pickers and live Hermes session chips do not apply here; worktrees open through Tern's own agent blocks (`cx.agents:start` for a seeded prompt, `cx.layout:new_tab` with your configured agent command for idle). A skill name can still be seeded into the prompt. A `reopen` handler puts the configured wrapper back when Tern restores a chat after a daemon restart or **Reopen closed tab**.
 - **`gh` CLI only.** The host half always has processes, so there is no browser-side GitHub API token fallback; authenticated `gh` (including `GH_TOKEN`) is the data source.
-- **No standalone "New worktree" toolbar dialog** — start worktrees from an issue/PR card, or use the Worktrees filter to revisit existing ones.
+- **Standalone worktree creation is in the list toolbar** — press `n` or **+ New worktree** for a repository/base form without selecting an issue or PR first.
 - The template is Tern native (`tern.ui` nodes and host blocks), so styling follows the active Tern theme.
 
 ## Development
@@ -98,6 +104,8 @@ Single-package Tern plugin, no build step:
 tern plugin types .          # writes tern.d.luau for luau-lsp (optional)
 tern plugin link .           # load in place; the daemon reloads on save
 tern plugin list             # show loaded plugins and problems
+tern plugin test .           # run tests/*.txt headless scenario tests
+luau tests/worktree_unit.luau  # pure lifecycle/guard unit checks
 ```
 
 Files:
@@ -110,6 +118,7 @@ Files:
 | `lib/util.luau` | Pure helpers: validation, parsing, filtering/sorting, seed messages, dates |
 | `lib/gh.luau` | `gh` process runner, JSON normalization, list/detail/actions |
 | `lib/git.luau` | Clone scanning, worktrees, checkout state, commit/push/PR flows |
+| `lib/worktree.luau` | Worktree metadata, deterministic naming, branch-rename guard, PR lifecycle prompts, cleanup pre-flight and deletion guard |
 | `lib/views.luau` | Tern UI node trees for each screen |
 | `lib/url.luau` | Percent encoding for the custom worktree link |
 

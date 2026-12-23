@@ -525,17 +525,33 @@ function gh.pr_for_branch(repo: string, branch: string, cb: (any) -> ()): ()
 	end
 	gh.run({
 		"pr", "list", "--repo", repo, "--head", branch,
-		"--state", "open", "--limit", "1",
-		"--json", "number,url,title",
+		"--state", "all", "--limit", "10",
+		"--json", "number,url,title,state,updatedAt,createdAt",
 	}, nil, function(result: any)
 		gh_json(result, function(data: any, err: string?)
 			if err or type(data) ~= "table" then
 				cb(nil)
 				return
 			end
-			local row = data[1]
-			if type(row) == "table" and type(row.number) == "number" then
-				cb({ number = row.number, url = tostring(row.url or ""), title = tostring(row.title or "") })
+			local best: any = nil
+			local best_key = ""
+			for _, row in data do
+				if type(row) == "table" and type(row.number) == "number" then
+					local updated = tostring(row.updatedAt or row.createdAt or "")
+					local key = string.format("%s:%012d", updated, tonumber(row.number) or 0)
+					if best == nil or key > best_key then
+						best = row
+						best_key = key
+					end
+				end
+			end
+			if best then
+				cb({
+					number = best.number,
+					url = tostring(best.url or ""),
+					title = tostring(best.title or ""),
+					state = string.upper(tostring(best.state or "OPEN")),
+				})
 			else
 				cb(nil)
 			end
