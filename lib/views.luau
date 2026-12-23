@@ -35,6 +35,12 @@ local function button(label: string, act: string, props: { [string]: any }?): No
 		end
 	end
 	p.actions = { click = act }
+	if p.basis == nil then
+		p.basis = "content"
+	end
+	if p.shrink == nil then
+		p.shrink = 0
+	end
 	local node = ui.button(label, p)
 	return node
 end
@@ -199,6 +205,8 @@ local function filter_select(key: string, label: string, value: string, options:
 		label = label,
 		value = value,
 		options = options,
+		basis = "content",
+		shrink = 0,
 	}), key)
 end
 
@@ -437,18 +445,32 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 	return ui.node("row", { key = "wrap" .. token, grow = 1 }, { card })
 end
 
-local function gui_header(state: any): Node
+local function gui_header(state: any, actions: { Node }?): Node
 	local open = 0
 	for _, it in (state.items or {}) do
 		if it.kind ~= "worktree" and it.state == "OPEN" then
 			open += 1
 		end
 	end
-	return ui.node("row", { key = "guihead", gap = "sm", align = "center" }, {
+	local children: { Node } = {
 		ui.node("avatar", { variant = "square", icon = "list", seed = "git-tasks", size = "lg", title = "Git Tasks" }),
 		ui.text({ ui.span("Git Tasks", "strong"), ui.span("  " .. tostring(#state.repos) .. if #state.repos == 1 then " repo" else " repos", "muted") }),
 		ui.badge(tostring(open) .. " open", if open > 0 then "accent" else "muted"),
-	})
+		-- An empty growing row pushes the primary actions to the right.
+		ui.node("row", { grow = 1 }),
+	}
+	if actions and #actions > 0 then
+		table.insert(children, ui.node("row", {
+			key = "headerActions",
+			gap = "xs",
+			align = "center",
+			wrap = true,
+			justify = "end",
+			basis = "content",
+			shrink = 0,
+		}, actions))
+	end
+	return ui.node("row", { key = "guihead", gap = "sm", align = "center", wrap = true }, children)
 end
 
 local function gui_feed(state: any, cols: number): Node
@@ -516,10 +538,10 @@ function views.list(state: any, cx: BlockCx): BlockView
 	if #state.repos == 0 then
 		local children: { Node } = {
 			ui.md("Pick the repositories to follow. Git Tasks reads issues and pull requests through the GitHub CLI (`gh`), like a local Orca-style Tasks view."),
-			ui.row({
+			ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 				button("Choose repositories", "openSettings", { variant = "primary", size = "sm", icon = "folder" }),
 				button("Pick from GitHub", "openPicker", { size = "sm", icon = "search" }),
-				button("+ New worktree", "newWorktree", { size = "sm", icon = "branch" }),
+				button("New worktree", "newWorktree", { size = "sm", icon = "branch", keys = { "n" } }),
 			}),
 		}
 		return {
@@ -542,7 +564,20 @@ function views.list(state: any, cx: BlockCx): BlockView
 		icon = "search",
 	}))
 
-	-- One line: every filter is a field dropdown, then group + icon actions.
+	-- Filters live in this row; primary actions sit in the GUI header (or a
+	-- separate wrapping row in TUI) so they never crush the selects.
+	local primary_actions: { Node } = {}
+	table.insert(primary_actions, button("New worktree", "newWorktree", {
+		size = "sm",
+		icon = "branch",
+		variant = if state.filter.kind == "worktree" then "primary" else "default",
+		keys = { "n" },
+		title = "Create a new git worktree",
+		basis = "content",
+		shrink = 0,
+	}))
+	table.insert(primary_actions, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", title = "Refresh", keys = { "r" }, basis = "content", shrink = 0 }))
+	table.insert(primary_actions, button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings", basis = "content", shrink = 0 }))
 	local controls: { Node } = {
 		filter_select("stateFilter", "Queue", state.filter.state, STATE_OPTIONS),
 		filter_select("kindFilter", "Type", state.filter.kind, KIND_OPTIONS),
@@ -571,6 +606,8 @@ function views.list(state: any, cx: BlockCx): BlockView
 			value = current_repo,
 			options = repo_options,
 			placeholder = "All repos",
+			basis = "content",
+			shrink = 0,
 		}), "repo"))
 	end
 	table.insert(controls, with_key(ui.node("select", {
@@ -579,6 +616,8 @@ function views.list(state: any, cx: BlockCx): BlockView
 		label = "Sort",
 		value = state.filter.sort,
 		options = SORT_OPTIONS,
+		basis = "content",
+		shrink = 0,
 	}), "sort"))
 	table.insert(controls, ui.node("switch", {
 		key = "group",
@@ -586,21 +625,23 @@ function views.list(state: any, cx: BlockCx): BlockView
 		label = "Group",
 		title = "Group by repository",
 		on = state.filter.group,
+		basis = "content",
+		shrink = 0,
 	}))
-	table.insert(controls, button("+ New worktree", "newWorktree", {
-		size = "sm",
-		icon = "branch",
-		variant = if state.filter.kind == "worktree" then "primary" else "default",
-		keys = { "n" },
-		title = "Create a new git worktree",
-	}))
-	table.insert(controls, button("", "refresh", { size = "sm", icon = "repeat", variant = "quiet", title = "Refresh", keys = { "r" } }))
-	table.insert(controls, button("", "openSettings", { size = "sm", icon = "sliders", variant = "quiet", title = "Settings" }))
 	table.insert(main_children, with_key(ui.node("row", {
 		key = "controls",
-		gap = "xs",
+		gap = "sm",
 		align = "center",
+		wrap = true,
 	}, controls), "controls"))
+	if state.look == "tui" then
+		table.insert(main_children, with_key(ui.node("row", {
+			key = "listActions",
+			gap = "xs",
+			align = "center",
+			wrap = true,
+		}, primary_actions), "listActions"))
+	end
 
 	local visible_now = views.visible(state)
 	for _, it in visible_now do
@@ -614,7 +655,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 	end
 
 	if state.look == "gui" then
-		table.insert(main_children, 1, gui_header(state))
+		table.insert(main_children, 1, gui_header(state, primary_actions))
 		if state.itemsLoading and #(state.items or {}) == 0 then
 			table.insert(main_children, with_key(ui.progress(nil, "Loading tasks across " .. #state.repos .. " repositories…"), "loading"))
 		elseif state.itemsError and #(state.items or {}) == 0 then
@@ -802,9 +843,9 @@ local function detail_header(state: any, item: any): Node
 			table.insert(row_two, btn)
 		end
 	end
-	table.insert(action_rows, ui.row(row_one))
+	table.insert(action_rows, ui.node("row", { gap = "sm", align = "center", wrap = true }, row_one))
 	if #row_two > 0 then
-		table.insert(action_rows, ui.row(row_two))
+		table.insert(action_rows, ui.node("row", { gap = "sm", align = "center", wrap = true }, row_two))
 	end
 	local children: { Node } = {
 		with_key(ui.text({ ui.span(if title ~= "" then title else "(untitled)", "strong") }), "title"),
@@ -896,13 +937,13 @@ local function detail_merge(state: any, item: any): Node?
 		table.insert(children, ui.text({
 			ui.span("Merge this PR (" .. tostring(state.pendingMerge) .. ")? This cannot be undone. ", "strong"),
 		}))
-		table.insert(children, ui.row({
+		table.insert(children, ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Confirm merge", "detail.confirmMerge", { variant = "primary", size = "sm", disabled = state.busy }),
 			button("Cancel", "detail.cancelMerge", { size = "sm" }),
 		}))
 	else
 		table.insert(children, ui.text({ ui.span("Choose a merge method:", "muted") }))
-		table.insert(children, ui.row({
+		table.insert(children, ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Merge commit", "detail.merge=merge", { size = "sm", icon = "merge", disabled = state.busy }),
 			button("Squash", "detail.merge=squash", { size = "sm", icon = "merge", disabled = state.busy }),
 			button("Rebase", "detail.merge=rebase", { size = "sm", icon = "rebase", disabled = state.busy }),
@@ -958,7 +999,7 @@ local function detail_checkout(state: any, item: any): Node?
 			if state.detailCheckoutPr and state.detailCheckoutPr.url and state.detailCheckoutPr.url ~= "" and action.kind ~= "view-pr" then
 				table.insert(btns, button("Open PR #" .. tostring(state.detailCheckoutPr.number or ""), "detail.openPrUrl", { size = "sm", icon = "open" }))
 			end
-			table.insert(info, ui.row(btns))
+			table.insert(info, ui.node("row", { gap = "sm", align = "center", wrap = true }, btns))
 			for _, n in info do
 				table.insert(children, n)
 			end
@@ -1013,7 +1054,7 @@ local function detail_cleanup_prompt(state: any): Node?
 	end
 	return ui.card({ ui.span("Worktree cleanup", "strong") }, {
 		ui.text({ ui.span(prompt.message, if prompt.highlight then "warning strong" else "info strong") }),
-		ui.row({
+		ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Clean up worktree", "detail.cleanupWorktree", { size = "sm", variant = "primary" }),
 			button("Keep", "detail.keepWorktree", { size = "sm" }),
 		}),
@@ -1054,7 +1095,7 @@ function views.detail(state: any, _cx: BlockCx): BlockView
 			placeholder = "Write a comment… (c to focus, Ctrl+Enter to post, Esc to leave)",
 			maxLines = 5,
 		}),
-		ui.row({
+		ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Comment", "detail.comment", {
 				variant = "primary",
 				size = "sm",
@@ -1097,7 +1138,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 			placeholder = "owner/repo\nanother-owner/another-repo",
 			maxLines = 8,
 		}),
-		ui.node("row", { key = "repos_row" }, {
+		ui.node("row", { key = "repos_row", gap = "xs", align = "center", wrap = true }, {
 			button("Pick from GitHub", "settings.pickRepos", { size = "sm", icon = "search" }),
 			button("Clear", "settings.clearRepos", { size = "sm", variant = "quiet" }),
 		}),
@@ -1108,7 +1149,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 			placeholder = "~/repo\n~/repos",
 			maxLines = 6,
 		}),
-		ui.node("row", { key = "roots_row" }, {
+		ui.node("row", { key = "roots_row", gap = "xs", align = "center", wrap = true }, {
 			button("Reset clone folders", "settings.resetRoots", { size = "sm" }),
 		}),
 		with_key(ui.text({ ui.span("Agent command (optional, e.g. omp-sandboxed)", "muted strong") }), "lbl_agent"),
@@ -1117,7 +1158,7 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 			text = state.settingsAgentText,
 			placeholder = "omp-sandboxed",
 		}),
-		ui.node("row", { key = "actions" }, {
+		ui.node("row", { key = "actions", gap = "xs", align = "center", wrap = true }, {
 			button("Save", "settings.save", { variant = "primary", size = "sm", icon = "save" }),
 			button("Back", "settings.back", { size = "sm", icon = "arrow-left" }),
 		}),
@@ -1184,7 +1225,7 @@ function views.picker(state: any, cx: BlockCx): BlockView
 			placeholder = "Filter repositories…",
 			icon = "search",
 		}),
-		ui.node("row", { key = "bar" }, {
+		ui.node("row", { key = "bar", gap = "xs", align = "center", wrap = true }, {
 			button("Back", "picker.back", { size = "sm", icon = "arrow-left" }),
 			button("Refresh", "picker.refresh", { size = "sm", icon = "repeat", busy = state.pickerLoading }),
 			with_key(ui.text({ ui.span(#state.repos .. " selected", "muted") }), "count"),
@@ -1278,7 +1319,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			variant = if active then "primary" else "default",
 		}))
 	end
-	table.insert(main_children, with_key(ui.row(base_buttons), "base_row"))
+	table.insert(main_children, with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, base_buttons), "base_row"))
 
 	table.insert(main_children, with_key(ui.text({ ui.span(if state.setupReview then "Skill for PR review (optional)" else "Skill on start (optional)", "muted strong") }), "lbl_skill"))
 	table.insert(main_children, ui.node("input", {
@@ -1293,7 +1334,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		table.insert(main_children, ui.card({ ui.span("Existing worktree", "strong") }, {
 			ui.text({ ui.span(tostring(state.setupExisting), "muted") }),
 			ui.text({ ui.span("Branch: " .. worktree.safe_text(existing_branch, 200), "muted") }),
-			ui.row({
+			ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 				button(if state.setupReview then "Use existing worktree for PR review" else "Open existing worktree", "setup.openExisting", { variant = "primary", size = "sm", icon = "branch" }),
 				button("Create another worktree", "setup.fresh", { size = "sm", disabled = state.setupBusy }),
 			}),
@@ -1306,7 +1347,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			ui.span(tostring(state.setupCloneRoot), "muted"),
 		}), "clone_info"))
 		local create_label = if state.setupBusy then "Creating…" elseif state.setupReview then "Create worktree & start PR review" else "Create worktree & open agent"
-		table.insert(main_children, with_key(ui.row({
+		table.insert(main_children, with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button(create_label, "setup.create", {
 				variant = "primary",
 				size = "sm",
@@ -1326,7 +1367,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 			placeholder = "~/repo",
 			icon = "folder",
 		}))
-		table.insert(main_children, with_key(ui.row({
+		table.insert(main_children, with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button(if state.setupBusy then "Cloning…" elseif state.setupReview then "Clone & start PR review" else "Clone & start " .. kind_label .. " worktree", "setup.clone", {
 				variant = "primary",
 				size = "sm",
@@ -1337,7 +1378,7 @@ function views.setup(state: any, _cx: BlockCx): BlockView
 		}), "clone_row"))
 	end
 
-	table.insert(main_children, ui.node("row", { key = "nav" }, {
+	table.insert(main_children, ui.node("row", { key = "nav", gap = "xs", align = "center", wrap = true }, {
 		button("Back", "setup.back", { size = "sm", icon = "arrow-left" }),
 	}))
 
@@ -1359,7 +1400,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 	}
 	if state.nwLoading then
 		table.insert(main_children, with_key(ui.progress(nil, "Scanning local clones…"), "loading"))
-		table.insert(main_children, ui.node("row", { key = "nav" }, {
+		table.insert(main_children, ui.node("row", { key = "nav", gap = "xs", align = "center", wrap = true }, {
 			button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left" }),
 		}))
 		return {
@@ -1373,7 +1414,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 	local entries = state.nwEntries or {}
 	if #entries == 0 then
 		table.insert(main_children, ui.md("No local clones found under your clone folders. Pick repositories or change clone folders in Settings."))
-		table.insert(main_children, ui.row({
+		table.insert(main_children, ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left" }),
 			button("Settings", "openSettings", { size = "sm", icon = "sliders" }),
 		}))
@@ -1415,7 +1456,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 			table.insert(main_children, with_key(ui.text({
 				ui.span("Not cloned locally. Clone it into " .. worktree.safe_text(root, 500) .. "/" .. repo_name .. " first.", "warning"),
 			}), "nw_missing"))
-			table.insert(main_children, ui.row({
+			table.insert(main_children, ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 				button(if state.nwCloning then "Cloning…" else "Clone first", "newWorktree.cloneFirst", {
 					size = "sm",
 					icon = "download",
@@ -1467,7 +1508,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 			ui.span(worktree.safe_text(selected_entry.root, 500) .. "/.worktrees/<short-id>", "mono"),
 		}), "nw_where"))
 		local can_create = not state.nwBusy and not state.nwBaseLoading and (state.nwBase or "") ~= ""
-		table.insert(main_children, with_key(ui.row({
+		table.insert(main_children, with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, {
 			button("Create & open", "newWorktree.createOpen", {
 				variant = "primary",
 				size = "sm",
@@ -1482,7 +1523,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 			}),
 		}), "nw_actions"))
 	end
-	table.insert(main_children, ui.node("row", { key = "nav" }, {
+	table.insert(main_children, ui.node("row", { key = "nav", gap = "xs", align = "center", wrap = true }, {
 		button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left", disabled = state.nwBusy or state.nwCloning }),
 	}))
 
@@ -1509,7 +1550,7 @@ function views.rename_worktree(state: any, _cx: BlockCx): BlockView
 	if state.renameError and state.renameError ~= "" then
 		table.insert(main_children, with_key(ui.text({ ui.span(worktree.safe_text(state.renameError, 500), "error") }), "err"))
 	end
-	table.insert(main_children, ui.node("row", { key = "actions" }, {
+	table.insert(main_children, ui.node("row", { key = "actions", gap = "xs", align = "center", wrap = true }, {
 		button("Save", "wt.renameSave", { variant = "primary", size = "sm", icon = "save" }),
 		button("Reset to auto", "wt.renameReset", { size = "sm" }),
 		button("Cancel", "wt.renameCancel", { size = "sm", icon = "arrow-left" }),
@@ -1536,7 +1577,7 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 	}
 	if state.cleanupLoading then
 		table.insert(main_children, with_key(ui.progress(nil, "Checking worktree…"), "loading"))
-		table.insert(main_children, ui.node("row", { key = "actions" }, {
+		table.insert(main_children, ui.node("row", { key = "actions", gap = "xs", align = "center", wrap = true }, {
 			button("Cancel", "cleanup.cancel", { size = "sm", icon = "arrow-left" }),
 		}))
 		return {
@@ -1582,6 +1623,8 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 		table.insert(main_children, ui.node("switch", {
 			key = "cleanupDeleteBranch",
 			variant = "compact",
+			basis = "content",
+			shrink = 0,
 			label = "Also delete local branch " .. branch_name,
 			on = state.cleanupDeleteBranch == true,
 			disabled = state.cleanupBusy or inspect_error,
@@ -1591,6 +1634,8 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 			table.insert(main_children, ui.node("switch", {
 				key = "cleanupForceBranch",
 				variant = "compact",
+				basis = "content",
+				shrink = 0,
 				label = "Force delete local branch " .. branch_name .. " (discards " .. unpushed_n .. " unpushed commit(s))",
 				on = state.cleanupForceBranchDelete == true,
 				disabled = state.cleanupBusy,
@@ -1626,7 +1671,7 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 		}))
 	end
 	table.insert(actions, button("Cancel", "cleanup.cancel", { size = "sm", disabled = state.cleanupBusy }))
-	table.insert(main_children, ui.node("row", { key = "actions" }, actions))
+	table.insert(main_children, ui.node("row", { key = "actions", gap = "xs", align = "center", wrap = true }, actions))
 
 	return {
 		main = ui.col(main_children),
