@@ -60,12 +60,12 @@ local function classify_problem(result: any): { kind: string, text: string, deta
 		or string.find(err, "HTTP 401", 1, true) ~= nil
 		or string.find(err, "not logged into", 1, true) ~= nil
 	if auth then
-		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = util.first_lines(err, 3) }
+		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = util.safe_text(util.first_lines(err, 3)) }
 	end
 	return {
 		kind = "failed",
 		text = "gh exited with status " .. tostring(result.status) .. ".",
-		detail = util.first_lines(err, 6),
+		detail = util.safe_text(util.first_lines(err, 6)),
 	}
 end
 
@@ -129,7 +129,7 @@ local function gh_json(result: any, cb: (any, string?) -> ())
 	end
 	local ok, data = pcall(tern.json.decode, text)
 	if not ok then
-		cb(nil, "gh printed invalid JSON: " .. string.sub(text, 1, 120))
+		cb(nil, "gh printed invalid JSON: " .. util.safe_text(string.sub(text, 1, 120)))
 		return
 	end
 	cb(data, nil)
@@ -143,7 +143,7 @@ local function label_names(labels: any): { string }
 	for _, l in labels do
 		local name = if type(l) == "string" then l else (if type(l) == "table" then (l.name or l.title) else nil)
 		if type(name) == "string" and name ~= "" then
-			table.insert(out, name)
+			table.insert(out, util.safe_text(name))
 		end
 	end
 	return out
@@ -173,10 +173,10 @@ local function normalize_row(repo: string, row: any, kind: string): any
 		kind = kind,
 		repo = repo,
 		number = tonumber(row.number) or 0,
-		title = tostring(row.title or ""),
+		title = util.safe_text(row.title),
 		state = string.upper(tostring(row.state or "")),
 		isDraft = row.isDraft == true or row.draft == true,
-		author = author,
+		author = util.safe_text(author),
 		createdAt = tostring(row.createdAt or row.created_at or ""),
 		updatedAt = tostring(row.updatedAt or row.updated_at or ""),
 		labels = labels,
@@ -184,8 +184,8 @@ local function normalize_row(repo: string, row: any, kind: string): any
 		reviewDecision = tostring(row.reviewDecision or ""),
 		statusCheckRollup = checks,
 		checks = checks,
-		headRefName = tostring(row.headRefName or ""),
-		baseRefName = tostring(row.baseRefName or ""),
+		headRefName = util.safe_text(row.headRefName),
+		baseRefName = util.safe_text(row.baseRefName),
 		isCrossRepository = row.isCrossRepository == true,
 	}
 end
@@ -285,7 +285,7 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 					if not problem_kind then
 						problem_kind = "failed"
 						problem_text = "gh printed something other than a list of " .. kind .. "s."
-						problem_detail = util.first_lines(tostring(result.stdout or ""), 4)
+						problem_detail = util.safe_text(util.first_lines(tostring(result.stdout or ""), 4))
 					end
 					table.insert(slot.errors, "unexpected gh output")
 				else
@@ -419,11 +419,11 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local author = if type(data.author) == "table" then tostring(data.author.login or "") else tostring(data.author or "")
 			local detail = {
 				number = tonumber(data.number) or item.number,
-				title = tostring(data.title or item.title or ""),
+				title = util.safe_text(data.title or item.title or ""),
 				body = tostring(data.body or ""),
 				state = string.upper(tostring(data.state or item.state or "")),
 				isDraft = data.isDraft == true,
-				author = author,
+				author = util.safe_text(author),
 				createdAt = tostring(data.createdAt or ""),
 				updatedAt = tostring(data.updatedAt or ""),
 				url = tostring(data.url or item.url or ""),
@@ -433,8 +433,8 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				comments = comments,
 				reviewDecision = tostring(data.reviewDecision or item.reviewDecision or ""),
 				checks = normalize_checks(data.statusCheckRollup),
-				baseRefName = tostring(data.baseRefName or item.baseRefName or ""),
-				headRefName = tostring(data.headRefName or item.headRefName or ""),
+				baseRefName = util.safe_text(data.baseRefName or item.baseRefName or ""),
+				headRefName = util.safe_text(data.headRefName or item.headRefName or ""),
 				isCrossRepository = data.isCrossRepository == true or item.isCrossRepository == true,
 				mergeable = tostring(data.mergeable or ""),
 				closedAt = tostring(data.closedAt or ""),
@@ -444,8 +444,8 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 	end)
 end
 
-function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
-	gh.run(args, { timeout_ms = 45000 }, function(result: any)
+local function action_result(cb: (string?) -> ()): (any) -> ()
+	return function(result: any)
 		if result.spawn_error then
 			cb(tostring(result.spawn_error))
 			return
@@ -464,7 +464,11 @@ function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
 			return
 		end
 		cb(nil)
-	end)
+	end
+end
+
+function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
+	gh.run(args, { timeout_ms = 45000 }, action_result(cb))
 end
 
 local function valid_item(item: any): boolean
@@ -558,7 +562,7 @@ function gh.clone_repo(repo: string, dest: string, cb: (string?) -> ()): ()
 		cb("invalid repository")
 		return
 	end
-	gh.action({ repo = repo }, { "repo", "clone", repo, dest }, cb)
+	gh.run({ "repo", "clone", repo, dest }, { timeout_ms = gh.CLONE_TIMEOUT_MS }, action_result(cb))
 end
 
 function gh.pr_list_branch(repo: string, branch: string, cb: (any) -> ()): ()

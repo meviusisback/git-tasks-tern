@@ -305,16 +305,32 @@ local function remove_last_char(s: string): string
 	if s == "" then
 		return ""
 	end
-	local i = #s
-	while i > 1 do
-		local b = string.byte(s, i) or 0
+	-- Find the start of the last UTF-8 sequence; a stray continuation byte
+	-- must be dropped without also deleting the valid character before it.
+	local start = #s
+	local steps = 0
+	while start > 1 and steps < 3 do
+		local b = string.byte(s, start) or 0
 		if b >= 0x80 and b < 0xC0 then
-			i -= 1
+			start -= 1
+			steps += 1
 		else
 			break
 		end
 	end
-	return string.sub(s, 1, i - 1)
+	if utf8.len(string.sub(s, start)) == 1 then
+		return string.sub(s, 1, start - 1)
+	end
+	local cut = #s
+	while cut > 0 do
+		local b = string.byte(s, cut) or 0
+		if b >= 0x80 and b < 0xC0 then
+			cut -= 1
+		else
+			break
+		end
+	end
+	return string.sub(s, 1, cut)
 end
 
 local function max_len_for(field: string): number
@@ -599,11 +615,33 @@ local function request_open_worktree(state: State, item: any, path: string, bran
 	if type(pending) ~= "table" then
 		pending = {}
 	end
+	local now = os.time()
+	local queued: { { key: string, at: number } } = {}
+	for key, value in pending do
+		local at = 0
+		if type(value) == "table" and type(value.at) == "number" then
+			at = value.at
+		end
+		if now - at > 3600 then
+			pending[key] = nil
+		else
+			table.insert(queued, { key = key, at = at })
+		end
+	end
+	if #queued >= 20 then
+		table.sort(queued, function(a: { key: string, at: number }, b: { key: string, at: number }): boolean
+			return a.at < b.at
+		end)
+		for i = 1, #queued - 19 do
+			pending[queued[i].key] = nil
+		end
+	end
 	pending[path] = {
 		prompt = seed or "",
 		repo = item and item.repo or "",
 		number = item and item.number or 0,
 		branch = branch or "",
+		at = now,
 	}
 	tern.kv.set("pendingOpen", pending)
 	cx:open("tern-git-tasks://open?path=" .. url.encode(path))
@@ -830,12 +868,21 @@ local function setup_clone(state: State)
 		return
 	end
 	local parent = util.dirname(destRoot)
+	local existed_before = false
+	pcall(function()
+		existed_before = tern.fs.exists(destRoot)
+	end)
 	pcall(tern.fs.mkdir, parent)
 	gh.clone_repo(item.repo, destRoot, function(err: string?)
 		if not alive(state) or state.mode ~= "setup" then
 			return
 		end
 		if err then
+			-- A killed clone leaves a half-written .git that the next attempt
+			-- would mistake for a usable clone.
+			if not existed_before then
+				pcall(tern.fs.remove, destRoot)
+			end
 			state.setupBusy = false
 			state.setupError = "Clone failed: " .. tostring(err)
 			cx:toast("error", state.setupError)
@@ -1402,8 +1449,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if not item then
 			return
 		end
-		if util.external_url_ok(item.url) then
-			cx:open(item.url)
+		local target = util.external_url(item.url)
+		if target then
+			cx:open(target)
 		else
 			cx:toast("error", "Refusing to open a non-GitHub URL.")
 		end
@@ -1412,7 +1460,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	elseif act == "detail.cancelApprove" then
 		state.pendingApprove = false
 	elseif act == "detail.approve" then
-		if not item or state.busy then
+		if not item or state.busy or not state.pendingApprove then
 			return
 		end
 		state.busy = true
@@ -1506,8 +1554,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		end
 	elseif act == "detail.openPrUrl" then
 		local pr = state.detailCheckoutPr
-		if pr and util.external_url_ok(pr.url) then
-			cx:open(pr.url)
+		local target = util.external_url(pr and pr.url)
+		if target then
+			cx:open(target)
 		else
 			cx:toast("error", "No GitHub PR URL to open.")
 		end
@@ -1522,8 +1571,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		if action.kind == "view-pr" then
 			local u = action.url or (state.detailCheckoutPr and state.detailCheckoutPr.url) or ""
-			if util.external_url_ok(u) then
-				cx:open(u)
+			local target = util.external_url(u)
+			if target then
+				cx:open(target)
 			else
 				cx:toast("error", "No GitHub PR URL to open.")
 			end

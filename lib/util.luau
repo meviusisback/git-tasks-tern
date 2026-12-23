@@ -27,6 +27,10 @@ function util.repo_ok(r: any): boolean
 	if owner == "." or owner == ".." or name == "." or name == ".." then
 		return false
 	end
+	-- gh takes a repository as a bare positional in `repo view`/`repo clone`.
+	if string.sub(owner, 1, 1) == "-" or string.sub(name, 1, 1) == "-" then
+		return false
+	end
 	return true
 end
 
@@ -160,7 +164,11 @@ function util.derive_branch_name(item: any): string
 		slug = "task"
 	end
 	local prefix = if item and item.kind == "pr" then "pr" else "issue"
-	return string.format("%s/%d-%s", prefix, tonumber(item and item.number) or 0, slug)
+	local number = tonumber(item and item.number) or 0
+	if not (number >= 0 and number < 2 ^ 53 and number == math.floor(number)) then
+		number = 0
+	end
+	return string.format("%s/%d-%s", prefix, number, slug)
 end
 
 function util.branch_ok(name: string?): boolean
@@ -213,17 +221,55 @@ function util.neutralize_untrusted(text: string?, max: number?): string
 	local limit = max or 500
 	local s = tostring(text or "")
 	s = string.gsub(s, "[\r\n]+", " ")
-	s = string.gsub(s, "</(untrusted[^>]*)>", function(g: string): string
-		return "[/" .. string.lower(g) .. "]"
-	end)
-	s = string.gsub(s, "<(untrusted[^>]*)>", function(g: string): string
-		return "[" .. string.lower(g) .. "]"
+	-- Rewrite every untrusted-tag lookalike, whatever its case or spacing after
+	-- the slash, so the block delimiters cannot be forged from inside the data.
+	s = string.gsub(s, "<(/?)%s*([Uu][Nn][Tt][Rr][Uu][Ss][Tt][Ee][Dd][^>]*)>", function(slash: string, rest: string): string
+		return "[" .. slash .. string.lower(rest) .. "]"
 	end)
 	s = util.trim(s)
 	if #s > limit then
 		s = string.sub(s, 1, limit)
 	end
 	return s
+end
+
+-- Strips control, bidi and zero-width characters from untrusted display text.
+function util.safe_text(value: any, keep_newlines: boolean?): string
+	local s = tostring(value or "")
+	s = string.gsub(s, "[%z\1-\8\11\12\14-\31\127]", "")
+	if not keep_newlines then
+		s = string.gsub(s, "[\r\n\t]+", " ")
+	end
+	s = string.gsub(s, "\226\128[\139-\143\170-\174]", "")
+	s = string.gsub(s, "\226\129[\166-\169]", "")
+	return s
+end
+
+-- Sanitizes untrusted Markdown before a renderer draws it. Code execution off
+-- is not enough: images are still fetched when shown (a remote image is a
+-- beacon), and a file: link opens a local path.
+function util.sanitize_markdown(text: any): string
+	local s = tostring(text or "")
+	s = string.gsub(s, "!%[([^%]]*)%]%b()", "%1")
+	s = string.gsub(s, "!%[([^%]]*)%]%[([^%]]*)%]", "%1")
+	s = string.gsub(s, "!%[([^%]]*)%]", "%1")
+	s = string.gsub(s, "<[Ii][Mm][Gg][^>]*>", "")
+	s = string.gsub(s, "%[([^%]]*)%]%(%s*[Ff][Ii][Ll][Ee]:[^%)]*%)", "%1")
+	return s
+end
+
+-- Branch text for an agent seed. A fork PR's head branch is named by its
+-- author, so only a locally valid branch is shown verbatim; anything else is
+-- neutralized like the body.
+function util.branch_prompt_label(branch_override: string?, item: any): string
+	local raw = util.trim(branch_override or "")
+	if raw == "" then
+		return util.derive_branch_name(item)
+	end
+	if util.branch_ok(raw) then
+		return raw
+	end
+	return util.neutralize_untrusted(raw, 120)
 end
 
 function util.item_ref(item: any): string
@@ -279,7 +325,7 @@ function util.format_seed_message(item: any, skill: string?, body: string?, bran
 	table.insert(lines, "")
 	append_untrusted_item(lines, item, body, "untrusted-issue-content", "changing code")
 	table.insert(lines, "")
-	table.insert(lines, "Branch: " .. (if branch_override and branch_override ~= "" then branch_override else util.derive_branch_name(item)))
+	table.insert(lines, "Branch: " .. util.branch_prompt_label(branch_override, item))
 	return table.concat(lines, "\n")
 end
 
@@ -294,7 +340,7 @@ function util.format_pr_review_message(item: any, skill: string?, body: string?,
 	table.insert(lines, "")
 	append_untrusted_item(lines, item, body, "untrusted-pr-content", "reporting")
 	table.insert(lines, "")
-	table.insert(lines, "Branch: " .. (if branch_override and branch_override ~= "" then branch_override else util.derive_branch_name(item)))
+	table.insert(lines, "Branch: " .. util.branch_prompt_label(branch_override, item))
 	return table.concat(lines, "\n")
 end
 
@@ -303,7 +349,19 @@ function util.external_url_ok(url: string?): boolean
 		return false
 	end
 	local s = util.trim(url)
+	if string.find(s, "[%c%s]") then
+		return false
+	end
 	return string.match(string.lower(s), "^https://github%.com/") ~= nil
+end
+
+-- The URL to open when it passes the allowlist, trimmed, else nil.
+function util.external_url(url: any): string?
+	if type(url) ~= "string" then
+		return nil
+	end
+	local s = util.trim(url)
+	return if util.external_url_ok(s) then s else nil
 end
 
 function util.fmt_age(iso: string?): string

@@ -164,7 +164,7 @@ local function list_problem_view(problem: any, state: any): Node
 	}
 	local kind = tostring(problem.kind or "failed")
 	local children: { Node } = {
-		ui.md(tostring(problem.text or "Could not load tasks.") .. " " .. (help[kind] or "")),
+		ui.md(tostring(problem.text or "Could not load tasks.") .. " " .. (help[kind] or ""), { run = false }),
 	}
 	if problem.detail and problem.detail ~= "" then
 		table.insert(children, ui.code(tostring(problem.detail)))
@@ -205,7 +205,7 @@ local function list_dock(state: any): Node
 	end
 	local warnings = state.itemsWarnings or {}
 	if #warnings > 0 then
-		local first = tostring(warnings[1] or "")
+		local first = util.safe_text(warnings[1] or "")
 		if #first > 150 then
 			first = string.sub(first, 1, 147) .. "…"
 		end
@@ -224,7 +224,13 @@ local function fit_text(s: string, max: number): string
 		return "…"
 	end
 	local len = utf8.len(s)
-	if not len or len <= max then
+	if not len then
+		if #s <= max then
+			return s
+		end
+		return string.sub(s, 1, max - 1) .. "…"
+	end
+	if len <= max then
 		return s
 	end
 	local cut = utf8.offset(s, max)
@@ -668,7 +674,7 @@ local function detail_header(state: any, item: any): Node
 		table.insert(children, ui.text({ ui.span("Working…", "muted") }))
 	end
 	if state.err and state.err ~= "" then
-		table.insert(children, with_key(ui.text({ ui.span(tostring(state.err), "error") }), "err"))
+		table.insert(children, with_key(ui.text({ ui.span(util.safe_text(state.err), "error") }), "err"))
 	end
 	return ui.card(head_spans, children, { icon = if item.kind == "pr" then "merge" else "inbox" })
 end
@@ -764,6 +770,9 @@ local function detail_checkout(state: any, item: any): Node?
 		table.insert(children, ui.text({ ui.span("Checking checkout…", "muted") }))
 	else
 		local st = state.detailCheckout
+		if st.error and st.error ~= "" then
+			table.insert(children, ui.text({ ui.span(tostring(st.error), "warning") }))
+		end
 		if not st.isGit then
 			table.insert(children, ui.text({ ui.span(if st.exists then "Not a git checkout" else "Worktree folder not found", "warning") }))
 		else
@@ -810,14 +819,14 @@ local function detail_description(state: any): Node
 	if state.detailLoading and state.detail == nil then
 		table.insert(children, ui.text({ ui.span("Loading…", "muted") }))
 	elseif state.detailError and state.detailError ~= "" then
-		table.insert(children, ui.text({ ui.span("Detail failed: " .. tostring(state.detailError), "error") }))
+		table.insert(children, ui.text({ ui.span("Detail failed: " .. util.safe_text(state.detailError), "error") }))
 		table.insert(children, ui.row({ button("Retry", "detail.reload", { size = "sm", icon = "repeat" }) }))
 	else
 		local body = tostring(detail.body or "")
 		if util.trim(body) == "" then
 			table.insert(children, ui.text({ ui.span("No description.", "muted") }))
 		else
-			table.insert(children, ui.md(body, { run = false }))
+			table.insert(children, ui.md(util.sanitize_markdown(body), { run = false }))
 		end
 	end
 	return ui.card({ ui.span("Description", "strong") }, children, { icon = "doc" })
@@ -830,10 +839,15 @@ local function detail_comments(state: any): Node?
 		return nil
 	end
 	local children: { Node } = {}
-	for i, c in comments do
-		local head = "@" .. tostring(c.author or "unknown") .. " · " .. tostring(c.createdAt or "")
-		local card_children: { Node } = { ui.md(tostring(c.body or ""), { run = false }) }
+	local shown = math.min(#comments, 30)
+	for i = 1, shown do
+		local c = comments[i]
+		local head = "@" .. util.safe_text(c.author or "unknown") .. " · " .. util.safe_text(c.createdAt or "")
+		local card_children: { Node } = { ui.md(util.sanitize_markdown(c.body), { run = false }) }
 		table.insert(children, with_key(ui.card({ ui.span(head, "muted") }, card_children), "c" .. tostring(i)))
+	end
+	if #comments > shown then
+		table.insert(children, ui.text({ ui.span(tostring(#comments - shown) .. " more comments not shown", "muted") }))
 	end
 	return ui.card({ ui.span("Comments (" .. tostring(#comments) .. ")", "strong") }, children, { icon = "message" })
 end
