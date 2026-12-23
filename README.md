@@ -19,6 +19,7 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **Automatic names and safe branch renames.** Worktrees are named from their linked PR, first non-merge commit subject, uncommitted summary, or starting note; an unpushed provisional branch follows the commit subject, while pushed/PR-linked branches stay put. Rename manually (`r` or **Rename**) or reset to auto; open Tern tab titles follow the display name.
 - **PR cleanup prompts.** Open PRs show a non-blocking cleanup banner; merged/closed PRs show a prominent prompt in the list and detail view. Cleanup pre-flights dirty files, unpushed commits and open panes, defaults branch deletion on for merged PRs, guards the exact secondary worktree, and requires **Force delete** when local changes would be discarded.
 - **Checkout actions.** Once a worktree exists, see branch/upstream/ahead/behind/changes vs base and run the adaptive git flow: `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, or `View PR`, plus open the checkout folder or the PR.
+- **T3-style diff viewer.** Press `d` or **View diff** on any worktree card/detail to open the native Tern diff mode: Uncommitted/Branch/Commits scopes with a commit picker (up to 100), automatic merge-base or local/remote base ref, aggregate `+adds -dels` and file count, Unified/Split and Wrap toggles, Hide whitespace (`-w`), Hide tests, Expand/Collapse all, a persisted file tree, resizable per-file collapsible cards, native `diff`, and status badges. Patches load in two phases with 200 KB / 3,000-line caps and at most 15 auto-expanded files; collapsed, binary and large files have click-to-load placeholders. Click a diff line to copy `path:line`, or Shift-click to queue a review note wrapped in `<untrusted-diff>`. **Pop out** opens a dedicated side-by-side `Diff` block (`git-tasks.diff`) through a capability-checked worktree link.
 - **CI and review at a glance.** Check dots on cards (green passing, red failing, yellow running) and review decision labels.
 - **Host widget.** A `Git Tasks` widget offers the open count and opens the pane when clicked.
 - **Stale-work safety.** Parallel repository loads are generation-guarded; worktree creation, clone, comment and action callbacks ignore results after a block restart or close.
@@ -57,9 +58,10 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 
 | Where | Keys |
 | --- | --- |
-| List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh (or rename when a worktree is selected), `n` new worktree, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
+| List | `↑`/`↓` or `k`/`j` move, `Home`/`End`, `PageUp`/`PageDown`, `Enter` open (double-click too), `/` search, `r` refresh (or rename when a worktree is selected), `d` diff (selected worktree), `n` new worktree, `f` cycle state, `t` cycle kind, `o` cycle sort, `g` toggle group, `w` worktree, `,` settings, `Esc` clear search |
 | Search / filter field | type, `Backspace`, `Enter` leave, `Tab` next field, `Esc` leave |
-| Detail | `Esc` back, `c` comment, `w` worktree, `p` PR review, `r` reload; buttons for Go to/Start worktree, PR review, close/reopen, approve, merge, copy checkout command, open on GitHub |
+| Detail | `Esc` back, `c` comment, `w` worktree, `p` PR review, `d` diff, `r` reload; buttons for Go to/Start worktree, View diff, PR review, close/reopen, approve, merge, copy checkout command, open on GitHub |
+| Diff | `Esc`/`b` back (inline), `r` refresh, `t` file tree, `u` unified, `s` split, `w` wrap, `h` hide whitespace; line click copies `path:line`, Shift-click queues an `<untrusted-diff>` review note; header has scope/commit/base, Expand/Collapse all, File tree, Pop out |
 | Comment editor | type, `Enter` newline, `Ctrl+Enter` post, `Esc` leave |
 | Worktree setup | `Tab` next field, `Enter` primary action, `Esc` back |
 | New worktree | `Tab` note field, buttons for `Create & open`, `Create only`, `Clone first`; `Esc` back |
@@ -106,23 +108,25 @@ tern plugin link .           # load in place; the daemon reloads on save
 tern plugin list             # show loaded plugins and problems
 tern plugin test .           # run tests/*.txt headless scenario tests
 luau tests/worktree_unit.luau  # pure lifecycle/guard unit checks
+luau tests/diff_unit.luau      # diff parsing/argv/caps/notes/async guard checks
 ```
 
 Files:
 
 | File | Holds |
 | --- | --- |
-| `plugin.toml` | Manifest: `git-tasks` plugin, `tasks` block, host + window halves |
+| `plugin.toml` | Manifest: `git-tasks` plugin, `tasks` and `diff` blocks, host + window halves |
 | `host.luau` | Block state, list/detail/setup/settings/picker flows, actions, keys/events, widget |
 | `window.luau` | Open/focus command, key bind, `tern-git-tasks://` link routing to agent tabs |
 | `lib/util.luau` | Pure helpers: validation, parsing, filtering/sorting, seed messages, dates |
 | `lib/gh.luau` | `gh` process runner, JSON normalization, list/detail/actions |
 | `lib/git.luau` | Clone scanning, worktrees, checkout state, commit/push/PR flows |
 | `lib/worktree.luau` | Worktree metadata, deterministic naming, branch-rename guard, PR lifecycle prompts, cleanup pre-flight and deletion guard |
-| `lib/views.luau` | Tern UI node trees for each screen |
+| `lib/diff.luau` | Diff parsing, argv validation, patch caps, flattened tree, untrusted review notes and guarded async loaders |
+| `lib/views.luau` | Tern UI node trees for each screen, including the native diff viewer |
 | `lib/url.luau` | Percent encoding for the custom worktree link |
 
-Security: repository names, branch names and base refs are validated; commands use argument vectors; external links only open `https://github.com/`; third-party Markdown is rendered with code execution disabled; untrusted text is neutralized in agent seeds.
+Security: repository names, branch names, base refs, commit ids, worktree paths and diff paths are validated; git/gh commands use argument vectors with `--` separators (`--no-ext-diff --no-textconv` for patches) and no shell interpolation; the diff pop-out link requires a pending `kind = "diff"` capability with TTL/cap checks; diff text is sanitized of controls/bidi/ANSI and untrusted tag lookalikes, and review notes are wrapped in literal `<untrusted-diff>` tags; external links only open `https://github.com/`; third-party Markdown is rendered with code execution disabled; untrusted text is neutralized in agent seeds.
 
 ## License
 
