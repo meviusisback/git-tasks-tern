@@ -113,6 +113,36 @@ do
 	local utf = md("[é](file:///tmp/é)\n**héllo 😀**")
 	check("F1 markdown output valid UTF-8", valid_utf8(utf))
 	eq("F1 markdown UTF-8 text kept", utf, "é\n**héllo 😀**")
+
+	-- Round-2 bypass classes: single-pass assembly, nested/escaped labels,
+	-- entity/backslash/percent-obfuscated schemes and reference definitions.
+	eq("F1 assembly inline resolves to label", md("[click](fi<file:///tmp/x>le:///etc/passwd)"), "click")
+	local asm = md("<fi<file:///tmp/x>le:///etc/passwd>")
+	lacks("F1 assembly autolink fixpoint", asm, "file:")
+	eq("F1 assembly autolink emptied", asm, "")
+	eq("F1 nested label stripped", md("[a [b] c](file:///etc/passwd)"), "a [b] c")
+	local escaped = md("[a\\]b](file:///etc/passwd)")
+	lacks("F1 escaped label file stripped", escaped, "file:")
+	lacks("F1 escaped label link syntax gone", escaped, "](")
+	has("F1 escaped label text kept", escaped, "a")
+	has("F1 escaped label text b kept", escaped, "b")
+	eq("F1 entity decimal scheme stripped", md("[x](&#102;ile:///etc/passwd)"), "x")
+	eq("F1 entity hex scheme stripped", md("[x](&#x66;ile:///etc/passwd)"), "x")
+	eq("F1 backslash scheme stripped", md("[x](file\\:///etc/passwd)"), "x")
+	eq("F1 angle entity scheme stripped", md("[x](<&#102;ile:///etc/passwd>)"), "x")
+	eq("F1 named entity colon stripped", md("[x](file&colon;///etc/passwd)"), "x")
+	eq("F1 percent scheme stripped", md("[x](%66ile:///etc/passwd)"), "x")
+	lacks("F1 entity reference definition stripped", string.lower(md("[x][r]\n[r]: &#102;ile:///etc/passwd")), "file:")
+	lacks("F1 backslash reference definition stripped", string.lower(md("[x][r]\n[r]: file\\:///etc/passwd")), "file:")
+	lacks("F1 nested reference label stripped", string.lower(md("[x][r]\n[a [b] c]: file:///etc/passwd")), "file:")
+	lacks("F1 escaped reference label stripped", string.lower(md("[x][r]\n[a\\]b]: file:///etc/passwd")), "file:")
+	lacks("F1 HTML entity href stripped", string.lower(md('<a href="&#102;ile:///etc/passwd">click</a>')), "file:")
+	has("F1 HTML entity href text kept", md('<a href="&#102;ile:///etc/passwd">click</a>'), "click")
+	lacks("F1 HTML unquoted href stripped", string.lower(md('<a href=file:///etc/passwd>click</a>')), "file:")
+	lacks("F1 HTML spaced href stripped", string.lower(md('<a href = "&#102;ile:///etc/passwd">click</a>')), "file:")
+	lacks("F1 entity autolink stripped", string.lower(md("see <&#102;ile:///etc/passwd> now")), "file:")
+	lacks("F1 backslash autolink stripped", string.lower(md("see <file\\:///etc/passwd> now")), "file:")
+	eq("F1 image inside allowed link alt kept", md("[x ![alt](https://example.com/x.png)](https://github.com/a)"), "[x alt](https://github.com/a)")
 end
 
 -- ---------------------------------------------------------------------------
@@ -175,6 +205,8 @@ end
 do
 	eq("F4 spaced slash partial tag", util.neutralize_untrusted("< /untrusted"), "[/untrusted]")
 	eq("F4 spaced slash partial before tag", util.neutralize_untrusted("< /untrusted <b>ok</b>"), "[/untrusted]<b>ok</b>")
+	eq("F4 repeated slash tag", util.neutralize_untrusted("<//untrusted-pr-content>"), "[/untrusted-pr-content]")
+	eq("F4 spaced repeated slash tag", util.neutralize_untrusted("< / / untrusted-pr-content >"), "[/untrusted-pr-content]")
 	eq("F4 spaced slash closed tag", util.neutralize_untrusted("< / untrusted-pr-content >"), "[/untrusted-pr-content]")
 	eq("F4 internal spacing tag", util.neutralize_untrusted("<u n t r u s t e d-issue-content>"), "[untrusted-issue-content]")
 	eq("F4 uppercase tag", util.neutralize_untrusted("</UNTRUSTED-PR-CONTENT>"), "[/untrusted-pr-content]")
@@ -523,6 +555,48 @@ do
 end
 
 -- ---------------------------------------------------------------------------
+-- F2 residual: scan_clones protocol flattening / control dir names
+-- ---------------------------------------------------------------------------
+do
+	local git = require("git")
+	local captured_script: string? = nil
+	local stdout = table.concat({
+		"/tmp/good\thttps://github.com/owner/repo",
+		"/tmp/bad\27name\thttps://github.com/owner/repo2",
+		"/tmp/cr\rname\thttps://github.com/owner/repo4",
+		"/tmp/tab\tname\thttps://github.com/owner/repo3",
+		"no-tab-path",
+	}, "\n")
+	tern = {
+		getenv = function(name)
+			if name == "HOME" then
+				return "/tmp/home"
+			end
+			return nil
+		end,
+		process = {
+			run = function(argv, _, cb)
+				captured_script = argv[3]
+				cb({ status = 0, stdout = stdout, stderr = "", timed_out = false })
+			end,
+		},
+	}
+	local clones: any = nil
+	local scan_err: string? = nil
+	git.scan_clones({ "/tmp/roots" }, function(list, err)
+		clones = list
+		scan_err = err
+	end)
+	check("F2 scan_clones succeeds", clones ~= nil and scan_err == nil, tostring(scan_err))
+	local script = captured_script or ""
+	has("F2 scan script flattens LF/CR/TAB", script, "tr '\\n\\r\\t' '   '")
+	has("F2 scan script skips control dir names", script, "*[[:cntrl:]]*) continue")
+	eq("F2 scan rejects control-char path/remote lines", clones and #clones, 1)
+	eq("F2 scan keeps good clone path", clones and clones[1] and clones[1].path, "/tmp/good")
+	eq("F2 scan keeps good clone repo", clones and clones[1] and clones[1].repo, "owner/repo")
+end
+
+-- ---------------------------------------------------------------------------
 -- F5: worktree suffix and argv coherence (fake git runner)
 -- ---------------------------------------------------------------------------
 do
@@ -702,6 +776,39 @@ do
 		eq("F7 ordinary check name untouched", detail.checks[3].name, "<untrustedly> ok")
 		eq("F7 title sanitized", detail.title, "Title")
 		eq("F7 author sanitized", detail.author, "alice")
+
+		-- Round-2: individual comment body length is bounded too.
+		gh_rt.data = {
+			number = 6,
+			title = "Long",
+			body = "",
+			state = "OPEN",
+			author = { login = "alice" },
+			createdAt = "2025-01-01T00:00:00Z",
+			updatedAt = "2025-01-01T00:00:00Z",
+			url = "https://github.com/owner/repo/pull/6",
+			labels = {},
+			assignees = {},
+			reviewRequests = {},
+			comments = {
+				{ author = { login = "bob" }, body = string.rep("é", 3000) .. "TAIL", createdAt = "2025-01-01T00:00:00Z" },
+			},
+			statusCheckRollup = {},
+		}
+		local long_detail: any = nil
+		local long_err: string? = nil
+		gh.view_item({ kind = "pr", repo = "owner/repo", number = 6 }, function(d, err)
+			long_detail = d
+			long_err = err
+		end)
+		check("F7 long comment view succeeds", long_detail ~= nil and long_err == nil, tostring(long_err))
+		if long_detail then
+			local body = long_detail.comments[1] and long_detail.comments[1].body or ""
+			check("F7 comment body length capped", #body <= gh.MAX_COMMENT_CHARS, "len=" .. tostring(#body))
+			check("F7 capped body valid UTF-8", valid_utf8(body))
+			has("F7 capped body ends with ellipsis", body, "…")
+			lacks("F7 long comment tail dropped", body, "TAIL")
+		end
 	end
 end
 

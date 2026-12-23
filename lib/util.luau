@@ -261,7 +261,7 @@ function util.neutralize_untrusted(text: string?, max: number?): string
 	local function rewrite(inner: string): string?
 		local compact = string.gsub(inner, "%s+", "")
 		local slash = ""
-		if string.sub(compact, 1, 1) == "/" then
+		while string.sub(compact, 1, 1) == "/" do
 			slash = "/"
 			compact = string.sub(compact, 2)
 		end
@@ -412,24 +412,613 @@ function util.safe_text(value: any, keep_newlines: boolean?): string
 	return table.concat(out)
 end
 
--- Sanitizes untrusted Markdown before a renderer draws it. Code execution off
--- is not enough: images are still fetched when shown (a remote image is a
--- beacon), and a file: link opens a local path.
+-- Sanitizes untrusted Markdown before a renderer draws it. Images are
+-- dropped (a remote image is a beacon); link destinations are strictly
+-- http(s) allowlisted across inline, reference, autolink and HTML forms
+-- after entity/backslash/percent decoding, preserving link/alt text. The
+-- structural scan handles nested/escaped labels and repeats to a fixpoint so
+-- removing one construct cannot assemble a new live link.
+
+local NAMED_ENTITIES: { [string]: string } = {
+	colon = ":",
+	sol = "/",
+	bsol = "\\",
+	Tab = "\t",
+	NewLine = "\n",
+	lpar = "(",
+	rpar = ")",
+	period = ".",
+	num = "#",
+	percnt = "%",
+	amp = "&",
+	lt = "<",
+	gt = ">",
+	quot = "\"",
+	apos = "'",
+	nbsp = " ",
+}
+
+local function encode_codepoint(cp: number): string
+	if cp < 0 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF) then
+		return "\239\191\189"
+	end
+	if cp <= 0x7F then
+		return string.char(cp)
+	end
+	if cp <= 0x7FF then
+		return string.char(0xC0 + (cp // 64), 0x80 + (cp % 64))
+	end
+	if cp <= 0xFFFF then
+		return string.char(0xE0 + (cp // 4096), 0x80 + ((cp // 64) % 64), 0x80 + (cp % 64))
+	end
+	return string.char(0xF0 + (cp // 262144), 0x80 + ((cp // 4096) % 64), 0x80 + ((cp // 64) % 64), 0x80 + (cp % 64))
+end
+
+local function decode_entities(s: string): string
+	for _ = 1, 8 do
+		local before = s
+		s = string.gsub(s, "&#[xX]([0-9A-Fa-f]+);?", function(hex: string): string
+			local cp = tonumber(hex, 16)
+			if cp then
+				return encode_codepoint(cp)
+			end
+			return "&#" .. hex .. ";"
+		end)
+		s = string.gsub(s, "&#([0-9]+);?", function(dec: string): string
+			local cp = tonumber(dec, 10)
+			if cp then
+				return encode_codepoint(cp)
+			end
+			return "&#" .. dec .. ";"
+		end)
+		s = string.gsub(s, "&([A-Za-z][A-Za-z0-9]*);", function(name: string): string
+			local r = NAMED_ENTITIES[name]
+			return if r ~= nil then r else "&" .. name .. ";"
+		end)
+		if s == before then
+			break
+		end
+	end
+	return s
+end
+
+local function decode_percent(s: string): string
+	for _ = 1, 8 do
+		local before = s
+		s = string.gsub(s, "%%(%x%x)", function(hex: string): string
+			return string.char(tonumber(hex, 16) or 63)
+		end)
+		if s == before then
+			break
+		end
+	end
+	return s
+end
+
+local function normalize_destination(raw: string): string
+	local s = raw
+	for _ = 1, 4 do
+		local before = s
+		s = decode_entities(s)
+		s = string.gsub(s, "\\", "")
+		s = decode_percent(s)
+		if s == before then
+			break
+		end
+	end
+	s = decode_entities(s)
+	s = string.gsub(s, "\\", "")
+	s = util.safe_text(s, false)
+	s = string.gsub(s, "%s+", "")
+	return string.lower(s)
+end
+
+local function destination_allowed(raw: string): boolean
+	return string.match(normalize_destination(raw), "^https?://") ~= nil
+end
+
+local function is_space_byte(b: number?): boolean
+	return b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13
+end
+
+local function find_code_span_end(s: string, i: number): number?
+	local n = #s
+	local run = 0
+	while i + run <= n and string.byte(s, i + run) == 96 do
+		run += 1
+	end
+	local j = i + run
+	while j <= n do
+		if string.byte(s, j) == 96 then
+			local r = 0
+			while j + r <= n and string.byte(s, j + r) == 96 do
+				r += 1
+			end
+			if r == run then
+				return j + r
+			end
+			j += r
+		else
+			j += 1
+		end
+	end
+	return nil
+end
+
+-- Finds the `]` matching the `[` at `open`, honouring nesting, backslash
+-- escapes and code spans inside the label.
+local function find_matching_bracket(s: string, open: number): number?
+	local n = #s
+	local i = open + 1
+	local depth = 1
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 92 then
+			i += 2
+		elseif b == 96 then
+			local after = find_code_span_end(s, i)
+			if after then
+				i = after
+			else
+				i += 1
+			end
+		elseif b == 91 then
+			depth += 1
+			i += 1
+		elseif b == 93 then
+			depth -= 1
+			if depth == 0 then
+				return i
+			end
+			i += 1
+		else
+			i += 1
+		end
+	end
+	return nil
+end
+
+-- Parses the destination at `open_paren`. Returns (link_end, raw_dest,
+-- dest_stop): link_end covers the closing `)`, raw_dest is what must be
+-- decoded/allowlisted, and dest_stop is just after the destination token even
+-- when a malformed title prevents finding the closing `)`.
+local function parse_inline_link(s: string, open_paren: number): (number?, string?, number?)
+	local n = #s
+	local i = open_paren + 1
+	while i <= n and is_space_byte(string.byte(s, i)) do
+		i += 1
+	end
+	if i > n then
+		return nil, nil, i
+	end
+	local dest_start
+	local dest_end
+	local dest_stop
+	if string.byte(s, i) == 60 then
+		i += 1
+		dest_start = i
+		local closed = false
+		while i <= n do
+			local c = string.byte(s, i)
+			if c == 92 then
+				i += 2
+			elseif c == 62 then
+				dest_end = i - 1
+				i += 1
+				dest_stop = i
+				closed = true
+				break
+			elseif c == 10 or c == 13 then
+				break
+			else
+				i += 1
+			end
+		end
+		if not closed then
+			return nil, nil, dest_stop or i
+		end
+	else
+		dest_start = i
+		local paren_depth = 0
+		local ended = false
+		while i <= n do
+			local c = string.byte(s, i)
+			if c == 92 then
+				i += 2
+			elseif c == 40 then
+				paren_depth += 1
+				i += 1
+			elseif c == 41 then
+				if paren_depth == 0 then
+					dest_end = i - 1
+					dest_stop = i
+					ended = true
+					break
+				end
+				paren_depth -= 1
+				i += 1
+			elseif is_space_byte(c) then
+				dest_end = i - 1
+				dest_stop = i
+				ended = true
+				break
+			else
+				i += 1
+			end
+		end
+		if not ended then
+			return nil, nil, i
+		end
+	end
+	local raw_dest = string.sub(s, dest_start, dest_end)
+	local j = i
+	while j <= n and is_space_byte(string.byte(s, j)) do
+		j += 1
+	end
+	if j > n then
+		return nil, raw_dest, dest_stop
+	end
+	if string.byte(s, j) == 41 then
+		return j, raw_dest, dest_stop
+	end
+	local qb = string.byte(s, j)
+	local close_q = nil
+	if qb == 34 then
+		close_q = 34
+	elseif qb == 39 then
+		close_q = 39
+	elseif qb == 40 then
+		close_q = 41
+	else
+		return nil, raw_dest, dest_stop
+	end
+	j += 1
+	local closed_q = false
+	while j <= n do
+		local c = string.byte(s, j)
+		if c == 92 then
+			j += 2
+		elseif c == close_q then
+			j += 1
+			closed_q = true
+			break
+		else
+			j += 1
+		end
+	end
+	if not closed_q then
+		return nil, raw_dest, dest_stop
+	end
+	while j <= n and is_space_byte(string.byte(s, j)) do
+		j += 1
+	end
+	if j <= n and string.byte(s, j) == 41 then
+		return j, raw_dest, dest_stop
+	end
+	return nil, raw_dest, dest_stop
+end
+
+local function find_tag_end(s: string, start_i: number): number?
+	local n = #s
+	local quote: number? = nil
+	local i = start_i + 1
+	while i <= n do
+		local b = string.byte(s, i)
+		if quote then
+			if b == quote then
+				quote = nil
+			end
+			i += 1
+		elseif b == 34 or b == 39 then
+			quote = b
+			i += 1
+		elseif b == 62 then
+			return i
+		elseif b == 60 then
+			return nil
+		else
+			i += 1
+		end
+	end
+	return nil
+end
+
+local function is_img_tag(inner: string): boolean
+	local lower = string.lower(inner)
+	if string.match(lower, "^%s*/?%s*img$") then
+		return true
+	end
+	return string.match(lower, "^%s*/?%s*img[%s/]") ~= nil
+end
+
+local function tag_has_disallowed_url(tag: string): boolean
+	local lower = string.lower(tag)
+	local n = #tag
+	local cursor = 1
+	while cursor <= n do
+		local href_at = string.find(lower, "href", cursor, true)
+		local src_at = string.find(lower, "src", cursor, true)
+		local at
+		local attr_len
+		if href_at and (not src_at or href_at <= src_at) then
+			at = href_at
+			attr_len = 4
+		elseif src_at then
+			at = src_at
+			attr_len = 3
+		else
+			break
+		end
+		cursor = at + attr_len
+		local prev = if at > 1 then string.byte(tag, at - 1) else nil
+		local prev_word = prev ~= nil
+			and ((prev >= 48 and prev <= 57) or (prev >= 65 and prev <= 90) or (prev >= 97 and prev <= 122) or prev == 95 or prev == 45)
+		if not prev_word then
+			local j = at + attr_len
+			while j <= n and is_space_byte(string.byte(tag, j)) do
+				j += 1
+			end
+			if j <= n and string.byte(tag, j) == 61 then
+				j += 1
+				while j <= n and is_space_byte(string.byte(tag, j)) do
+					j += 1
+				end
+				local val: string? = nil
+				if j <= n then
+					local q = string.byte(tag, j)
+					if q == 34 or q == 39 then
+						local close = string.find(tag, string.char(q), j + 1, true)
+						if close then
+							val = string.sub(tag, j + 1, close - 1)
+							cursor = close + 1
+						else
+							val = string.sub(tag, j + 1)
+							cursor = n + 1
+						end
+					else
+						local start = j
+						while j <= n and not is_space_byte(string.byte(tag, j)) and string.byte(tag, j) ~= 62 do
+							j += 1
+						end
+						val = string.sub(tag, start, j - 1)
+						cursor = j
+					end
+				end
+				if val ~= nil and val ~= "" and not destination_allowed(val) then
+					return true
+				end
+			end
+		end
+	end
+	return false
+end
+
+local function check_ref_definition(line: string, next_line: string?): (boolean, boolean)
+	local n = #line
+	local i = 1
+	while i <= n do
+		local b = string.byte(line, i)
+		if b == 92 then
+			i += 2
+		elseif b == 91 then
+			local close = find_matching_bracket(line, i)
+			if close and close > i + 1 and close + 1 <= n and string.byte(line, close + 1) == 58 then
+				local prefix = string.sub(line, 1, i - 1)
+				if string.match(prefix, "^[%s>%+%-%*%d%.%)]*$") then
+					local j = close + 2
+					while j <= n and is_space_byte(string.byte(line, j)) do
+						j += 1
+					end
+					local dest: string? = nil
+					local used_next = false
+					if j > n and next_line then
+						local k = 1
+						while k <= #next_line and is_space_byte(string.byte(next_line, k)) do
+							k += 1
+						end
+						if k <= #next_line then
+							line = next_line
+							n = #line
+							j = k
+							used_next = true
+						end
+					end
+					if j <= n then
+						if string.byte(line, j) == 60 then
+							local start = j + 1
+							local k = start
+							while k <= n do
+								local c = string.byte(line, k)
+								if c == 92 then
+									k += 2
+								elseif c == 62 then
+									dest = string.sub(line, start, k - 1)
+									break
+								else
+									k += 1
+								end
+							end
+						else
+							local start = j
+							while j <= n and not is_space_byte(string.byte(line, j)) do
+								j += 1
+							end
+							dest = string.sub(line, start, j - 1)
+						end
+					end
+					if dest ~= nil and not destination_allowed(dest) then
+						return true, used_next
+					end
+					return false, false
+				end
+			end
+			i += 1
+		else
+			i += 1
+		end
+	end
+	return false, false
+end
+
+local function strip_bad_reference_definitions(s: string): string
+	local out: { string } = {}
+	local n = #s
+	local start = 1
+	local skip_next = false
+	while start <= n do
+		local nl = string.find(s, "\n", start, true)
+		local line_end = if nl then nl - 1 else n
+		local line = string.sub(s, start, line_end)
+		local next_start = if nl then nl + 1 else n + 1
+		local next_line: string? = nil
+		if nl then
+			local nl2 = string.find(s, "\n", next_start, true)
+			local next_end = if nl2 then nl2 - 1 else n
+			next_line = string.sub(s, next_start, next_end)
+		end
+		if skip_next then
+			skip_next = false
+			if nl then
+				table.insert(out, "\n")
+			end
+		else
+			local bad, uses_next = check_ref_definition(line, next_line)
+			if bad then
+				if uses_next then
+					skip_next = true
+				end
+			else
+				table.insert(out, line)
+			end
+			if nl then
+				table.insert(out, "\n")
+			end
+		end
+		start = next_start
+	end
+	return table.concat(out)
+end
+
+local sanitize_markdown_pass: (string) -> string
+
+sanitize_markdown_pass = function(s: string): string
+	s = strip_bad_reference_definitions(s)
+	local out: { string } = {}
+	local n = #s
+	local i = 1
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 92 then
+			table.insert(out, "\\")
+			i += 1
+		elseif b == 33 and i + 1 <= n and string.byte(s, i + 1) == 91 then
+			local close = find_matching_bracket(s, i + 1)
+			if close then
+				local alt = string.sub(s, i + 2, close - 1)
+				local after = close + 1
+				if after <= n and string.byte(s, after) == 40 then
+					local link_end, _raw_dest, dest_stop = parse_inline_link(s, after)
+					table.insert(out, alt)
+					if link_end ~= nil then
+						i = link_end + 1
+					elseif dest_stop ~= nil and dest_stop > after then
+						i = dest_stop
+					else
+						i = after + 1
+					end
+				elseif after <= n and string.byte(s, after) == 91 then
+					local close2 = find_matching_bracket(s, after)
+					table.insert(out, alt)
+					i = if close2 then close2 + 1 else after
+				else
+					table.insert(out, alt)
+					i = close + 1
+				end
+			else
+				table.insert(out, "!")
+				i += 1
+			end
+		elseif b == 91 then
+			local close = find_matching_bracket(s, i)
+			if close then
+				local label = string.sub(s, i + 1, close - 1)
+				local after = close + 1
+				if after <= n and string.byte(s, after) == 40 then
+					local link_end, raw_dest, dest_stop = parse_inline_link(s, after)
+					if raw_dest ~= nil then
+						if link_end ~= nil and destination_allowed(raw_dest) then
+							local clean_label = sanitize_markdown_pass(label)
+							table.insert(out, "[" .. clean_label .. "]" .. string.sub(s, close + 1, link_end))
+							i = link_end + 1
+						else
+							table.insert(out, label)
+							if link_end ~= nil then
+								i = link_end + 1
+							elseif dest_stop ~= nil and dest_stop > after then
+								i = dest_stop
+							else
+								i = after + 1
+							end
+						end
+					else
+						table.insert(out, "[")
+						i += 1
+					end
+				elseif after <= n and string.byte(s, after) == 91 then
+					local close2 = find_matching_bracket(s, after)
+					if close2 then
+						local clean_label = sanitize_markdown_pass(label)
+						table.insert(out, "[" .. clean_label .. "]" .. string.sub(s, close + 1, close2))
+						i = close2 + 1
+					else
+						table.insert(out, "[")
+						i += 1
+					end
+				else
+					table.insert(out, "[")
+					i += 1
+				end
+			else
+				table.insert(out, "[")
+				i += 1
+			end
+		elseif b == 60 then
+			local tag_end = find_tag_end(s, i)
+			if tag_end then
+				local inner = string.sub(s, i + 1, tag_end - 1)
+				local remove = false
+				if is_img_tag(inner) then
+					remove = true
+				elseif string.find(inner, "%s") ~= nil and tag_has_disallowed_url(inner) then
+					remove = true
+				elseif string.match(normalize_destination(inner), "^%a[%w%+%.%-]*:") and not destination_allowed(inner) then
+					remove = true
+				end
+				if not remove then
+					table.insert(out, string.sub(s, i, tag_end))
+				end
+				i = tag_end + 1
+			else
+				table.insert(out, "<")
+				i += 1
+			end
+		else
+			table.insert(out, string.sub(s, i, i))
+			i += 1
+		end
+	end
+	return table.concat(out)
+end
+
 function util.sanitize_markdown(text: any): string
 	local s = util.safe_text(text, true)
-	s = string.gsub(s, "!%[([^%]]*)%]%b()", "%1")
-	s = string.gsub(s, "!%[([^%]]*)%]%[([^%]]*)%]", "%1")
-	s = string.gsub(s, "!%[([^%]]*)%]", "%1")
-	s = string.gsub(s, "<[Ii][Mm][Gg][^>]*>", "")
-	-- Reference definitions whose destination is file: are removed entirely,
-	-- including destinations wrapped onto the following line.
-	s = string.gsub(s, "%[[^%]]+%]:%s*<?%s*[Ff][Ii][Ll][Ee]:[^\n]*", "")
-	-- Inline file: links, including angle-bracket destinations.
-	s = string.gsub(s, "%[([^%]]*)%]%(%s*<?%s*[Ff][Ii][Ll][Ee]:[^%)]*%)", "%1")
-	-- Autolinks such as <file:///etc/passwd>.
-	s = string.gsub(s, "<%s*[Ff][Ii][Ll][Ee]:[^>]*>", "")
-	-- HTML anchors pointing at a local file.
-	s = string.gsub(s, "<[^>]*[Hh][Rr][Ee][Ff]%s*=%s*[\"']?%s*[Ff][Ii][Ll][Ee]:[^>]*>", "")
+	for _ = 1, 64 do
+		local next_s = sanitize_markdown_pass(s)
+		if next_s == s then
+			return s
+		end
+		s = next_s
+	end
 	return s
 end
 

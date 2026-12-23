@@ -53,17 +53,20 @@ function git.scan_clones(roots: { string }, cb: ({ { path: string, remote: strin
 	for _, r in roots do
 		table.insert(expanded, util.expand_root(r, home))
 	end
-	local script = [[
+	local script = [=[
 for root in "$@"; do
   [ -d "$root" ] || continue
   for d in "$root"/*/; do
     [ -d "$d/.git" ] || continue
     p="${d%/}"
-    r=$(git -C "$p" config --get remote.origin.url 2>/dev/null | tr '\n' ' ' || true)
+    case "$p" in
+      *[[:cntrl:]]*) continue ;;
+    esac
+    r=$(git -C "$p" config --get remote.origin.url 2>/dev/null | tr '\n\r\t' '   ' || true)
     printf '%s\t%s\n' "$p" "$r"
   done
 done
-]]
+]=]
 	local argv: { string } = { "sh", "-c", script, "sh" }
 	for _, r in expanded do
 		table.insert(argv, r)
@@ -74,9 +77,12 @@ done
 			return
 		end
 		local clones: { { path: string, remote: string, repo: string } } = {}
-		for _, line in split_lines(result.stdout) do
-			local path, remote = string.match(line, "^([^\t]*)\t?(.*)$")
-			if path and path ~= "" then
+		for line in string.gmatch(tostring(result.stdout or ""), "[^\n]+") do
+			if string.sub(line, -1) == "\r" then
+				line = string.sub(line, 1, -2)
+			end
+			local path, remote = string.match(line, "^([^\t]*)\t(.*)$")
+			if path and path ~= "" and not string.find(path, "%c") and not string.find(remote or "", "%c") then
 				local repo = util.remote_to_repo(remote) or util.basename(path)
 				table.insert(clones, { path = path, remote = remote or "", repo = repo })
 			end

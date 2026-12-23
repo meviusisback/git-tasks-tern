@@ -32,6 +32,7 @@ gh.LIMIT = 30
 gh.TIMEOUT_MS = 30000
 gh.CLONE_TIMEOUT_MS = 120000
 gh.MAX_COMMENTS = 30
+gh.MAX_COMMENT_CHARS = 4000
 
 local PR_FIELDS =
 	"number,title,state,isDraft,author,createdAt,updatedAt,labels,url,reviewDecision,statusCheckRollup,headRefName,baseRefName,isCrossRepository"
@@ -416,9 +417,13 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 					end
 					if type(c) == "table" then
 						local author = if type(c.author) == "table" then tostring(c.author.login or "") else tostring(c.author or "")
+						local body = util.safe_text(tostring(c.body or ""), true)
+						if #body > gh.MAX_COMMENT_CHARS then
+							body = util.truncate_utf8(body, gh.MAX_COMMENT_CHARS - 3) .. "…"
+						end
 						table.insert(comments, {
 							author = util.safe_text(author),
-							body = util.safe_text(tostring(c.body or ""), true),
+							body = body,
 							createdAt = util.safe_text(tostring(c.createdAt or c.created_at or "")),
 						})
 					end
