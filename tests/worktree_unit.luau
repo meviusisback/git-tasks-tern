@@ -540,6 +540,50 @@ test("check_active_panes_resolves_symlink_alias_cwd", function()
 	assert(uerr ~= nil and string.find(uerr, "could not resolve path", 1, true) ~= nil, tostring(uerr))
 end)
 
+test("check_active_panes_fails_closed_on_bad_or_cwdless_panes", function()
+	local function run(panes: any, runner: any?)
+		local called = false
+		local count, err = -1, nil
+		worktree.check_active_panes(
+			{ "/real/root/.worktrees/w1" },
+			panes,
+			function() return true end,
+			function(c: any, _t: any, e: any)
+				called = true
+				count, err = c, e
+			end,
+			runner or fake_resolve_runner({})
+		)
+		assert(called, "callback must run")
+		return count, err
+	end
+	local c, e = run(nil)
+	eq(c, 0)
+	assert(e ~= nil, "non-table pane list must fail closed")
+	c, e = run({ { cwd = "", title = "Git Tasks", kind = "plugin" } })
+	eq(c, 0)
+	eq(e, nil, "non-terminal plugin block with empty cwd is ignored")
+	c, e = run({ { cwd = "", title = "Git Tasks", program = "git-tasks.tasks" } })
+	eq(c, 0)
+	eq(e, nil, "own plugin block from host listing is ignored")
+	c, e = run({ { cwd = "", title = "File", kind = "file" } })
+	eq(c, 0)
+	eq(e, nil, "non-terminal native UI block with empty cwd is ignored")
+	c, e = run({ { cwd = "", title = "shell", program = "bash" } })
+	eq(c, 0)
+	assert(e ~= nil, "terminal pane with empty cwd must fail closed")
+	c, e = run({ { cwd = 42, title = "shell", program = "bash" } })
+	assert(e ~= nil, "terminal pane with non-string cwd must fail closed")
+	c, e = run({ { cwd = "", title = "unknown pane" } })
+	assert(e ~= nil, "unknown pane with empty cwd must fail closed")
+	c, e = run({ { cwd = "", title = "shell", kind = "terminal" } })
+	assert(e ~= nil, "explicit terminal kind with empty cwd must fail closed")
+	c, e = run({ { cwd = "", title = "agent", kind = "agent" } })
+	assert(e ~= nil, "agent block with empty cwd must fail closed")
+	c, e = run({ "not a pane" })
+	assert(e ~= nil, "non-table pane entry must fail closed")
+end)
+
 -- Async/guard tests with stubbed git commands (no tern process/kv needed) ----
 
 local function copy_table(t: any): any

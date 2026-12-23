@@ -384,8 +384,47 @@ function worktree.count_active_panes_resolved(target_paths: any, resolved_panes:
 	return count, titles
 end
 
--- Resolves targets and non-empty pane cwds physically (symlink-free) before
--- comparing; unresolved cwds fail closed.
+-- Tern 1.0.2 PaneInfo has an optional window-only `kind` (PaneKind) and, in
+-- the host listing, reports a plugin block's block kind as `program`
+-- (`<plugin>.<block>`). These are provably cwd-less non-terminal UI blocks:
+-- they hold no shell working directory, so an empty cwd is not an unknown tab.
+local NON_TERMINAL_PANE_KINDS: { [string]: boolean } = {
+	plugin = true,
+	browser = true,
+	file = true,
+	git = true,
+	database = true,
+	notebook = true,
+	board = true,
+	canvas = true,
+	procs = true,
+	screen = true,
+	profile = true,
+	carly = true,
+	workplane = true,
+	disasm = true,
+	chooser = true,
+	files = true,
+	github = true,
+}
+
+local function pane_is_provably_cwdless_block(pane: any): boolean
+	local kind = pane.kind
+	if type(kind) == "string" and kind ~= "" then
+		return NON_TERMINAL_PANE_KINDS[kind] == true
+	end
+	local program = pane.program
+	if type(program) == "string" and program ~= "" then
+		-- Own plugin block only is provable from the host listing without
+		-- the window-only `kind` field; arbitrary dotted process names are not.
+		return program == "git-tasks.tasks" or program == "plugin.git-tasks.tasks"
+	end
+	return false
+end
+
+-- Resolves targets and pane cwds physically (symlink-free) before comparing;
+-- unresolved cwds, non-table listings and any terminal/unknown pane without a
+-- usable string cwd fail closed.
 function worktree.check_active_panes(target_paths: any, panes: any, guard: (() -> boolean)?, cb: (number, { string }, string?) -> (), run_override: any?)
 	local target_list: { string } = {}
 	if type(target_paths) == "table" then
@@ -396,7 +435,7 @@ function worktree.check_active_panes(target_paths: any, panes: any, guard: (() -
 		table.insert(target_list, target_paths)
 	end
 	if type(panes) ~= "table" then
-		cb(0, {}, nil)
+		cb(0, {}, "could not inspect live panes: pane list is not a table")
 		return
 	end
 	local to_resolve: { string } = {}
@@ -405,13 +444,18 @@ function worktree.check_active_panes(target_paths: any, panes: any, guard: (() -
 	end
 	local pane_entries: { any } = {}
 	for _, pane in panes do
-		if type(pane) == "table" then
-			local cwd = pane.cwd
-			if type(cwd) == "string" and cwd ~= "" then
-				local idx = #to_resolve + 1
-				table.insert(to_resolve, cwd)
-				table.insert(pane_entries, { pane = pane, index = idx })
-			end
+		if type(pane) ~= "table" then
+			cb(0, {}, "could not inspect live panes: invalid pane entry")
+			return
+		end
+		local cwd = pane.cwd
+		if type(cwd) == "string" and cwd ~= "" then
+			local idx = #to_resolve + 1
+			table.insert(to_resolve, cwd)
+			table.insert(pane_entries, { pane = pane, index = idx })
+		elseif not pane_is_provably_cwdless_block(pane) then
+			cb(0, {}, "could not inspect live pane " .. tostring(pane.pane or "?") .. ": missing or invalid working directory")
+			return
 		end
 	end
 	if #pane_entries == 0 then
