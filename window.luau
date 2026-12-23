@@ -28,10 +28,17 @@ local function load_meta_cache(): boolean
 	for k, v in raw do
 		if type(k) == "string" and type(v) == "table" then
 			local key = worktree.canonical_path(k)
-			local name = tostring(v.displayName or "")
-			if key ~= "" and name ~= "" then
-				cache[key] = v
-				table.insert(parts, key .. "=" .. name .. ":" .. tostring(v.prNumber or ":nil") .. ":" .. tostring(v.prState or ":nil"))
+			local valid_key = key ~= ""
+				and string.sub(k, 1, 1) == "/"
+				and not worktree.has_dotdot(k)
+				and worktree.safe_text(k, 1000) == k
+				and key == k
+			if valid_key then
+				local norm = worktree.normalize_meta(v)
+				if norm and norm.displayName ~= "" then
+					cache[key] = norm
+					table.insert(parts, key .. "=" .. norm.displayName .. ":" .. tostring(norm.prNumber or ":nil") .. ":" .. tostring(norm.prState or ":nil"))
+				end
 			end
 		end
 	end
@@ -72,7 +79,7 @@ local function sync_open_tabs(cx: WindowCx)
 		for _, tab in tabs do
 			local _, meta = lookup_worktree(tab.cwd)
 			if meta then
-				local name = tostring(meta.displayName or "")
+				local name = worktree.safe_text(meta.displayName, 80)
 				if name ~= "" then
 					local tab_name = if type(tab.name) == "string" then tab.name else ""
 					local auto = auto_tab_names[tab.id]
@@ -123,7 +130,7 @@ tern.chrome.tab_title(function(tab: TabInfo): string?
 	if not meta then
 		return nil
 	end
-	local name = tostring(meta.displayName or "")
+	local name = worktree.safe_text(meta.displayName, 80)
 	if name == "" then
 		return nil
 	end
@@ -224,9 +231,19 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 	local query = string.match(target, "%?(.*)$") or ""
 	local params = url.parse_query(query)
-	local path = params.path or ""
-	if path == "" then
+	local raw_path = params.path or ""
+	if raw_path == "" then
 		cx:toast("error", "Git Tasks link has no worktree path")
+		return { handled = true }
+	end
+	local path = worktree.canonical_path(raw_path)
+	if string.find(raw_path, "[\0\r\n]") ~= nil
+		or worktree.has_dotdot(raw_path)
+		or string.sub(raw_path, 1, 1) ~= "/"
+		or path == ""
+		or path ~= raw_path
+		or worktree.safe_text(raw_path, 1000) ~= raw_path then
+		cx:toast("error", "Git Tasks link has an unsafe worktree path")
 		return { handled = true }
 	end
 

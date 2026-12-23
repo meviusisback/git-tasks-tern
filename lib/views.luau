@@ -49,9 +49,9 @@ end
 local function worktree_name(item: any): string
 	local name = tostring((item and (item.displayName or (item.meta and item.meta.displayName))) or "")
 	if name ~= "" then
-		return name
+		return worktree.safe_text(name, 80)
 	end
-	return tostring((item and (item.branch or item.title)) or "worktree")
+	return worktree.safe_text((item and (item.branch or item.title)) or "worktree", 80)
 end
 
 local function worktree_prompt(item: any): any
@@ -1475,7 +1475,7 @@ end
 
 function views.cleanup(state: any, _cx: BlockCx): BlockView
 	local meta = if type(state.cleanupMeta) == "table" then state.cleanupMeta else {}
-	local display = tostring(meta.displayName or state.cleanupPath or "")
+	local display = worktree.safe_text(tostring(meta.displayName or state.cleanupPath or ""), 80)
 	local main_children: { Node } = {
 		with_key(ui.text({
 			ui.span("Clean up worktree", "strong"),
@@ -1500,13 +1500,18 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 	if state.cleanupError and state.cleanupError ~= "" then
 		table.insert(main_children, with_key(ui.text({ ui.span(tostring(state.cleanupError), "error") }), "err"))
 	end
-	if state.cleanupInspectError and state.cleanupInspectError ~= "" then
-		table.insert(main_children, with_key(ui.text({ ui.span("Pre-flight: " .. tostring(state.cleanupInspectError), "warning") }), "inspect_err"))
+	local inspect_error = state.cleanupInspectError and state.cleanupInspectError ~= ""
+	if inspect_error then
+		table.insert(main_children, with_key(ui.text({ ui.span("Pre-flight failed: " .. tostring(state.cleanupInspectError), "warning") }), "inspect_err"))
 	end
 	local pre = worktree.cleanup_preflight(state.cleanupDirtyCount, state.cleanupUnpushedCount)
+	local dirty_text = if pre.known then tostring(pre.dirty) else "unknown"
+	local unpushed_text = if pre.known then tostring(pre.unpushed) else "unknown"
+	local dirty_tone = if not pre.known or pre.dirty > 0 then "warning strong" else "success"
+	local unpushed_tone = if not pre.known or pre.unpushed > 0 then "warning strong" else "success"
 	local kv: { any } = {
-		{ { "Dirty / untracked files" }, { ui.span(tostring(pre.dirty), if pre.dirty > 0 then "warning strong" else "success") } },
-		{ { "Unpushed commits" }, { ui.span(tostring(pre.unpushed), if pre.unpushed > 0 then "warning strong" else "success") } },
+		{ { "Dirty / untracked files" }, { ui.span(dirty_text, dirty_tone) } },
+		{ { "Unpushed commits" }, { ui.span(unpushed_text, unpushed_tone) } },
 	}
 	if state.cleanupUpstream and state.cleanupUpstream ~= "" then
 		table.insert(kv, { { "Upstream" }, { ui.span(tostring(state.cleanupUpstream), "muted") } })
@@ -1515,28 +1520,49 @@ function views.cleanup(state: any, _cx: BlockCx): BlockView
 	end
 	table.insert(main_children, ui.kv(kv))
 
-	if (state.cleanupActiveCount or 0) > 0 then
+	local active_count = state.cleanupActiveCount or 0
+	if active_count > 0 then
 		local titles = table.concat(state.cleanupActiveTitles or {}, ", ")
 		local lines: { Node } = {
-			ui.text({ ui.span(tostring(state.cleanupActiveCount) .. " live pane(s) use this worktree" .. (if titles ~= "" then ": " .. titles else ""), "warning") }),
-			ui.text({ ui.span("Cleanup is still allowed, but close them first if they hold unsaved work.", "muted") }),
+			ui.text({ ui.span(tostring(active_count) .. " live pane(s) use this worktree" .. (if titles ~= "" then ": " .. titles else ""), "warning") }),
+			ui.text({ ui.span("Close these panes before deleting the worktree.", "muted") }),
 		}
 		table.insert(main_children, with_key(ui.card({ ui.span("Active panes warning", "warning strong") }, lines, { tone = "warning" }), "active_warn"))
 	end
 
-	if state.cleanupBranch and state.cleanupBranch ~= "" then
+	local branch_name = tostring(state.cleanupBranch or "")
+	if branch_name ~= "" then
 		table.insert(main_children, ui.node("switch", {
 			key = "cleanupDeleteBranch",
 			variant = "compact",
-			label = "Also delete local branch " .. tostring(state.cleanupBranch),
+			label = "Also delete local branch " .. branch_name,
 			on = state.cleanupDeleteBranch == true,
-			disabled = state.cleanupBusy,
+			disabled = state.cleanupBusy or inspect_error,
 		}))
+		if state.cleanupDeleteBranch == true and pre.known and pre.unpushed > 0 then
+			local unpushed_n = tostring(pre.unpushed)
+			table.insert(main_children, ui.node("switch", {
+				key = "cleanupForceBranch",
+				variant = "compact",
+				label = "Force delete local branch " .. branch_name .. " (discards " .. unpushed_n .. " unpushed commit(s))",
+				on = state.cleanupForceBranchDelete == true,
+				disabled = state.cleanupBusy,
+			}))
+			if state.cleanupForceBranchDelete ~= true then
+				table.insert(main_children, with_key(ui.text({
+					ui.span("Local branch will be kept unless force branch deletion is enabled.", "muted"),
+				}), "branch_keep_note"))
+			end
+		end
 	end
 
+	local blocked = inspect_error or not pre.known or active_count > 0
 	local actions: { Node } = {}
-	if state.cleanupInspectError and state.cleanupInspectError ~= "" then
-		table.insert(actions, ui.button("Delete worktree", { size = "sm", variant = "danger", disabled = "Pre-flight check did not complete" }))
+	if blocked then
+		local reason = if active_count > 0
+			then "Close live panes using this worktree first"
+			else "Pre-flight check did not complete"
+		table.insert(actions, ui.button("Delete worktree", { size = "sm", variant = "danger", disabled = reason }))
 	elseif pre.needs_force then
 		table.insert(actions, ui.button("Delete worktree", { size = "sm", variant = "danger", disabled = "Worktree has local changes; use Force delete" }))
 		table.insert(actions, button("Force delete (discard local changes)", "cleanup.force", {

@@ -346,21 +346,48 @@ function git.detect_base_ref(path: string, cb: (string?) -> ()): ()
 end
 
 -- Counts commits in `base..HEAD` (base may be the fixed upstream shorthand).
-function git.count_ahead(path: string, base_ref: string, cb: (number, string?) -> ()): ()
+-- Fails closed: an error, timeout or unparseable result yields nil, err.
+function git.count_ahead(path: string, base_ref: string, cb: (number?, string?) -> ()): ()
 	if base_ref ~= "@{u}" and not util.base_ref_ok(base_ref) then
-		cb(0, "invalid base ref")
+		cb(nil, "invalid base ref")
 		return
 	end
 	if base_ref == "" then
-		cb(0, nil)
+		cb(nil, "no base ref")
 		return
 	end
 	run({ "git", "-C", path, "rev-list", "--count", base_ref .. "..HEAD", "--" }, 10000, function(result: any)
 		if result.spawn_error or result.timed_out or result.status ~= 0 then
-			cb(0, err_text(result))
+			cb(nil, err_text(result))
 			return
 		end
-		cb(math.max(0, tonumber(util.trim(result.stdout)) or 0), nil)
+		local text = util.trim(result.stdout)
+		local count = tonumber(text)
+		if count == nil or count < 0 or count ~= math.floor(count) then
+			cb(nil, "unexpected git rev-list output")
+			return
+		end
+		cb(count, nil)
+	end)
+end
+
+-- Resolves symlinks and returns the real toplevel path of a worktree.
+function git.toplevel(path: string, cb: (string?, string?) -> ()): ()
+	if not path or path == "" or string.find(path, "[\r\n]") then
+		cb(nil, "invalid worktree path")
+		return
+	end
+	run({ "git", "-C", path, "rev-parse", "--show-toplevel" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local top = util.trim(result.stdout)
+		if top == "" or string.sub(top, 1, 1) ~= "/" or string.find(top, "[\0\r\n]") then
+			cb(nil, "unexpected git toplevel output")
+			return
+		end
+		cb(top, nil)
 	end)
 end
 
@@ -419,8 +446,20 @@ function git.create_isolated_worktree(repo_root: string, opts: any, cb: (string?
 		cb(nil, "worktree directory already exists: " .. rel)
 		return
 	end
+	local guard = o.guard
+	local function live(): boolean
+		return not guard or guard()
+	end
+	if not live() then
+		cb(nil, "stale")
+		return
+	end
 	-- Best-effort fetch; offline/remote failures are ignored.
 	run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(_fetch: any)
+		if not live() then
+			cb(nil, "stale")
+			return
+		end
 		local argv: { string } = { "git", "-C", root, "worktree", "add", "--no-track", "-b", branch, "--", rel }
 		if base ~= "" then
 			table.insert(argv, base)
@@ -428,6 +467,15 @@ function git.create_isolated_worktree(repo_root: string, opts: any, cb: (string?
 		run(argv, 60000, function(add: any)
 			if add.spawn_error or add.timed_out or add.status ~= 0 then
 				cb(nil, "git worktree add failed: " .. err_text(add))
+				return
+			end
+			if not live() then
+				-- Cancelled while adding: best-effort cleanup so no orphan remains.
+				run({ "git", "-C", root, "worktree", "remove", "--force", "--", path }, 30000, function(_rm: any)
+					run({ "git", "-C", root, "branch", "-D", "--", branch }, 20000, function(_br: any)
+						cb(nil, "stale")
+					end)
+				end)
 				return
 			end
 			cb(path, nil)
@@ -454,6 +502,10 @@ end
 function git.remove_worktree_raw(repo_root: string, worktree_path: string, force: boolean, cb: (string?) -> ()): ()
 	if not repo_root or repo_root == "" or not worktree_path or worktree_path == "" then
 		cb("missing repository or worktree path")
+		return
+	end
+	if string.find(repo_root, "[\0\r\n]") or string.find(worktree_path, "[\0\r\n]") or string.sub(worktree_path, 1, 1) ~= "/" then
+		cb("invalid worktree path")
 		return
 	end
 	local argv: { string } = { "git", "-C", repo_root, "worktree", "remove" }

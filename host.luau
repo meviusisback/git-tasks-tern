@@ -710,7 +710,7 @@ function load_checkout(state: State, item: any, path: string, gen: number)
 					return
 				end
 				if not pr and item.kind == "pr" and item.state == "OPEN" then
-					pr = { number = item.number, url = item.url, title = item.title }
+					pr = { number = item.number, url = item.url, title = item.title, state = "OPEN" }
 				end
 				finish(pr)
 			end)
@@ -1437,7 +1437,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 			cx:render()
 			return
 		end
-		git.create_isolated_worktree(repo_root, { short_id = short_id, branch = branch, base_ref = base }, function(path: string?, err: string?)
+		git.create_isolated_worktree(repo_root, { short_id = short_id, branch = branch, base_ref = base, guard = guard }, function(path: string?, err: string?)
 			if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newWorktree" then
 				return
 			end
@@ -1608,23 +1608,7 @@ local function dismiss_cleanup_prompt(state: State, path: string, meta: any)
 end
 
 local function count_active_panes_in(path: string): (number, { string })
-	local target = worktree.canonical_path(path)
-	local count = 0
-	local titles: { string } = {}
-	if target == "" then
-		return 0, titles
-	end
-	for _, pane in tern.pane.list() do
-		local cwd = tostring(pane.cwd or "")
-		if cwd ~= "" then
-			local c = worktree.canonical_path(cwd)
-			if c == target or string.sub(c, 1, #target + 1) == target .. "/" then
-				count += 1
-				table.insert(titles, tostring(pane.title or pane.program or tostring(pane.pane)))
-			end
-		end
-	end
-	return count, titles
+	return worktree.active_pane_count(path, tern.pane.list())
 end
 
 local function open_cleanup(state: State, item: any, path_override: string?)
@@ -1647,15 +1631,17 @@ local function open_cleanup(state: State, item: any, path_override: string?)
 	state.cleanupBusy = false
 	state.cleanupError = nil
 	state.cleanupInspectError = nil
-	state.cleanupDirtyCount = 0
-	state.cleanupUnpushedCount = 0
+	state.cleanupDirtyCount = nil
+	state.cleanupUnpushedCount = nil
 	state.cleanupBranch = ""
 	state.cleanupUpstream = nil
 	state.cleanupBase = nil
 	state.cleanupActiveCount = 0
 	state.cleanupActiveTitles = {}
 	state.cleanupDeleteBranch = worktree.default_delete_branch(meta.prState)
+	state.cleanupForceBranchDelete = false
 	state.focus = nil
+	state.wtMetaGen += 1
 	state.cleanupGen += 1
 	local gen = state.cleanupGen
 	cx:frame({ { "focus", tern.json.null } })
@@ -1663,67 +1649,42 @@ local function open_cleanup(state: State, item: any, path_override: string?)
 	local function guard(): boolean
 		return alive(state) and state.cleanupGen == gen and state.mode == "cleanup" and state.cleanupPath == path
 	end
-	git.status_entries(path, function(entries: any, status_err: string?)
+	worktree.inspect_cleanup_state(path, guard, function(fresh: any, err: string?)
 		if not guard() then
 			return
 		end
-		local dirty_count = if status_err then 0 else #entries
-		local inspect_err = if status_err then tostring(status_err) else nil
-		git.branch_and_upstream(path, function(branch: string, upstream: string?, branch_err: string?)
-			if not guard() then
-				return
-			end
-			local active_count, active_titles = count_active_panes_in(path)
-			local function finish_preflight(unpushed_count: number, base: string?)
-				if not guard() then
-					return
-				end
-				state.cleanupLoading = false
-				state.cleanupInspectError = inspect_err
-				state.cleanupDirtyCount = dirty_count
-				state.cleanupUnpushedCount = unpushed_count
-				state.cleanupBranch = branch or ""
-				state.cleanupUpstream = upstream
-				state.cleanupBase = base
-				state.cleanupActiveCount = active_count
-				state.cleanupActiveTitles = active_titles
-				cx:render()
-			end
-			if branch_err and (not branch or branch == "") then
-				state.cleanupLoading = false
-				state.cleanupInspectError = tostring(branch_err)
-				cx:render()
-				return
-			end
-			local function after_base(base: string?)
-				if not guard() then
-					return
-				end
-				if upstream and upstream ~= "" then
-					git.count_ahead(path, "@{u}", function(count: number, _err: string?)
-						finish_preflight(count, nil)
-					end)
-				elseif base and base ~= "" then
-					git.count_ahead(path, base, function(count: number, _err: string?)
-						finish_preflight(count, base)
-					end)
-				else
-					finish_preflight(0, nil)
-				end
-			end
-			if upstream and upstream ~= "" then
-				after_base(nil)
-			else
-				git.detect_base_ref(path, function(base: string?)
-					after_base(base)
-				end)
-			end
-		end)
+		if err or not fresh then
+			state.cleanupLoading = false
+			state.cleanupInspectError = tostring(err or "could not inspect worktree")
+			state.cleanupDirtyCount = nil
+			state.cleanupUnpushedCount = nil
+			state.cleanupBranch = ""
+			state.cleanupUpstream = nil
+			state.cleanupBase = nil
+			state.cleanupActiveCount = 0
+			state.cleanupActiveTitles = {}
+			state.cleanupForceBranchDelete = false
+			cx:render()
+			return
+		end
+		local active_count, active_titles = count_active_panes_in(path)
+		state.cleanupLoading = false
+		state.cleanupInspectError = nil
+		state.cleanupDirtyCount = fresh.dirty
+		state.cleanupUnpushedCount = fresh.unpushed
+		state.cleanupBranch = fresh.branch
+		state.cleanupUpstream = fresh.upstream
+		state.cleanupBase = fresh.base
+		state.cleanupActiveCount = active_count
+		state.cleanupActiveTitles = active_titles
+		state.cleanupForceBranchDelete = false
+		cx:render()
 	end)
 end
 
 local function cleanup_back(state: State)
 	local cx = state.cx
+	state.wtMetaGen += 1
 	state.cleanupGen += 1
 	state.mode = state.cleanupReturnMode or "list"
 	state.cleanupPath = nil
@@ -1733,7 +1694,11 @@ local function cleanup_back(state: State)
 	state.cleanupBusy = false
 	state.cleanupError = nil
 	state.cleanupInspectError = nil
+	state.cleanupDirtyCount = nil
+	state.cleanupUnpushedCount = nil
+	state.cleanupActiveCount = 0
 	state.cleanupActiveTitles = {}
+	state.cleanupForceBranchDelete = false
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
@@ -1754,6 +1719,11 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 		return
 	end
 	local pre = worktree.cleanup_preflight(state.cleanupDirtyCount, state.cleanupUnpushedCount)
+	if not pre.known then
+		state.cleanupError = "Cannot delete without a valid pre-flight check."
+		cx:render()
+		return
+	end
 	if pre.needs_force and not force then
 		state.cleanupError = "Worktree has local changes; use Force delete."
 		cx:render()
@@ -1764,26 +1734,32 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 		cx:render()
 		return
 	end
+	if (state.cleanupActiveCount or 0) > 0 then
+		state.cleanupError = "Close live panes using this worktree before deleting."
+		cx:render()
+		return
+	end
 	local repo_root = tostring(meta.repoRoot or (state.cleanupItem and state.cleanupItem.repoRoot) or "")
 	if repo_root == "" then
 		state.cleanupError = "Missing repository root for this worktree."
 		cx:render()
 		return
 	end
+	state.wtMetaGen += 1
 	state.cleanupGen += 1
 	local gen = state.cleanupGen
 	state.cleanupBusy = true
 	state.cleanupError = nil
 	cx:render()
-	local branch = state.cleanupBranch or ""
 	local delete_branch = state.cleanupDeleteBranch == true
+	local force_branch = state.cleanupForceBranchDelete == true
 	local guard = function(): boolean
 		return alive(state) and state.cleanupGen == gen and state.mode == "cleanup" and state.cleanupPath == path
 	end
 	worktree.delete_worktree(path, {
 		repoRoot = repo_root,
-		branch = branch,
 		deleteBranch = delete_branch,
+		forceBranch = force_branch,
 		force = force,
 		guard = guard,
 	}, function(err: string?, info: any)
@@ -1809,6 +1785,11 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 		state.cleanupMeta = nil
 		state.cleanupError = nil
 		state.cleanupInspectError = nil
+		state.cleanupDirtyCount = nil
+		state.cleanupUnpushedCount = nil
+		state.cleanupActiveCount = 0
+		state.cleanupActiveTitles = {}
+		state.cleanupForceBranchDelete = false
 		state.focus = nil
 		cx:frame({ { "focus", tern.json.null } })
 		if warning and warning ~= "" then
@@ -2688,6 +2669,16 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 	if ev.ev == "change" and ev.id == "main.cleanupDeleteBranch" then
 		if type(ev.value) == "boolean" then
 			state.cleanupDeleteBranch = ev.value
+			if not ev.value then
+				state.cleanupForceBranchDelete = false
+			end
+			cx:render()
+		end
+		return
+	end
+	if ev.ev == "change" and ev.id == "main.cleanupForceBranch" then
+		if type(ev.value) == "boolean" then
+			state.cleanupForceBranchDelete = ev.value
 			cx:render()
 		end
 		return
@@ -2888,6 +2879,7 @@ local def: BlockDef<State> = {
 			cleanupActiveCount = 0,
 			cleanupActiveTitles = {},
 			cleanupDeleteBranch = false,
+			cleanupForceBranchDelete = false,
 			detailItem = nil,
 			detail = nil,
 			detailLoading = false,
