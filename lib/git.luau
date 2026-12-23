@@ -32,7 +32,7 @@ local function err_text(result: any): string
 	if util.trim(text) == "" then
 		text = tostring(result.stdout or "")
 	end
-	return util.first_lines(text, 4)
+	return util.safe_text(util.first_lines(text, 4))
 end
 
 local function split_lines(text: string?): { string }
@@ -53,17 +53,20 @@ function git.scan_clones(roots: { string }, cb: ({ { path: string, remote: strin
 	for _, r in roots do
 		table.insert(expanded, util.expand_root(r, home))
 	end
-	local script = [[
+	local script = [=[
 for root in "$@"; do
   [ -d "$root" ] || continue
   for d in "$root"/*/; do
     [ -d "$d/.git" ] || continue
     p="${d%/}"
-    r=$(git -C "$p" config --get remote.origin.url 2>/dev/null || true)
+    case "$p" in
+      *[[:cntrl:]]*) continue ;;
+    esac
+    r=$(git -C "$p" config --get remote.origin.url 2>/dev/null | tr '\n\r\t' '   ' || true)
     printf '%s\t%s\n' "$p" "$r"
   done
 done
-]]
+]=]
 	local argv: { string } = { "sh", "-c", script, "sh" }
 	for _, r in expanded do
 		table.insert(argv, r)
@@ -74,9 +77,12 @@ done
 			return
 		end
 		local clones: { { path: string, remote: string, repo: string } } = {}
-		for _, line in split_lines(result.stdout) do
-			local path, remote = string.match(line, "^([^\t]*)\t?(.*)$")
-			if path and path ~= "" then
+		for line in string.gmatch(tostring(result.stdout or ""), "[^\n]+") do
+			if string.sub(line, -1) == "\r" then
+				line = string.sub(line, 1, -2)
+			end
+			local path, remote = string.match(line, "^([^\t]*)\t(.*)$")
+			if path and path ~= "" and not string.find(path, "%c") and not string.find(remote or "", "%c") then
 				local repo = util.remote_to_repo(remote) or util.basename(path)
 				table.insert(clones, { path = path, remote = remote or "", repo = repo })
 			end
@@ -212,15 +218,32 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 			local dir = ".worktrees/" .. slug
 			local path = root .. "/" .. dir
 			if tern.fs.exists(path) then
-				cb(path, used, nil)
-				return
+				-- The slug is not unique (a/b and a-b collide): reuse the path only
+				-- when it is really a worktree checked out on this branch.
+				local matching = false
+				for _, e in entries do
+					if e.path == path and e.branch == used then
+						matching = true
+						break
+					end
+				end
+				if matching then
+					cb(path, used, nil)
+					return
+				end
+				local n = 1
+				repeat
+					dir = ".worktrees/" .. slug .. "-" .. tostring(n)
+					path = root .. "/" .. dir
+					n += 1
+				until not tern.fs.exists(path)
 			end
 			run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(fetch: any)
 				if fetch.spawn_error or fetch.timed_out or fetch.status ~= 0 then
 					cb(nil, nil, "git fetch failed: " .. err_text(fetch))
 					return
 				end
-				local argv = { "git", "-C", root, "worktree", "add", dir, "-b", used }
+				local argv = { "git", "-C", root, "worktree", "add", "-b", used, dir }
 				if base ~= "" then
 					table.insert(argv, base)
 				end
@@ -652,6 +675,7 @@ end
 function git.parse_checkout_state(stdout: string?): any
 	local out = {
 		exists = false,
+		error = "",
 		isGit = false,
 		branch = "",
 		dirty = false,
@@ -716,7 +740,13 @@ if [ -n "$base" ]; then git -C "$d" diff --numstat "$base" -- 2>/dev/null | awk 
 			cb(git.parse_checkout_state(""))
 			return
 		end
-		cb(git.parse_checkout_state(result.stdout))
+		local st = git.parse_checkout_state(result.stdout)
+		if result.timed_out then
+			st.error = "checkout state timed out"
+		elseif (result.status or 0) ~= 0 then
+			st.error = "checkout state failed"
+		end
+		cb(st)
 	end)
 end
 
@@ -746,6 +776,9 @@ end
 
 function git.flow_for_state(state: any, opts: any?): any
 	local o = opts or {}
+	if state and state.error and state.error ~= "" then
+		return { kind = "unavailable", label = "Unavailable", hint = state.error, steps = {} }
+	end
 	if not state or not state.exists then
 		return { kind = "unavailable", label = "Unavailable", hint = "Checkout not found", steps = {} }
 	end

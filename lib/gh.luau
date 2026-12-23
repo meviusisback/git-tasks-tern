@@ -31,6 +31,8 @@ end
 gh.LIMIT = 30
 gh.TIMEOUT_MS = 30000
 gh.CLONE_TIMEOUT_MS = 120000
+gh.MAX_COMMENTS = 30
+gh.MAX_COMMENT_CHARS = 4000
 
 local PR_FIELDS =
 	"number,title,state,isDraft,author,createdAt,updatedAt,labels,url,reviewDecision,statusCheckRollup,headRefName,baseRefName,isCrossRepository"
@@ -67,12 +69,12 @@ local function classify_problem(result: any): { kind: string, text: string, deta
 		or string.find(err, "HTTP 401", 1, true) ~= nil
 		or string.find(err, "not logged into", 1, true) ~= nil
 	if auth then
-		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = util.first_lines(err, 3) }
+		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = util.safe_text(util.first_lines(err, 3)) }
 	end
 	return {
 		kind = "failed",
 		text = "gh exited with status " .. tostring(result.status) .. ".",
-		detail = util.first_lines(err, 6),
+		detail = util.safe_text(util.first_lines(err, 6)),
 	}
 end
 
@@ -136,7 +138,7 @@ local function gh_json(result: any, cb: (any, string?) -> ())
 	end
 	local ok, data = pcall(tern.json.decode, text)
 	if not ok then
-		cb(nil, "gh printed invalid JSON: " .. string.sub(text, 1, 120))
+		cb(nil, "gh printed invalid JSON: " .. util.safe_text(string.sub(text, 1, 120)))
 		return
 	end
 	cb(data, nil)
@@ -167,6 +169,7 @@ local function normalize_checks(checks: any): { { name: string, conclusion: stri
 			local conclusion = string.upper(safe_str(c.conclusion or c.state or c.status or "", 40))
 			local status = string.lower(safe_str(c.status or "", 40))
 			local name = safe_str(c.name or c.context or "check", 100)
+			name = util.neutralize_untrusted(name, 100)
 			table.insert(out, { name = if name ~= "" then name else "check", conclusion = conclusion, status = status })
 		end
 	end
@@ -293,7 +296,7 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 					if not problem_kind then
 						problem_kind = "failed"
 						problem_text = "gh printed something other than a list of " .. kind .. "s."
-						problem_detail = util.first_lines(tostring(result.stdout or ""), 4)
+						problem_detail = util.safe_text(util.first_lines(tostring(result.stdout or ""), 4))
 					end
 					table.insert(slot.errors, "unexpected gh output")
 				else
@@ -417,11 +420,18 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local comments: { { author: string, body: string, createdAt: string } } = {}
 			if type(data.comments) == "table" then
 				for _, c in data.comments do
+					if #comments >= gh.MAX_COMMENTS then
+						break
+					end
 					if type(c) == "table" then
 						local author = if type(c.author) == "table" then safe_str(c.author.login, 100) else safe_str(c.author, 100)
+						local body = util.safe_text(if type(c.body) == "string" then c.body else "", true)
+						if #body > gh.MAX_COMMENT_CHARS then
+							body = util.truncate_utf8(body, gh.MAX_COMMENT_CHARS - 3) .. "…"
+						end
 						table.insert(comments, {
 							author = author,
-							body = if type(c.body) == "string" then c.body else "",
+							body = body,
 							createdAt = safe_str(c.createdAt or c.created_at, 40),
 						})
 					end
@@ -455,8 +465,8 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 	end)
 end
 
-function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
-	gh.run(args, { timeout_ms = 45000 }, function(result: any)
+local function action_result(cb: (string?) -> ()): (any) -> ()
+	return function(result: any)
 		if result.spawn_error then
 			cb(tostring(result.spawn_error))
 			return
@@ -475,7 +485,11 @@ function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
 			return
 		end
 		cb(nil)
-	end)
+	end
+end
+
+function gh.action(item: any, args: { string }, cb: (string?) -> ()): ()
+	gh.run(args, { timeout_ms = 45000 }, action_result(cb))
 end
 
 local function valid_item(item: any): boolean
@@ -585,7 +599,7 @@ function gh.clone_repo(repo: string, dest: string, cb: (string?) -> ()): ()
 		cb("invalid repository")
 		return
 	end
-	gh.action({ repo = repo }, { "repo", "clone", repo, dest }, cb)
+	gh.run({ "repo", "clone", repo, dest }, { timeout_ms = gh.CLONE_TIMEOUT_MS }, action_result(cb))
 end
 
 function gh.pr_list_branch(repo: string, branch: string, cb: (any) -> ()): ()

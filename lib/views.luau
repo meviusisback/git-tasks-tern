@@ -215,7 +215,7 @@ local function list_problem_view(problem: any, state: any): Node
 	}
 	local kind = tostring(problem.kind or "failed")
 	local children: { Node } = {
-		ui.md(tostring(problem.text or "Could not load tasks.") .. " " .. (help[kind] or "")),
+		ui.md(tostring(problem.text or "Could not load tasks.") .. " " .. (help[kind] or ""), { run = false }),
 	}
 	if problem.detail and problem.detail ~= "" then
 		table.insert(children, ui.code(tostring(problem.detail)))
@@ -275,7 +275,13 @@ local function fit_text(s: string, max: number): string
 		return "…"
 	end
 	local len = utf8.len(s)
-	if not len or len <= max then
+	if not len then
+		if #s <= max then
+			return s
+		end
+		return string.sub(s, 1, max - 1) .. "…"
+	end
+	if len <= max then
 		return s
 	end
 	local cut = utf8.offset(s, max)
@@ -918,6 +924,9 @@ local function detail_checkout(state: any, item: any): Node?
 		table.insert(children, ui.text({ ui.span("Checking checkout…", "muted") }))
 	else
 		local st = state.detailCheckout
+		if st.error and st.error ~= "" then
+			table.insert(children, ui.text({ ui.span(tostring(st.error), "warning") }))
+		end
 		if not st.isGit then
 			table.insert(children, ui.text({ ui.span(if st.exists then "Not a git checkout" else "Worktree folder not found", "warning") }))
 		else
@@ -971,7 +980,7 @@ local function detail_description(state: any): Node
 		if util.trim(body) == "" then
 			table.insert(children, ui.text({ ui.span("No description.", "muted") }))
 		else
-			table.insert(children, ui.md(body, { run = false }))
+			table.insert(children, ui.md(util.sanitize_markdown(body), { run = false }))
 		end
 	end
 	return ui.card({ ui.span("Description", "strong") }, children, { icon = "doc" })
@@ -984,10 +993,15 @@ local function detail_comments(state: any): Node?
 		return nil
 	end
 	local children: { Node } = {}
-	for i, c in comments do
+	local shown = math.min(#comments, 30)
+	for i = 1, shown do
+		local c = comments[i]
 		local head = "@" .. (if worktree.safe_text(c.author, 100) ~= "" then worktree.safe_text(c.author, 100) else "unknown") .. " · " .. worktree.safe_text(c.createdAt, 40)
-		local card_children: { Node } = { ui.md(tostring(c.body or ""), { run = false }) }
+		local card_children: { Node } = { ui.md(util.sanitize_markdown(c.body), { run = false }) }
 		table.insert(children, with_key(ui.card({ ui.span(head, "muted") }, card_children), "c" .. tostring(i)))
+	end
+	if #comments > shown then
+		table.insert(children, ui.text({ ui.span(tostring(#comments - shown) .. " more comments not shown", "muted") }))
 	end
 	return ui.card({ ui.span("Comments (" .. tostring(#comments) .. ")", "strong") }, children, { icon = "message" })
 end

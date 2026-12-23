@@ -4,6 +4,7 @@
 -- shell fallback) in a new worktree tab.
 
 local url = require("./lib/url")
+local util = require("./lib/util")
 local worktree = require("./lib/worktree")
 
 local KIND = "git-tasks.tasks"
@@ -180,6 +181,9 @@ local function clean_command(raw: any): string?
 		return nil
 	end
 	local command = string.match(raw, "^%s*(.-)%s*$") or ""
+	if string.find(command, "[%z\1-\31\127]") then
+		return nil
+	end
 	return if command ~= "" then command else nil
 end
 
@@ -232,7 +236,8 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 	local path = worktree.canonical_path(raw_path)
-	if string.find(raw_path, "[\0\r\n]") ~= nil
+	if #raw_path > 4096
+		or string.find(raw_path, "[%z\1-\31\127]") ~= nil
 		or worktree.has_dotdot(raw_path)
 		or string.sub(raw_path, 1, 1) ~= "/"
 		or path == ""
@@ -241,6 +246,27 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		cx:toast("error", "Git Tasks link has an unsafe worktree path")
 		return { handled = true }
 	end
+
+	-- The host queues one entry per worktree link it opens. Requiring it means
+	-- a crafted link (in untrusted Markdown, or from another app) cannot pick
+	-- the directory a new tab starts in.
+	local pending = tern.kv.get("pendingOpen")
+	if type(pending) ~= "table" or pending[path] == nil then
+		cx:toast("error", "Git Tasks link is not pending")
+		return { handled = true }
+	end
+	local payload = pending[path]
+	if not util.pending_open_valid(payload) then
+		pending[path] = nil
+		if next(pending) == nil then
+			tern.kv.set("pendingOpen", nil)
+		else
+			tern.kv.set("pendingOpen", pending)
+		end
+		cx:toast("error", "Git Tasks link has expired")
+		return { handled = true }
+	end
+	local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
 
 	local exists = false
 	pcall(function()
@@ -255,34 +281,28 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		cx:toast("error", "Git Tasks link points to an unknown worktree path")
 		return { handled = true }
 	end
-	local payload: any = nil
-	local pending = tern.kv.get("pendingOpen")
-	if type(pending) == "table" then
-		payload = pending[path]
-	end
-	local consumed_pending = false
-	local function consume_pending()
-		if consumed_pending or type(payload) ~= "table" then
+
+	local consumed = false
+	local function consume()
+		if consumed then
 			return
 		end
-		consumed_pending = true
-		local cur = tern.kv.get("pendingOpen")
-		if type(cur) ~= "table" then
-			return
-		end
-		cur[path] = nil
-		if next(cur) == nil then
-			tern.kv.set("pendingOpen", nil)
-		else
-			tern.kv.set("pendingOpen", cur)
+		consumed = true
+		local current = tern.kv.get("pendingOpen")
+		if type(current) == "table" and current[path] ~= nil then
+			current[path] = nil
+			if next(current) == nil then
+				tern.kv.set("pendingOpen", nil)
+			else
+				tern.kv.set("pendingOpen", current)
+			end
 		end
 	end
-	local prompt = if type(payload) == "table" and type(payload.prompt) == "string" then payload.prompt else ""
 
 	-- An empty prompt means plain navigation: open the configured agent block
 	-- in the worktree and leave it idle. Only explicit actions (such as PR
 	-- review) queue a first prompt.
-	local function open_idle()
+	local function open_idle(): boolean
 		local command = configured_agent_command(cx)
 		local ok, pane = pcall(function()
 			if command then
@@ -291,7 +311,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			return cx.layout:new_tab({ cwd = path })
 		end)
 		if ok and pane then
-			consume_pending()
+			consume()
 			sync_after_open(cx)
 			cx:toast("success", if command then "Opened worktree agent" else "Opened worktree", path)
 			return true
@@ -301,7 +321,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 			return cx.layout:new_tab({ cwd = path })
 		end)
 		if shell_ok and shell then
-			consume_pending()
+			consume()
 			sync_after_open(cx)
 			cx:toast("success", "Opened worktree", path)
 			return true
@@ -311,7 +331,9 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 
 	if prompt == "" then
-		open_idle()
+		if open_idle() then
+			consume()
+		end
 		return { handled = true }
 	end
 
@@ -330,15 +352,17 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		ok, res = pcall(start_agent, nil)
 	end
 	if ok and res then
-		consume_pending()
+		consume()
 		sync_after_open(cx)
 		cx:toast("success", "Opened worktree agent", path)
+		consume()
 	else
 		local tab, tab_err = cx.layout:new_tab({ cwd = path })
 		if tab then
-			consume_pending()
+			consume()
 			sync_after_open(cx)
 			cx:toast("success", "Opened worktree", path)
+			consume()
 		else
 			cx:toast("error", "Could not open worktree", tostring(tab_err or res))
 		end
