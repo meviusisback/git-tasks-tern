@@ -214,11 +214,13 @@ local function list_problem_view(problem: any, state: any): Node
 	local heads = {
 		missing = "GitHub CLI not found",
 		auth = "GitHub CLI not signed in",
+		rate_limit = "GitHub API rate limit reached",
 		failed = "Could not load tasks",
 	}
 	local help = {
 		missing = "Install the GitHub CLI (gh) on this machine and sign in, then press r.",
 		auth = "Run `gh auth login` in a shell on this machine, then press r.",
+		rate_limit = "Auto-refresh waits for the limit to reset; press r to try now.",
 		failed = "Press r to try again.",
 	}
 	local kind = tostring(problem.kind or "failed")
@@ -656,9 +658,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 
 	if state.look == "gui" then
 		table.insert(main_children, 1, gui_header(state, primary_actions))
-		if state.itemsLoading and #(state.items or {}) == 0 then
-			table.insert(main_children, with_key(ui.progress(nil, "Loading tasks across " .. #state.repos .. " repositories…"), "loading"))
-		elseif state.itemsError and #(state.items or {}) == 0 then
+		if state.itemsError and #(state.items or {}) == 0 then
 			table.insert(main_children, with_key(list_problem_view(state.itemsError, state), "problem"))
 		else
 			table.insert(main_children, gui_feed(state, cx.cols))
@@ -671,9 +671,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 
 	if #state.repos > 0 then
 		local visible = views.visible(state)
-		if state.itemsLoading and #(state.items or {}) == 0 then
-			table.insert(main_children, with_key(ui.progress(nil, "Loading tasks across " .. #state.repos .. " repositories…"), "loading"))
-		elseif state.itemsError and #(state.items or {}) == 0 then
+		if state.itemsError and #(state.items or {}) == 0 then
 			table.insert(main_children, with_key(list_problem_view(state.itemsError, state), "problem"))
 		elseif state.itemsError and state.filter.kind ~= "worktree" and #(state.items or {}) == 0 then
 			table.insert(main_children, with_key(list_problem_view(state.itemsError, state), "problem"))

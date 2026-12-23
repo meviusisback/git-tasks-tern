@@ -242,7 +242,9 @@ function util.repo_ok(r: any): boolean
 	if type(r) ~= "string" then
 		return false
 	end
-	local owner, name = string.match(r, "^([A-Za-z0-9_.'%-]+)/([A-Za-z0-9_.'%-]+)$")
+	-- Strict owner/repo allowlist: quotes, backslashes, braces, whitespace and
+	-- newlines are rejected before any GraphQL/argv interpolation.
+	local owner, name = string.match(r, "^([A-Za-z0-9_.%-]+)/([A-Za-z0-9_.%-]+)$")
 	if not owner then
 		return false
 	end
@@ -1332,6 +1334,125 @@ function util.parse_filter_state(state: string): string
 		return state
 	end
 	return "open"
+end
+
+util.ITEMS_CACHE_MAX = 200
+util.ITEMS_CACHE_FRESH_S = 60
+util.ITEMS_CACHE_BUCKETS = { "open", "all", "closed", "changes", "worktree" }
+
+-- Order-independent signature of the selected repository set, used to reject
+-- cached items that were fetched for a different configuration.
+function util.repos_signature(repos: any): string
+	local out: { string } = {}
+	if type(repos) == "table" then
+		for _, r in repos do
+			if type(r) == "string" then
+				table.insert(out, r)
+			end
+		end
+	end
+	table.sort(out)
+	return table.concat(out, ",")
+end
+
+function util.view_bucket(filter: any): string
+	if type(filter) == "table" and filter.kind == "worktree" then
+		return "worktree"
+	end
+	local state = if type(filter) == "table" then filter.state else nil
+	return util.parse_filter_state(tostring(state or "open"))
+end
+
+local function labels_signature(labels: any): string
+	if type(labels) ~= "table" then
+		return ""
+	end
+	local out: { string } = {}
+	for _, l in labels do
+		local name = if type(l) == "table" then (l.name or l.title) else l
+		table.insert(out, util.safe_text(name, 100))
+	end
+	return table.concat(out, "\28")
+end
+
+local function checks_signature(checks: any): string
+	if type(checks) ~= "table" then
+		return ""
+	end
+	local out: { string } = {}
+	for _, c in checks do
+		if type(c) == "table" then
+			table.insert(out, table.concat({
+				util.safe_text(c.name, 100),
+				util.safe_text(c.conclusion or c.state or "", 40),
+				util.safe_text(c.status or "", 40),
+			}, ":"))
+		end
+	end
+	return table.concat(out, "\28")
+end
+
+-- Stable representation of one row for changed-set detection (cache writes
+-- and re-renders happen only when the fetched set actually changed).
+function util.item_signature(item: any): string
+	if type(item) ~= "table" then
+		return ""
+	end
+	local meta = if type(item.meta) == "table" then item.meta else {}
+	local parts = {
+		util.safe_text(item.kind, 20),
+		util.safe_text(item.repo, 200),
+		tostring(tonumber(item.number) or 0),
+		util.safe_text(item.state, 20),
+		if item.isDraft == true then "1" else "0",
+		util.safe_text(item.title, 300),
+		util.safe_text(item.author, 100),
+		util.safe_text(item.createdAt, 40),
+		util.safe_text(item.updatedAt, 40),
+		util.safe_text(item.url, 500),
+		util.safe_text(item.reviewDecision, 40),
+		util.safe_text(item.headRefName, 200),
+		util.safe_text(item.baseRefName, 200),
+		if item.isCrossRepository == true then "1" else "0",
+		labels_signature(item.labels),
+		checks_signature(if item.checks ~= nil then item.checks else item.statusCheckRollup),
+		util.safe_text(item.branch, 200),
+		util.safe_text(item.path, 500),
+		util.safe_text(item.repoRoot, 500),
+		util.safe_text(item.displayName, 80),
+		util.safe_text(item.nameSource, 20),
+		tostring(tonumber(item.prNumber) or 0),
+		util.safe_text(item.prUrl, 500),
+		util.safe_text(item.prState, 20),
+		util.safe_text(item.cleanupDismissedKey, 40),
+		util.safe_text(meta.repo, 200),
+		util.safe_text(meta.repoRoot, 500),
+		util.safe_text(meta.displayName, 80),
+		util.safe_text(meta.nameSource, 20),
+		if meta.provisionalBranch == true then "1" else "0",
+		tostring(tonumber(meta.prNumber) or 0),
+		util.safe_text(meta.prUrl, 500),
+		util.safe_text(meta.prState, 20),
+		util.safe_text(meta.cleanupDismissedKey, 40),
+		tostring(tonumber(meta.createdAt) or 0),
+	}
+	return table.concat(parts, "\31")
+end
+
+function util.items_signature(items: any): string
+	if type(items) ~= "table" then
+		return ""
+	end
+	local lines: { string } = {}
+	for _, it in items do
+		table.insert(lines, util.item_signature(it))
+	end
+	table.sort(lines)
+	return table.concat(lines, "\30")
+end
+
+function util.items_equal(a: any, b: any): boolean
+	return util.items_signature(a) == util.items_signature(b)
 end
 
 function util.labels_text(labels: any): string
