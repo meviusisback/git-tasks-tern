@@ -893,7 +893,9 @@ local function open_settings(state: State)
 	state.returnMode = "list"
 	state.settingsReposText = table.concat(state.repos, "\n")
 	state.settingsRootsText = table.concat(state.cloneRoots, "\n")
-	state.settingsAgentText = state.agentCommand or ""
+	-- Read live: another VM (or a hand edit) may have changed it since init.
+	state.agentCommand = util.trim(tern.kv.get("agentCommand"))
+	state.settingsAgentText = state.agentCommand
 	state.settingsSaved = false
 	state.err = nil
 	state.focus = nil
