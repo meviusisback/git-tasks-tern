@@ -230,6 +230,9 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 	local query = string.match(target, "%?(.*)$") or ""
 	local params = url.parse_query(query)
+	local action = if string.sub(target, 1, #"tern-git-tasks://diff") == "tern-git-tasks://diff"
+		and (#target == #"tern-git-tasks://diff" or string.sub(target, #"tern-git-tasks://diff" + 1, #"tern-git-tasks://diff" + 1) == "?")
+		then "diff" else "open"
 	local raw_path = params.path or ""
 	if raw_path == "" then
 		cx:toast("error", "Git Tasks link has no worktree path")
@@ -256,6 +259,15 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 	local payload = pending[path]
+	if action == "diff" then
+		if type(payload) ~= "table" or payload.kind ~= "diff" then
+			cx:toast("error", "Git Tasks link is not pending")
+			return { handled = true }
+		end
+	elseif type(payload) == "table" and payload.kind == "diff" then
+		cx:toast("error", "Git Tasks link is not pending")
+		return { handled = true }
+	end
 	if not util.pending_open_valid(payload) then
 		pending[path] = nil
 		if next(pending) == nil then
@@ -280,6 +292,19 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	if meta_cache[path] == nil then
 		cx:toast("error", "Git Tasks link points to an unknown worktree path")
 		return { handled = true }
+	end
+
+	if action == "diff" then
+		local current = tern.kv.get("pendingOpen")
+		if type(current) == "table" and current[path] ~= nil then
+			current[path] = nil
+			if next(current) == nil then
+				tern.kv.set("pendingOpen", nil)
+			else
+				tern.kv.set("pendingOpen", current)
+			end
+		end
+		return { block = "git-tasks.diff", args = { path } }
 	end
 
 	local consumed = false

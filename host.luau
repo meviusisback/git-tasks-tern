@@ -9,10 +9,17 @@ local gh = require("./lib/gh")
 local git = require("./lib/git")
 local worktree = require("./lib/worktree")
 local views = require("./lib/views")
+local diff = require("./lib/diff")
 
 type State = { [string]: any }
 
 local POLL_MS = 90 * 1000
+local DIFF_KV_TREE = "diffFileTree"
+local DIFF_KV_MODE = "diffMode"
+
+local function ends_with(id: string?, suffix: string): boolean
+	return type(id) == "string" and #id >= #suffix and string.sub(id, -#suffix) == suffix
+end
 
 -- Field node ids; every field is a direct child of its region so these are
 -- fixed. The window half does not see them.
@@ -56,6 +63,8 @@ local function retire(state: State)
 	state.wtCreateGen += 1
 	state.wtMetaGen += 1
 	state.cleanupGen += 1
+	state.diffGen = (state.diffGen or 0) + 1
+	state.diffLoading = false
 end
 
 local function alive(state: State): boolean
@@ -810,8 +819,7 @@ local function reload_detail(state: State)
 	check_detail_worktree(state, item)
 end
 
-local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?)
-	local cx = state.cx
+local function queue_pending_entry(path: string, payload: { [string]: any })
 	local pending = tern.kv.get("pendingOpen")
 	if type(pending) ~= "table" then
 		pending = {}
@@ -826,14 +834,19 @@ local function request_open_worktree(state: State, item: any, path: string, bran
 			pending[queued[i].key] = nil
 		end
 	end
-	pending[path] = {
+	payload.at = now
+	pending[path] = payload
+	tern.kv.set("pendingOpen", pending)
+end
+
+local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?)
+	local cx = state.cx
+	queue_pending_entry(path, {
 		prompt = seed or "",
 		repo = item and item.repo or "",
 		number = item and item.number or 0,
 		branch = branch or "",
-		at = now,
-	}
-	tern.kv.set("pendingOpen", pending)
+	})
 	cx:open("tern-git-tasks://open?path=" .. url.encode(path))
 	cx:toast("success", "Opening worktree", path)
 end
@@ -1566,6 +1579,684 @@ local function worktree_meta_for_item(item: any, path_override: string?): any
 	return meta
 end
 
+-- ---------------------------------------------------------------------------
+-- T3-style diff mode controller (inline in tasks and popped-out diff block)
+-- ---------------------------------------------------------------------------
+
+local function reset_diff_view(state: State)
+	state.diffPath = nil
+	state.diffMeta = nil
+	state.diffDisplayName = ""
+	state.diffBranch = ""
+	state.diffScope = "uncommitted"
+	state.diffBaseRef = ""
+	state.diffBaseOptions = {}
+	state.diffBaseLoading = false
+	state.diffBaseError = nil
+	state.diffBaseSha = nil
+	state.diffCommits = {}
+	state.diffCommitsLoading = false
+	state.diffCommitsError = nil
+	state.diffCommitSha = nil
+	state.diffMode = if tern.kv.get(DIFF_KV_MODE) == "split" then "split" else "unified"
+	state.diffWrap = true
+	state.diffHideWhitespace = false
+	state.diffHideTests = false
+	state.diffTreeOpen = tern.kv.get(DIFF_KV_TREE) ~= false
+	state.diffFiles = {}
+	state.diffExpanded = {}
+	state.diffLoading = false
+	state.diffError = nil
+	state.diffPhase = "idle"
+	state.diffReviewNotes = {}
+	state.diffOpts = nil
+end
+
+local function init_diff_fields(state: State)
+	state.diffGen = 0
+	reset_diff_view(state)
+end
+
+local function diff_alive(state: State): boolean
+	if state.retired then
+		return false
+	end
+	if state.diffBlock then
+		if state.pane == nil then
+			return false
+		end
+		for _, p in tern.pane.list() do
+			if p.pane == state.pane then
+				return true
+			end
+		end
+		state.retired = true
+		state.diffGen = (state.diffGen or 0) + 1
+		state.diffLoading = false
+		return false
+	end
+	return alive(state)
+end
+
+local function validate_diff_target(path: any): (string?, string?)
+	if type(path) ~= "string" or not diff.worktree_path_ok(path) then
+		return nil, "invalid worktree path"
+	end
+	local exists = false
+	pcall(function()
+		exists = tern.fs.exists(path)
+	end)
+	if not exists then
+		return nil, "worktree path not found"
+	end
+	return path, nil
+end
+
+local function apply_file_patch(file: any, raw: string?, err: string?, auto: boolean)
+	if err then
+		file.patch_state = "error"
+		file.patch_error = worktree.safe_text(err, 300)
+		return
+	end
+	local text = if type(raw) == "string" then raw else ""
+	if diff.is_binary_patch(text) then
+		file.binary = true
+		file.patch = nil
+		file.patch_state = if auto then "binary" else "binary_loaded"
+		file.patch_error = nil
+		return
+	end
+	local res = diff.sanitize_patch(text)
+	if auto and res.truncated then
+		file.patch = nil
+		file.patch_state = "large"
+		file.patch_error = nil
+		return
+	end
+	file.patch = res.text
+	file.truncated = res.truncated
+	file.patch_error = nil
+	file.patch_state = if res.truncated then "loaded_truncated" else "loaded"
+	if file.untracked then
+		local adds, dels = diff.count_patch_changes(res.text)
+		file.adds = adds
+		file.dels = dels
+	end
+end
+
+local diff_load_base_options: (State, number, () -> boolean) -> ()
+local diff_load_branch: (State, number, () -> boolean) -> ()
+local diff_load_commits: (State, number, () -> boolean, any?) -> ()
+local diff_request_file: (State, number) -> ()
+
+function diff_load_base_options(state: State, _gen: number, guard: () -> boolean)
+	if not guard() then
+		return
+	end
+	state.diffBaseLoading = true
+	diff.list_refs(state.diffPath, guard, function(refs: any, err: string?)
+		if not guard() then
+			return
+		end
+		state.diffBaseLoading = false
+		if err then
+			state.diffBaseError = worktree.safe_text(err, 300)
+		else
+			state.diffBaseError = nil
+			state.diffBaseOptions = refs or {}
+		end
+		state.cx:render()
+	end)
+end
+
+function diff_load_branch(state: State, _gen: number, guard: () -> boolean)
+	if not guard() then
+		return
+	end
+	diff.load_branch(state.diffPath, guard, function(branch: string?, _err: string?)
+		if not guard() then
+			return
+		end
+		if type(branch) == "string" and branch ~= "" then
+			state.diffBranch = branch
+			state.cx:render()
+		end
+	end)
+end
+
+function diff_load_commits(state: State, _gen: number, guard: () -> boolean, and_then: any?)
+	if not guard() then
+		return
+	end
+	state.diffCommitsLoading = true
+	diff.load_commits(state.diffPath, guard, function(commits: any, err: string?)
+		if not guard() then
+			return
+		end
+		state.diffCommitsLoading = false
+		if err then
+			state.diffCommitsError = worktree.safe_text(err, 300)
+			state.diffCommits = {}
+		else
+			state.diffCommitsError = nil
+			state.diffCommits = commits or {}
+		end
+		if state.diffScope == "commits" then
+			local found = false
+			for _, c in state.diffCommits do
+				if type(c) == "table" and c.sha == state.diffCommitSha then
+					found = true
+					break
+				end
+			end
+			if not found then
+				state.diffCommitSha = if state.diffCommits[1] then state.diffCommits[1].sha else nil
+			end
+		end
+		state.cx:render()
+		if type(and_then) == "function" then
+			and_then()
+		end
+	end)
+end
+
+local function diff_run_phase2(state: State, gen: number, guard: () -> boolean)
+	if not guard() then
+		return
+	end
+	local queue: { any } = {}
+	for _, f in state.diffFiles do
+		if type(f) == "table" and state.diffExpanded[f.path] == true and (state.diffHideTests ~= true or not f.test) and (f.patch_state == "none" or f.patch_state == nil) then
+			table.insert(queue, f)
+			if #queue >= diff.MAX_AUTO_EXPANDED then
+				break
+			end
+		end
+	end
+	local index = 0
+	local function finish()
+		if not guard() then
+			return
+		end
+		state.diffLoading = false
+		state.diffPhase = "ready"
+		state.cx:render()
+	end
+	local function step()
+		if not guard() then
+			return
+		end
+		index += 1
+		local file = queue[index]
+		if not file then
+			finish()
+			return
+		end
+		file.patch_state = "loading"
+		file.patch_error = nil
+		state.cx:render()
+		diff.load_patch(state.diffPath, state.diffOpts or {}, file, guard, function(raw: string?, err: string?)
+			if not guard() then
+				return
+			end
+			apply_file_patch(file, raw, err, true)
+			state.cx:render()
+			step()
+		end)
+	end
+	if #queue == 0 then
+		finish()
+	else
+		step()
+	end
+end
+
+local function diff_run_phase1(state: State, gen: number, guard: () -> boolean, opts: any)
+	if not guard() then
+		return
+	end
+	state.diffOpts = opts
+	diff.load_phase1(state.diffPath, opts, guard, function(files: any, err: string?)
+		if not guard() then
+			return
+		end
+		if err then
+			state.diffLoading = false
+			state.diffPhase = "error"
+			state.diffError = worktree.safe_text(err, 400)
+			state.diffFiles = {}
+			state.diffExpanded = {}
+			state.cx:render()
+			return
+		end
+		files = files or {}
+		for _, f in files do
+			if type(f) == "table" then
+				f.patch_state = diff.initial_patch_state(f)
+			end
+		end
+		state.diffFiles = files
+		state.diffError = nil
+		state.diffExpanded = diff.initial_expanded(diff.visible_files(files, state.diffHideTests == true))
+		state.diffPhase = "phase2"
+		state.diffLoading = true
+		state.cx:render()
+		diff_run_phase2(state, gen, guard)
+	end)
+end
+
+local function diff_begin_phase1(state: State, gen: number, guard: () -> boolean)
+	if not guard() then
+		return
+	end
+	local scope = state.diffScope or "uncommitted"
+	if scope == "branch" then
+		state.diffBaseLoading = true
+		state.diffLoading = true
+		state.diffPhase = "phase1"
+		state.cx:render()
+		diff.resolve_base(state.diffPath, state.diffBaseRef or "", guard, function(sha: string?, ref_used: string?, err: string?)
+			if not guard() then
+				return
+			end
+			state.diffBaseLoading = false
+			if err or not sha then
+				state.diffLoading = false
+				state.diffPhase = "error"
+				state.diffError = "Base ref: " .. worktree.safe_text(err or "could not resolve base", 300)
+				state.cx:render()
+				return
+			end
+			state.diffBaseSha = sha
+			state.diffBaseRefUsed = ref_used
+			state.diffBaseError = nil
+			diff_run_phase1(state, gen, guard, {
+				scope = "branch",
+				base_sha = sha,
+				hide_whitespace = state.diffHideWhitespace == true,
+			})
+		end)
+	elseif scope == "commits" then
+		if not diff.sha_ok(state.diffCommitSha) then
+			state.diffLoading = true
+			state.diffPhase = "phase1"
+			state.cx:render()
+			diff_load_commits(state, gen, guard, function()
+				if not guard() then
+					return
+				end
+				if state.diffScope == "commits" and diff.sha_ok(state.diffCommitSha) then
+					diff_run_phase1(state, gen, guard, {
+						scope = "commits",
+						commit_sha = state.diffCommitSha,
+						hide_whitespace = state.diffHideWhitespace == true,
+					})
+				else
+					state.diffLoading = false
+					state.diffPhase = "ready"
+					state.diffFiles = {}
+					state.diffExpanded = {}
+					state.cx:render()
+				end
+			end)
+		else
+			state.diffLoading = true
+			state.diffPhase = "phase1"
+			state.cx:render()
+			diff_run_phase1(state, gen, guard, {
+				scope = "commits",
+				commit_sha = state.diffCommitSha,
+				hide_whitespace = state.diffHideWhitespace == true,
+			})
+		end
+	else
+		state.diffLoading = true
+		state.diffPhase = "phase1"
+		state.cx:render()
+		diff_run_phase1(state, gen, guard, {
+			scope = "uncommitted",
+			hide_whitespace = state.diffHideWhitespace == true,
+		})
+	end
+end
+
+local function diff_start_load(state: State)
+	local gen = (state.diffGen or 0) + 1
+	state.diffGen = gen
+	state.diffLoading = true
+	state.diffError = nil
+	state.diffPhase = "phase1"
+	state.diffFiles = {}
+	state.diffExpanded = {}
+	state.diffOpts = nil
+	state.diffBaseError = nil
+	state.diffCommitsError = nil
+	state.diffBaseLoading = false
+	state.diffCommitsLoading = false
+	local path, err = validate_diff_target(state.diffPath)
+	if not path then
+		state.diffLoading = false
+		state.diffPhase = "error"
+		state.diffError = err or "invalid worktree path"
+		state.cx:render()
+		return
+	end
+	local guard = function(): boolean
+		return diff_alive(state) and state.diffGen == gen and state.mode == "diff"
+	end
+	state.cx:render()
+	diff_load_base_options(state, gen, guard)
+	diff_load_branch(state, gen, guard)
+	if state.diffScope == "commits" and diff.sha_ok(state.diffCommitSha) then
+		diff_load_commits(state, gen, guard)
+	end
+	diff_begin_phase1(state, gen, guard)
+end
+
+function diff_request_file(state: State, index: number)
+	local file = state.diffFiles[index]
+	if type(file) ~= "table" then
+		return
+	end
+	local gen = state.diffGen or 0
+	local guard = function(): boolean
+		return diff_alive(state) and state.diffGen == gen and state.mode == "diff"
+	end
+	if not guard() or file.patch_state == "loading" then
+		return
+	end
+	state.diffExpanded[file.path] = true
+	file.patch_state = "loading"
+	file.patch_error = nil
+	state.cx:render()
+	diff.load_patch(state.diffPath, state.diffOpts or {}, file, guard, function(raw: string?, err: string?)
+		if not guard() then
+			return
+		end
+		apply_file_patch(file, raw, err, false)
+		state.cx:render()
+	end)
+end
+
+local function diff_back(state: State, cx: BlockCx?)
+	if state.diffBlock then
+		return
+	end
+	local c = cx or state.cx
+	state.diffGen = (state.diffGen or 0) + 1
+	state.diffLoading = false
+	state.diffPhase = "idle"
+	state.diffError = nil
+	state.diffFiles = {}
+	state.diffExpanded = {}
+	state.diffOpts = nil
+	state.mode = if state.diffReturnMode == "detail" and state.detailItem then "detail" else "list"
+	state.diffReturnMode = "list"
+	state.focus = nil
+	if c then
+		c:frame({ { "focus", tern.json.null } })
+		c:render()
+	end
+end
+
+local function open_inline_diff(state: State, path: string, item: any?)
+	local cx = state.cx
+	local clean, err = validate_diff_target(path)
+	if not clean then
+		cx:toast("error", err or "invalid worktree path")
+		return
+	end
+	local meta_item = if item then item else { kind = "worktree", path = clean, repo = state.detailItem and state.detailItem.repo or "", repoRoot = state.detailCloneRoot or "" }
+	local meta = worktree_meta_for_item(meta_item, clean)
+	if not meta then
+		meta = worktree.get_meta(clean)
+	end
+	if not meta then
+		cx:toast("error", "Worktree is not registered")
+		return
+	end
+	state.diffReturnMode = if state.mode == "detail" then "detail" else "list"
+	reset_diff_view(state)
+	state.mode = "diff"
+	state.diffPath = clean
+	state.diffMeta = meta
+	state.diffDisplayName = if meta and meta.displayName and meta.displayName ~= "" then meta.displayName else worktree.fallback_display(meta and meta.repo or (item and item.repo) or "")
+	state.diffBranch = if item and type(item.branch) == "string" then item.branch else (if type(state.detailCheckout) == "table" and type(state.detailCheckout.branch) == "string" then state.detailCheckout.branch else "")
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+	diff_start_load(state)
+end
+
+local function request_diff_popout(state: State, path: string)
+	if state.diffBlock then
+		state.cx:toast("info", "Diff is already popped out")
+		return
+	end
+	local clean, err = validate_diff_target(path)
+	if not clean then
+		state.cx:toast("error", err or "invalid worktree path")
+		return
+	end
+	local meta = worktree.get_meta(clean)
+	if not meta then
+		state.cx:toast("error", "Worktree is not registered")
+		return
+	end
+	queue_pending_entry(clean, {
+		prompt = "",
+		kind = "diff",
+		repo = meta.repo or "",
+		number = 0,
+		branch = state.diffBranch or "",
+	})
+	state.cx:open("tern-git-tasks://diff?path=" .. url.encode(clean))
+	state.cx:toast("success", "Opening diff block", clean)
+end
+
+local function diff_handle_line(state: State, ev: any, cx: BlockCx)
+	local token = tostring(ev.value or "")
+	local idx = tonumber(string.match(token, "^f(%d+)$") or "")
+	if not idx then
+		return
+	end
+	local file = state.diffFiles[idx]
+	if type(file) ~= "table" then
+		return
+	end
+	local side = if ev.side == "old" then "old" else "new"
+	local old_no = tonumber(ev.old)
+	local new_no = tonumber(ev.new)
+	local line_no = if side == "old" then (old_no or new_no) else (new_no or old_no)
+	if not line_no or line_no < 1 or line_no ~= math.floor(line_no) then
+		return
+	end
+	local ref = diff.line_ref(file.path, line_no)
+	if diff.mod_held(ev.mods, "shift") or diff.mod_held(ev.mods, "alt") then
+		local content = diff.find_line(file.patch or "", side, old_no, new_no)
+		local marker = if old_no and new_no then " " elseif side == "old" then "-" else "+"
+		local note = diff.build_review_note({
+			path = file.path,
+			side = side,
+			old = old_no,
+			new = new_no,
+			line = line_no,
+			content = content,
+			marker = marker,
+		})
+		if #state.diffReviewNotes >= diff.MAX_REVIEW_NOTES then
+			table.remove(state.diffReviewNotes, 1)
+		end
+		table.insert(state.diffReviewNotes, note)
+		cx:toast("info", "Review note queued", ref)
+	else
+		cx:copy(ref)
+		cx:toast("success", "Copied " .. ref, ref)
+	end
+	cx:render()
+end
+
+local function diff_handle_event(state: State, ev: UiEvent, cx: BlockCx)
+	local eid = if type(ev.id) == "string" then ev.id else ""
+	if ev.ev == "select" then
+		if ends_with(eid, "diffScope") then
+			if ev.item == "uncommitted" or ev.item == "branch" or ev.item == "commits" then
+				state.diffScope = ev.item
+				state.diffCommitSha = if ev.item == "commits" then state.diffCommitSha else nil
+				state.diffError = nil
+				diff_start_load(state)
+			end
+			return
+		elseif ends_with(eid, "diffLayoutMode") then
+			if ev.item == "unified" or ev.item == "split" then
+				state.diffMode = ev.item
+				tern.kv.set(DIFF_KV_MODE, state.diffMode)
+				cx:render()
+			end
+			return
+		end
+	elseif ev.ev == "change" then
+		if ends_with(eid, "diffBaseRef") and type(ev.value) == "string" then
+			if ev.value == "" or diff.ref_ok(ev.value) then
+				state.diffBaseRef = ev.value
+				state.diffBaseError = nil
+				diff_start_load(state)
+			end
+			return
+		elseif ends_with(eid, "diffCommitPick") and type(ev.value) == "string" then
+			if diff.sha_ok(ev.value) then
+				state.diffCommitSha = diff.normalize_sha(ev.value)
+				diff_start_load(state)
+			end
+			return
+		elseif ends_with(eid, "diffWrap") then
+			state.diffWrap = ev.value == true
+			cx:render()
+			return
+		elseif ends_with(eid, "diffWhitespace") then
+			state.diffHideWhitespace = ev.value == true
+			diff_start_load(state)
+			return
+		elseif ends_with(eid, "diffHideTests") then
+			state.diffHideTests = ev.value == true
+			if not state.diffHideTests then
+				local n = 0
+				for _, f in diff.visible_files(state.diffFiles or {}, false) do
+					if state.diffExpanded[f.path] == nil then
+						state.diffExpanded[f.path] = n < diff.MAX_AUTO_EXPANDED
+					end
+					if state.diffExpanded[f.path] then
+						n += 1
+					end
+				end
+			end
+			cx:render()
+			return
+		elseif ends_with(eid, "diffTree") then
+			state.diffTreeOpen = ev.value == true
+			tern.kv.set(DIFF_KV_TREE, state.diffTreeOpen)
+			cx:render()
+			return
+		end
+	elseif ev.ev == "toggle" and type(ev.key) == "string" then
+		local idx_s = string.match(ev.key, "^filef(%d+)$")
+		if idx_s then
+			local idx = tonumber(idx_s)
+			local file = if idx then state.diffFiles[idx] else nil
+			if type(file) == "table" then
+				if ev.collapsed == true then
+					state.diffExpanded[file.path] = false
+					cx:render()
+				else
+					state.diffExpanded[file.path] = true
+					cx:render()
+					if file.patch_state == "none" or file.patch_state == nil or file.patch_state == "error" then
+						diff_request_file(state, idx)
+					end
+				end
+			end
+		end
+		return
+	elseif ev.ev == "action" then
+		local act = ev.act
+		if act == "diff.back" then
+			diff_back(state, cx)
+		elseif act == "diff.refresh" then
+			diff_start_load(state)
+		elseif act == "diff.popout" then
+			if state.diffBlock then
+				cx:toast("info", "Diff is already popped out")
+			else
+				request_diff_popout(state, state.diffPath)
+			end
+		elseif act == "diff.expandAll" then
+			for _, f in diff.visible_files(state.diffFiles or {}, state.diffHideTests == true) do
+				state.diffExpanded[f.path] = true
+			end
+			cx:render()
+		elseif act == "diff.collapseAll" then
+			for _, f in diff.visible_files(state.diffFiles or {}, state.diffHideTests == true) do
+				state.diffExpanded[f.path] = false
+			end
+			cx:render()
+		elseif act == "diff.load" and type(ev.value) == "string" then
+			local idx = tonumber(string.match(ev.value, "^f(%d+)$") or "")
+			if idx then
+				diff_request_file(state, idx)
+			end
+		elseif act == "diff.line" and type(ev.value) == "string" then
+			diff_handle_line(state, ev, cx)
+		elseif act == "diff.copyNotes" then
+			local notes = if type(state.diffReviewNotes) == "table" then state.diffReviewNotes else {}
+			if #notes > 0 then
+				cx:copy(table.concat(notes, "\n\n"))
+				cx:toast("success", "Copied review notes", tostring(#notes) .. " note(s)")
+			end
+		elseif act == "diff.clearNotes" then
+			state.diffReviewNotes = {}
+			cx:render()
+		end
+	end
+end
+
+local function diff_handle_key(state: State, key: Key, cx: BlockCx): boolean?
+	local k = key.name
+	if k == "r" then
+		diff_start_load(state)
+		return true
+	elseif k == "escape" or k == "b" then
+		if state.diffBlock then
+			return false
+		end
+		diff_back(state, cx)
+		return true
+	elseif k == "t" then
+		state.diffTreeOpen = not (state.diffTreeOpen ~= false)
+		tern.kv.set(DIFF_KV_TREE, state.diffTreeOpen)
+		cx:render()
+		return true
+	elseif k == "u" then
+		state.diffMode = "unified"
+		tern.kv.set(DIFF_KV_MODE, state.diffMode)
+		cx:render()
+		return true
+	elseif k == "s" then
+		state.diffMode = "split"
+		tern.kv.set(DIFF_KV_MODE, state.diffMode)
+		cx:render()
+		return true
+	elseif k == "w" then
+		state.diffWrap = not (state.diffWrap ~= false)
+		cx:render()
+		return true
+	elseif k == "h" then
+		state.diffHideWhitespace = not (state.diffHideWhitespace == true)
+		diff_start_load(state)
+		return true
+	end
+	return false
+end
+
 local function open_rename_worktree(state: State, item: any)
 	if not item or item.kind ~= "worktree" then
 		return
@@ -2188,6 +2879,13 @@ local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 			open_detail(state, item)
 		end
 		return true
+	elseif k == "d" then
+		local item = find_visible_item(state, state.selectedKey)
+		if item and item.kind == "worktree" then
+			open_inline_diff(state, item.path, item)
+			return true
+		end
+		return false
 	elseif k == "r" then
 		local selected = find_visible_item(state, state.selectedKey)
 		if selected and selected.kind == "worktree" then
@@ -2251,7 +2949,13 @@ end
 
 local function handle_detail_key(state: State, key: Key, cx: BlockCx): boolean
 	local k = key.name
-	if k == "escape" then
+	if k == "d" then
+		if type(state.detailWorktree) == "string" then
+			open_inline_diff(state, state.detailWorktree, state.detailItem)
+			return true
+		end
+		return false
+	elseif k == "escape" then
 		state.mode = "list"
 		state.detailItem = nil
 		state.focus = nil
@@ -2430,6 +3134,15 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
+	elseif string.sub(act, 1, 8) == "wt.diff:" then
+		local it = find_item_by_token(state, string.sub(act, 9))
+		if it and it.kind == "worktree" then
+			open_inline_diff(state, it.path, it)
+		end
+	elseif act == "detail.diff" then
+		if type(state.detailWorktree) == "string" then
+			open_inline_diff(state, state.detailWorktree, state.detailItem)
+		end
 	elseif string.sub(act, 1, 10) == "wt.rename:" then
 		local it = find_item_by_token(state, string.sub(act, 11))
 		if it and it.kind == "worktree" then
@@ -2727,11 +3440,11 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	end
 end
 
-local function ends_with(id: string?, suffix: string): boolean
-	return type(id) == "string" and #id >= #suffix and string.sub(id, -#suffix) == suffix
-end
-
 local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
+	if state.mode == "diff" then
+		diff_handle_event(state, ev, cx)
+		return
+	end
 	if ev.ev == "change" and ev.id == "main.nwRepo" then
 		if type(ev.value) == "string" then
 			new_worktree_select_repo(state, ev.value)
@@ -2876,6 +3589,9 @@ local function block_key(state: State, key: Key, cx: BlockCx): boolean?
 	if state.focus then
 		return handle_focus_key(state, key, cx)
 	end
+	if state.mode == "diff" then
+		return diff_handle_key(state, key, cx)
+	end
 	if state.mode == "detail" then
 		return handle_detail_key(state, key, cx)
 	elseif state.mode == "settings" then
@@ -3003,6 +3719,9 @@ local def: BlockDef<State> = {
 			setupGen = 0,
 			timer = nil,
 		}
+		state.diffBlock = false
+		state.diffReturnMode = "list"
+		init_diff_fields(state)
 		running[cx.pane] = state
 		cx:render()
 		refresh_list(state, false)
@@ -3011,6 +3730,10 @@ local def: BlockDef<State> = {
 	end,
 
 	title = function(state: State): string?
+		if state.mode == "diff" then
+			local name = worktree.safe_text(state.diffDisplayName, 60)
+			return "Git Tasks · diff" .. (if name ~= "" then " " .. name else "")
+		end
 		if state.mode == "detail" and state.detailItem then
 			return "Git Tasks · " .. util.item_ref(state.detailItem)
 		elseif state.mode == "setup" and state.setupItem then
@@ -3074,3 +3797,112 @@ tern.on("reopen", function(ev: any): string?
 end)
 
 tern.block.define("tasks", def)
+
+-- Dedicated side-by-side diff block, opened by `Pop out` through the
+-- capability-checked `tern-git-tasks://diff?path=...` link.
+local diff_def: BlockDef<State> = {
+	init = function(cx: BlockCx, args: { string }, saved: any): State
+		local state: State = {
+			cx = cx,
+			pane = cx.pane,
+			retired = false,
+			diffBlock = true,
+			mode = "diff",
+		}
+		init_diff_fields(state)
+		if type(saved) == "table" then
+			if saved.scope == "uncommitted" or saved.scope == "branch" or saved.scope == "commits" then
+				state.diffScope = saved.scope
+			end
+			if type(saved.base_ref) == "string" and (saved.base_ref == "" or diff.ref_ok(saved.base_ref)) then
+				state.diffBaseRef = saved.base_ref
+			end
+			if type(saved.commit_sha) == "string" and diff.sha_ok(saved.commit_sha) then
+				state.diffCommitSha = diff.normalize_sha(saved.commit_sha)
+			end
+			if saved.mode == "unified" or saved.mode == "split" then
+				state.diffMode = saved.mode
+			end
+			if type(saved.wrap) == "boolean" then
+				state.diffWrap = saved.wrap
+			end
+			if type(saved.hide_whitespace) == "boolean" then
+				state.diffHideWhitespace = saved.hide_whitespace
+			end
+			if type(saved.hide_tests) == "boolean" then
+				state.diffHideTests = saved.hide_tests
+			end
+			if type(saved.tree_open) == "boolean" then
+				state.diffTreeOpen = saved.tree_open
+			end
+		end
+		local raw_path = if type(args) == "table" then args[1] else nil
+		local clean, err = validate_diff_target(raw_path)
+		if not clean then
+			state.diffPath = nil
+			state.diffError = err or "invalid worktree path"
+			state.diffPhase = "error"
+			cx:render()
+			return state
+		end
+		local meta = worktree.get_meta(clean)
+		if not meta then
+			state.diffPath = clean
+			state.diffError = "Worktree is not registered"
+			state.diffPhase = "error"
+			cx:render()
+			return state
+		end
+		state.diffPath = clean
+		state.diffMeta = meta
+		state.diffDisplayName = if meta.displayName and meta.displayName ~= "" then meta.displayName else worktree.fallback_display(meta.repo)
+		state.diffBranch = ""
+		cx:render()
+		diff_start_load(state)
+		return state
+	end,
+
+	title = function(state: State): string?
+		local name = worktree.safe_text(state.diffDisplayName, 60)
+		if name == "" and type(state.diffPath) == "string" then
+			name = worktree.safe_text(util.basename(state.diffPath), 60)
+		end
+		if name == "" then
+			return "Diff"
+		end
+		return "Diff · " .. name
+	end,
+
+	view = function(state: State, cx: BlockCx): BlockView
+		return views.diff(state, cx, { popped = true })
+	end,
+
+	key = function(state: State, key: Key, cx: BlockCx): boolean?
+		return diff_handle_key(state, key, cx) == true
+	end,
+
+	event = function(state: State, ev: UiEvent, cx: BlockCx)
+		diff_handle_event(state, ev, cx)
+	end,
+
+	save = function(state: State): any
+		return {
+			scope = state.diffScope,
+			base_ref = state.diffBaseRef,
+			commit_sha = state.diffCommitSha,
+			mode = state.diffMode,
+			wrap = state.diffWrap,
+			hide_whitespace = state.diffHideWhitespace,
+			hide_tests = state.diffHideTests,
+			tree_open = state.diffTreeOpen,
+		}
+	end,
+
+	unmount = function(state: State, _cx: BlockCx)
+		state.retired = true
+		state.diffGen = (state.diffGen or 0) + 1
+		state.diffLoading = false
+	end,
+}
+
+tern.block.define("diff", diff_def)
