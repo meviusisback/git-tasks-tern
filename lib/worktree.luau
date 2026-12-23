@@ -48,162 +48,8 @@ function worktree.has_dotdot(path: any): boolean
 	return false
 end
 
-local function decode_codepoints(s: string): { number }
-	local cps: { number } = {}
-	local i = 1
-	local n = #s
-	while i <= n do
-		local b1 = string.byte(s, i) or 0
-		if b1 < 0x80 then
-			table.insert(cps, b1)
-			i += 1
-		elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
-			local b2 = string.byte(s, i + 1) or 0
-			if b2 >= 0x80 and b2 <= 0xBF then
-				table.insert(cps, (b1 - 0xC0) * 64 + (b2 - 0x80))
-				i += 2
-			else
-				i += 1
-			end
-		elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
-			local b2 = string.byte(s, i + 1) or 0
-			local b3 = string.byte(s, i + 2) or 0
-			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
-				local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
-				if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) then
-					table.insert(cps, cp)
-					i += 3
-				else
-					i += 1
-				end
-			else
-				i += 1
-			end
-		elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
-			local b2 = string.byte(s, i + 1) or 0
-			local b3 = string.byte(s, i + 2) or 0
-			local b4 = string.byte(s, i + 3) or 0
-			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
-				local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
-				if cp >= 0x10000 and cp <= 0x10FFFF then
-					table.insert(cps, cp)
-					i += 4
-				else
-					i += 1
-				end
-			else
-				i += 1
-			end
-		else
-			i += 1
-		end
-	end
-	return cps
-end
-
-local function encode_codepoint(cp: number): string
-	if cp < 0x80 then
-		return string.char(cp)
-	elseif cp < 0x800 then
-		return string.char(0xC0 + cp // 64, 0x80 + cp % 64)
-	elseif cp < 0x10000 then
-		return string.char(0xE0 + cp // 4096, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
-	end
-	return string.char(0xF0 + cp // 262144, 0x80 + (cp // 4096) % 64, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
-end
-
-local function is_space_cp(cp: number): boolean
-	return cp == 32 or (cp >= 9 and cp <= 13) or cp == 0x2028 or cp == 0x2029
-end
-
-local function is_format_cp(cp: number): boolean
-	return cp == 0x00AD
-		or cp == 0x061C
-		or cp == 0x180E
-		or (cp >= 0x200B and cp <= 0x200F)
-		or (cp >= 0x202A and cp <= 0x202E)
-		or (cp >= 0x2060 and cp <= 0x206F)
-		or cp == 0xFEFF
-		or (cp >= 0xFFF9 and cp <= 0xFFFB)
-		or (cp >= 0x1BCA0 and cp <= 0x1BCA3)
-		or (cp >= 0x1D173 and cp <= 0x1D17A)
-		or cp == 0xE0001
-		or (cp >= 0xE0020 and cp <= 0xE007F)
-end
-
--- Single safe display-text sanitizer: strips C0/C1/DEL controls, ANSI escape
--- sequences, bidi controls and other format characters, collapses whitespace
--- and caps by codepoints without splitting UTF-8. Non-string input is empty.
 function worktree.safe_text(text: any, max_len: number?): string
-	if type(text) ~= "string" or text == "" then
-		return ""
-	end
-	local limit = max_len or 80
-	if limit <= 0 then
-		return ""
-	end
-	local cps = decode_codepoints(text)
-	local out: { number } = {}
-	local last_space = true
-	local i = 1
-	local n = #cps
-	while i <= n do
-		local cp = cps[i] or 0
-		if cp == 0x1B then
-			local nxt = cps[i + 1]
-			if nxt == 0x5B then
-				i += 2
-				while i <= n do
-					local c = cps[i] or 0
-					i += 1
-					if c >= 0x40 and c <= 0x7E then
-						break
-					end
-				end
-			elseif nxt == 0x5D then
-				i += 2
-				while i <= n do
-					local c = cps[i] or 0
-					if c == 0x07 then
-						i += 1
-						break
-					elseif c == 0x1B and cps[i + 1] == 0x5C then
-						i += 2
-						break
-					end
-					i += 1
-				end
-			elseif nxt ~= nil and nxt >= 0x40 and nxt <= 0x5F then
-				i += 2
-			else
-				i += 1
-			end
-		elseif cp == 0x7F or (cp >= 0x80 and cp <= 0x9F) then
-			i += 1
-		elseif is_space_cp(cp) then
-			if not last_space and #out < limit then
-				table.insert(out, 32)
-				last_space = true
-			end
-			i += 1
-		elseif cp < 0x20 or is_format_cp(cp) then
-			i += 1
-		else
-			if #out < limit then
-				table.insert(out, cp)
-				last_space = false
-			end
-			i += 1
-		end
-	end
-	while #out > 0 and out[#out] == 32 do
-		table.remove(out)
-	end
-	local parts: { string } = {}
-	for _, cp in out do
-		table.insert(parts, encode_codepoint(cp))
-	end
-	return table.concat(parts)
+	return util.safe_text(text, max_len)
 end
 
 function worktree.clean_text(text: any, max_len: number?): string
@@ -399,30 +245,127 @@ function worktree.parse_pr_state(state: any): string?
 	return nil
 end
 
-function worktree.active_pane_count(path: any, panes: any): (number, { string })
+local function default_process_run(argv: { string }, cb: (any) -> ())
+	local ok, err = pcall(function()
+		tern.process.run(argv, { timeout_ms = 15000 }, function(result: any)
+			cb(result)
+		end)
+	end)
+	if not ok then
+		cb({ spawn_error = tostring(err), stdout = "", stderr = "", status = -1, timed_out = false })
+	end
+end
+
+-- Resolves every path to a physical (symlink-free) existing directory path.
+-- Fails closed when any path is invalid, missing, or not a directory.
+function worktree.resolve_physical_paths(paths: { string }, guard: (() -> boolean)?, cb: (any, string?) -> (), run_override: any?)
+	local function live(): boolean
+		return not guard or guard()
+	end
+	if not live() then
+		cb(nil, "stale")
+		return
+	end
+	if type(paths) ~= "table" then
+		cb(nil, "invalid paths")
+		return
+	end
+	if #paths == 0 then
+		cb({}, nil)
+		return
+	end
+	for _, p in paths do
+		if type(p) ~= "string" or p == "" or string.sub(p, 1, 1) ~= "/" or string.find(p, "[%z\r\n]") then
+			cb(nil, "invalid path to resolve")
+			return
+		end
+	end
+	local script = [[
+i=0
+for p in "$@"; do
+  i=$((i+1))
+  if [ -d "$p" ] && cd -- "$p" 2>/dev/null; then
+    printf '%d\t%s\n' "$i" "$(pwd -P)"
+  else
+    printf '%d\t\n' "$i"
+  fi
+done
+]]
+	local argv: { string } = { "sh", "-c", script, "sh" }
+	for _, p in paths do
+		table.insert(argv, p)
+	end
+	local called = false
+	local function done(res: any)
+		if called then
+			return
+		end
+		called = true
+		if not live() then
+			cb(nil, "stale")
+			return
+		end
+		if type(res) ~= "table" or res.spawn_error or res.timed_out or res.status ~= 0 then
+			cb(nil, "could not resolve paths")
+			return
+		end
+		local resolved: { [number]: string } = {}
+		for line in string.gmatch(tostring(res.stdout or ""), "[^\r\n]+") do
+			local index, value = string.match(line, "^(%d+)\t(.*)$")
+			if index then
+				resolved[tonumber(index) or 0] = value
+			end
+		end
+		local out: { string } = {}
+		for i = 1, #paths do
+			local value = resolved[i] or ""
+			if value == "" or string.sub(value, 1, 1) ~= "/" or string.find(value, "[%z\r\n]") or worktree.has_dotdot(value) or worktree.safe_text(value, 2000) ~= value then
+				cb(nil, "could not resolve path: " .. tostring(worktree.safe_text(paths[i], 200)))
+				return
+			end
+			out[i] = worktree.canonical_path(value)
+		end
+		cb(out, nil)
+	end
+	if type(run_override) == "function" then
+		local ok = pcall(function()
+			run_override(argv, done)
+		end)
+		if not ok then
+			done({ spawn_error = "runner failed" })
+		end
+	else
+		default_process_run(argv, done)
+	end
+end
+
+-- Compares only physical (already symlink-resolved) pane cwd paths against
+-- physical target paths; callers must use check_active_panes or
+-- resolve_physical_paths first.
+function worktree.count_active_panes_resolved(target_paths: any, resolved_panes: any): (number, { string })
 	local targets: { [string]: boolean } = {}
-	if type(path) == "table" then
-		for _, p in path do
+	if type(target_paths) == "table" then
+		for _, p in target_paths do
 			local c = worktree.canonical_path(p)
 			if c ~= "" then
 				targets[c] = true
 			end
 		end
 	else
-		local c = worktree.canonical_path(path)
+		local c = worktree.canonical_path(target_paths)
 		if c ~= "" then
 			targets[c] = true
 		end
 	end
 	local count = 0
 	local titles: { string } = {}
-	if type(panes) ~= "table" then
+	if type(resolved_panes) ~= "table" then
 		return 0, titles
 	end
-	for _, pane in panes do
+	for _, pane in resolved_panes do
 		if type(pane) == "table" then
-			local raw = tostring(pane.cwd or "")
-			if raw ~= "" then
+			local raw = pane.resolved_cwd
+			if type(raw) == "string" and raw ~= "" then
 				local c = worktree.canonical_path(raw)
 				local hit = false
 				for target in targets do
@@ -433,12 +376,69 @@ function worktree.active_pane_count(path: any, panes: any): (number, { string })
 				end
 				if hit then
 					count += 1
-					table.insert(titles, worktree.safe_text(tostring(pane.title or pane.program or pane.pane or ""), 80))
+					table.insert(titles, worktree.safe_text(pane.title or pane.program or pane.pane or "", 80))
 				end
 			end
 		end
 	end
 	return count, titles
+end
+
+-- Resolves targets and non-empty pane cwds physically (symlink-free) before
+-- comparing; unresolved cwds fail closed.
+function worktree.check_active_panes(target_paths: any, panes: any, guard: (() -> boolean)?, cb: (number, { string }, string?) -> (), run_override: any?)
+	local target_list: { string } = {}
+	if type(target_paths) == "table" then
+		for _, p in target_paths do
+			table.insert(target_list, p)
+		end
+	else
+		table.insert(target_list, target_paths)
+	end
+	if type(panes) ~= "table" then
+		cb(0, {}, nil)
+		return
+	end
+	local to_resolve: { string } = {}
+	for _, p in target_list do
+		table.insert(to_resolve, p)
+	end
+	local pane_entries: { any } = {}
+	for _, pane in panes do
+		if type(pane) == "table" then
+			local cwd = pane.cwd
+			if type(cwd) == "string" and cwd ~= "" then
+				local idx = #to_resolve + 1
+				table.insert(to_resolve, cwd)
+				table.insert(pane_entries, { pane = pane, index = idx })
+			end
+		end
+	end
+	if #pane_entries == 0 then
+		cb(0, {}, nil)
+		return
+	end
+	worktree.resolve_physical_paths(to_resolve, guard, function(resolved: any, err: string?)
+		if err then
+			cb(0, {}, tostring(err))
+			return
+		end
+		local resolved_targets: { string } = {}
+		for i = 1, #target_list do
+			resolved_targets[i] = resolved[i]
+		end
+		local resolved_panes: { any } = {}
+		for _, entry in pane_entries do
+			table.insert(resolved_panes, {
+				resolved_cwd = resolved[entry.index],
+				title = entry.pane.title,
+				program = entry.pane.program,
+				pane = entry.pane.pane,
+			})
+		end
+		local count, titles = worktree.count_active_panes_resolved(resolved_targets, resolved_panes)
+		cb(count, titles, nil)
+	end, run_override)
 end
 
 function worktree.parse_pr_url(url: any): number?
@@ -710,10 +710,14 @@ function worktree.pr_from_items(items: any, repo: any, branch: any): any
 	if not best then
 		return nil
 	end
+	local url = ""
+	if type(best.url) == "string" and util.external_url_ok(best.url) then
+		url = worktree.safe_text(best.url, 500)
+	end
 	return {
 		number = tonumber(best.number),
-		title = tostring(best.title or ""),
-		url = tostring(best.url or ""),
+		title = worktree.safe_text(best.title, 300),
+		url = url,
 		state = worktree.parse_pr_state(best.state),
 	}
 end
@@ -737,14 +741,18 @@ local function finite_number(v: any): number?
 	return v
 end
 
-local function valid_meta_key(k: any): boolean
-	if type(k) ~= "string" or k == "" or string.sub(k, 1, 1) ~= "/" then
+function worktree.meta_key_ok(k: any): boolean
+	if type(k) ~= "string" or k == "" or k == "/" or string.sub(k, 1, 1) ~= "/" then
 		return false
 	end
 	if worktree.has_dotdot(k) or worktree.safe_text(k, 1000) ~= k then
 		return false
 	end
 	return worktree.canonical_path(k) == k
+end
+
+local function valid_meta_key(k: any): boolean
+	return worktree.meta_key_ok(k)
 end
 
 local function valid_dismiss_key(k: any): boolean
@@ -816,7 +824,7 @@ function worktree.normalize_meta(raw: any): any
 	}
 	if raw.prNumber ~= nil then
 		local n = finite_number(raw.prNumber)
-		if n == nil or n <= 0 or n ~= math.floor(n) then
+		if n == nil or n <= 0 or n > 1000000000 or n ~= math.floor(n) then
 			return nil
 		end
 		meta.prNumber = math.floor(n)
@@ -1007,7 +1015,7 @@ function worktree.apply_pr_sync(path: any, pr: any, guard: (() -> boolean)?): (a
 		return nil, "no PR"
 	end
 	local number = finite_number(pr.number)
-	if number == nil or number <= 0 or number ~= math.floor(number) then
+	if number == nil or number <= 0 or number > 1000000000 or number ~= math.floor(number) then
 		return nil, "invalid PR number"
 	end
 	local key = worktree.canonical_path(path)
@@ -1286,8 +1294,8 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 			end
 			if type(found_pr) == "table" and tonumber(found_pr.number) then
 				new_meta.prNumber = tonumber(found_pr.number)
-				if found_pr.url and found_pr.url ~= "" then
-					new_meta.prUrl = tostring(found_pr.url)
+				if type(found_pr.url) == "string" and found_pr.url ~= "" and util.external_url_ok(found_pr.url) then
+					new_meta.prUrl = worktree.safe_text(found_pr.url, 500)
 				end
 				if found_pr.state ~= nil then
 					new_meta.prState = worktree.parse_pr_state(found_pr.state)
@@ -1376,8 +1384,9 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 							local function refuse()
 								save_with(nil)
 							end
-							local function revalidate_and_rename()
-								-- Re-read branch/upstream and metadata immediately before branch -m.
+							local function final_revalidate_and_rename()
+								-- Re-read branch/upstream and metadata after branch_exists and
+								-- immediately before `git branch -m`.
 								git.branch_and_upstream(work_path, function(current_branch: string, current_upstream: string?, current_err: string?)
 									if not live() then
 										finish(nil, "stale")
@@ -1393,34 +1402,18 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 										refuse()
 										return
 									end
-									git.branch_exists(work_path, new_branch, function(exists2: boolean)
+									git.rename_branch(work_path, branch, new_branch, function(rename_err: string?)
 										if not live() then
 											finish(nil, "stale")
 											return
 										end
-										if exists2 then
-											refuse()
-											return
+										if not rename_err then
+											branch = new_branch
+											new_meta.provisionalBranch = false
+											save_with(new_branch)
+										else
+											save_with(nil)
 										end
-										local latest2, _ = worktree.get_meta(work_path)
-										local recheck2 = worktree.rename_still_allowed(latest2 or latest or new_meta, branch, current_branch, current_upstream, new_branch, false)
-										if not recheck2 then
-											refuse()
-											return
-										end
-										git.rename_branch(work_path, branch, new_branch, function(rename_err: string?)
-											if not live() then
-												finish(nil, "stale")
-												return
-											end
-											if not rename_err then
-												branch = new_branch
-												new_meta.provisionalBranch = false
-												save_with(new_branch)
-											else
-												save_with(nil)
-											end
-										end)
 									end)
 								end)
 							end
@@ -1448,7 +1441,7 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 									refuse()
 									return
 								end
-								revalidate_and_rename()
+								final_revalidate_and_rename()
 							end)
 						end
 						try_rename(candidate, false)
@@ -1646,71 +1639,172 @@ function worktree.delete_worktree(path: string, opts: any, cb: (string?, any?) -
 						cb("could not check live panes", nil)
 						return
 					end
-					local active_count = worktree.active_pane_count({ key, real_target }, panes)
-					if active_count > 0 then
-						cb("refusing to delete worktree: " .. tostring(active_count) .. " live pane(s) use it; close them first", nil)
-						return
-					end
-					local decision = worktree.preflight_force_decision(fresh, o.force == true)
-					if not decision.ok then
-						cb(tostring(decision.error or "worktree state changed"), nil)
-						return
-					end
-					local force = decision.force == true
-					local plan = worktree.plan_branch_delete(o.deleteBranch == true, o.forceBranch == true, fresh.unpushed)
-					if plan.error then
-						cb(tostring(plan.error), nil)
-						return
-					end
-					local branch = listed_branch
-					if not live() then
-						cb("stale", nil)
-						return
-					end
-					git.remove_worktree_raw(real_root, real_target, force, function(remove_err: string?)
+					worktree.check_active_panes({ key, real_target }, panes, guard, function(active_count: number, _active_titles: any, pane_err: string?)
 						if not live() then
-							if remove_err == nil then
-								worktree.remove_meta(key)
-							end
 							cb("stale", nil)
 							return
 						end
-						if remove_err then
-							cb(remove_err, nil)
+						if pane_err then
+							cb("could not check live panes: " .. tostring(pane_err), nil)
 							return
 						end
-						git.prune_worktrees(real_root, function(_prune_err: string?)
+						if active_count > 0 then
+							cb("refusing to delete worktree: " .. tostring(active_count) .. " live pane(s) use it; close them first", nil)
+							return
+						end
+						local decision = worktree.preflight_force_decision(fresh, o.force == true)
+						if not decision.ok then
+							cb(tostring(decision.error or "worktree state changed"), nil)
+							return
+						end
+						local force = decision.force == true
+						local plan = worktree.plan_branch_delete(o.deleteBranch == true, o.forceBranch == true, fresh.unpushed)
+						if plan.error then
+							cb(tostring(plan.error), nil)
+							return
+						end
+						local branch = listed_branch
+						if plan.delete and branch ~= "" and not util.branch_ok(branch) then
+							plan = { delete = false, force = false, kept = true, reason = "invalid branch name; branch not deleted" }
+						end
+
+						local function stale_done()
+							worktree.remove_meta(key)
+							cb("stale", nil)
+						end
+
+						local function proceed(pre_tip: string?)
 							if not live() then
-								worktree.remove_meta(key)
 								cb("stale", nil)
 								return
 							end
-							local function finish_cleanup(branch_warning: string?)
-								worktree.remove_meta(key)
+							git.remove_worktree_raw(real_root, real_target, force, function(remove_err: string?)
+								if not live() then
+									if remove_err == nil then
+										worktree.remove_meta(key)
+									end
+									cb("stale", nil)
+									return
+								end
+								if remove_err then
+									cb(remove_err, nil)
+									return
+								end
+								git.prune_worktrees(real_root, function(_prune_err: string?)
+									if not live() then
+										stale_done()
+										return
+									end
+									local function finish_cleanup(branch_warning: string?)
+										worktree.remove_meta(key)
+										if not live() then
+											cb("stale", nil)
+											return
+										end
+										cb(nil, { branch_warning = branch_warning })
+									end
+									if not (plan.delete and branch ~= "") then
+										finish_cleanup(plan.reason)
+										return
+									end
+									if not util.branch_ok(branch) then
+										finish_cleanup("invalid branch name; branch not deleted")
+										return
+									end
+									-- Revalidate the branch tip, upstream and unpushed count after prune
+									-- so -D cannot discard more than the pre-flight disclosed.
+									git.branch_tip(real_root, branch, function(tip2: string?, tip_err2: string?)
+										if not live() then
+											stale_done()
+											return
+										end
+										if tip_err2 or not tip2 or tip2 ~= pre_tip then
+											finish_cleanup("local branch changed after pre-flight; branch not deleted")
+											return
+										end
+										git.branch_upstream(real_root, branch, function(up2: string?, up_err2: string?)
+											if not live() then
+												stale_done()
+												return
+											end
+											if up_err2 then
+												finish_cleanup("could not revalidate branch upstream; branch not deleted")
+												return
+											end
+											if (fresh.upstream or "") ~= (up2 or "") then
+												finish_cleanup("branch upstream changed after pre-flight; branch not deleted")
+												return
+											end
+											local base_ref = nil
+											if up2 and up2 ~= "" then
+												if not util.base_ref_ok(up2) then
+													finish_cleanup("invalid branch upstream; branch not deleted")
+													return
+												end
+												base_ref = up2
+											else
+												if not fresh.base or fresh.base == "" or not util.base_ref_ok(fresh.base) then
+													finish_cleanup("could not revalidate unpushed commits; branch not deleted")
+													return
+												end
+												base_ref = fresh.base
+											end
+											git.count_ref_ahead(real_root, base_ref, branch, function(count2: number?, count_err2: string?)
+												if not live() then
+													stale_done()
+													return
+												end
+												if count_err2 or count2 == nil then
+													finish_cleanup("could not revalidate unpushed commits; branch not deleted")
+													return
+												end
+												if count2 ~= fresh.unpushed then
+													finish_cleanup("unpushed commit count changed after pre-flight; branch not deleted")
+													return
+												end
+												local plan2 = worktree.plan_branch_delete(o.deleteBranch == true, o.forceBranch == true, count2)
+												if plan2.error then
+													finish_cleanup(plan2.error)
+													return
+												end
+												if not plan2.delete then
+													finish_cleanup(plan2.reason)
+													return
+												end
+												git.delete_branch_raw(real_root, branch, plan2.force == true, function(branch_err: string?)
+													if not live() then
+														stale_done()
+														return
+													end
+													finish_cleanup(branch_err)
+												end)
+											end)
+										end)
+									end)
+								end)
+							end)
+						end
+
+						if plan.delete and branch ~= "" then
+							if not live() then
+								cb("stale", nil)
+								return
+							end
+							git.branch_tip(real_root, branch, function(pre_tip: string?, tip_err: string?)
 								if not live() then
 									cb("stale", nil)
 									return
 								end
-								cb(nil, { branch_warning = branch_warning })
-							end
-							if plan.delete and branch ~= "" then
-								if not util.branch_ok(branch) then
-									finish_cleanup("invalid branch name; branch not deleted")
+								if tip_err or not pre_tip then
+									cb("could not resolve local branch tip: " .. tostring(tip_err or "unknown error"), nil)
 									return
 								end
-								git.delete_branch_raw(real_root, branch, plan.force == true, function(branch_err: string?)
-									if not live() then
-										worktree.remove_meta(key)
-										cb("stale", nil)
-										return
-									end
-									finish_cleanup(branch_err)
-								end)
-							else
-								finish_cleanup(plan.reason)
-							end
-						end)
-					end)
+								proceed(pre_tip)
+							end)
+						else
+							proceed(nil)
+						end
+					end, o.resolve_runner)
 				end)
 			end)
 		end)

@@ -123,10 +123,10 @@ function git.scan_worktree_items(roots: { string }, cb: ({ any }, { string }) ->
 						if e.branch ~= "" and e.path ~= clone.path then
 							table.insert(items, {
 								kind = "worktree",
-								repo = clone.repo,
+								repo = util.safe_text(clone.repo, 200),
 								repoRoot = clone.path,
 								number = 0,
-								title = e.branch,
+								title = util.safe_text(e.branch, 200),
 								branch = e.branch,
 								path = e.path,
 								state = "OPEN",
@@ -391,6 +391,70 @@ function git.toplevel(path: string, cb: (string?, string?) -> ()): ()
 	end)
 end
 
+-- Resolves a local branch tip commit hash.
+function git.branch_tip(repo_root: string, branch: string, cb: (string?, string?) -> ()): ()
+	if not repo_root or repo_root == "" or not util.branch_ok(branch) then
+		cb(nil, "invalid branch name")
+		return
+	end
+	run({ "git", "-C", repo_root, "rev-parse", "--verify", "--quiet", "refs/heads/" .. branch .. "^{commit}" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local tip = util.trim(result.stdout)
+		if tip == "" or string.find(tip, "[\r\n]") then
+			cb(nil, "could not resolve branch tip")
+			return
+		end
+		cb(tip, nil)
+	end)
+end
+
+-- Reads the configured upstream short ref of a local branch (nil if none).
+function git.branch_upstream(repo_root: string, branch: string, cb: (string?, string?) -> ()): ()
+	if not repo_root or repo_root == "" or not util.branch_ok(branch) then
+		cb(nil, "invalid branch name")
+		return
+	end
+	run({ "git", "-C", repo_root, "for-each-ref", "--format=%(upstream:short)", "refs/heads/" .. branch }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local up = util.trim(string.match(tostring(result.stdout or ""), "^[^\r\n]*") or "")
+		if up == "" or up == "HEAD" then
+			cb(nil, nil)
+			return
+		end
+		if not util.base_ref_ok(up) then
+			cb(nil, "invalid upstream ref")
+			return
+		end
+		cb(up, nil)
+	end)
+end
+
+-- Counts commits in `base_ref..refs/heads/<branch>` from a repository root.
+function git.count_ref_ahead(repo_root: string, base_ref: string, branch: string, cb: (number?, string?) -> ()): ()
+	if not util.base_ref_ok(base_ref) or base_ref == "" or not util.branch_ok(branch) then
+		cb(nil, "invalid refs for count")
+		return
+	end
+	run({ "git", "-C", repo_root, "rev-list", "--count", base_ref .. "..refs/heads/" .. branch, "--" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local count = tonumber(util.trim(result.stdout))
+		if count == nil or count < 0 or count ~= math.floor(count) then
+			cb(nil, "unexpected git rev-list output")
+			return
+		end
+		cb(count, nil)
+	end)
+end
+
 -- Returns the subject of the first non-merge commit ahead of `base_ref`.
 function git.first_commit_subject(path: string, base_ref: string, cb: (string?, string?) -> ()): ()
 	if not util.base_ref_ok(base_ref) or base_ref == "" then
@@ -466,7 +530,22 @@ function git.create_isolated_worktree(repo_root: string, opts: any, cb: (string?
 		end
 		run(argv, 60000, function(add: any)
 			if add.spawn_error or add.timed_out or add.status ~= 0 then
-				cb(nil, "git worktree add failed: " .. err_text(add))
+				local failed_err = "git worktree add failed: " .. err_text(add)
+				-- A failed add may still have created the worktree directory/branch;
+				-- clean up only our exact path so no orphan remains.
+				local created_dir = false
+				pcall(function()
+					created_dir = tern.fs.exists(path)
+				end)
+				if created_dir then
+					run({ "git", "-C", root, "worktree", "remove", "--force", "--", path }, 30000, function(_rm: any)
+						run({ "git", "-C", root, "branch", "-D", "--", branch }, 20000, function(_br: any)
+							cb(nil, failed_err)
+						end)
+					end)
+				else
+					cb(nil, failed_err)
+				end
 				return
 			end
 			if not live() then

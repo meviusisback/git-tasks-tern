@@ -1506,7 +1506,7 @@ local function open_rename_worktree(state: State, item: any)
 	state.mode = "renameWorktree"
 	state.renamePath = item.path
 	state.renameToken = util.item_token(item)
-	state.renameText = if meta and meta.displayName ~= "" then meta.displayName else tostring(item.branch or item.displayName or "")
+	state.renameText = if meta and meta.displayName ~= "" then meta.displayName else util.safe_text(item.branch or item.displayName or "", 80)
 	state.renameError = nil
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
@@ -1607,10 +1607,6 @@ local function dismiss_cleanup_prompt(state: State, path: string, meta: any)
 	state.cx:render()
 end
 
-local function count_active_panes_in(path: string): (number, { string })
-	return worktree.active_pane_count(path, tern.pane.list())
-end
-
 local function open_cleanup(state: State, item: any, path_override: string?)
 	local cx = state.cx
 	local path = worktree.canonical_path(path_override or (item and item.path) or "")
@@ -1667,18 +1663,29 @@ local function open_cleanup(state: State, item: any, path_override: string?)
 			cx:render()
 			return
 		end
-		local active_count, active_titles = count_active_panes_in(path)
-		state.cleanupLoading = false
-		state.cleanupInspectError = nil
 		state.cleanupDirtyCount = fresh.dirty
 		state.cleanupUnpushedCount = fresh.unpushed
 		state.cleanupBranch = fresh.branch
 		state.cleanupUpstream = fresh.upstream
 		state.cleanupBase = fresh.base
-		state.cleanupActiveCount = active_count
-		state.cleanupActiveTitles = active_titles
 		state.cleanupForceBranchDelete = false
-		cx:render()
+		worktree.check_active_panes(path, tern.pane.list(), guard, function(active_count: number, active_titles: { string }, pane_err: string?)
+			if not guard() then
+				return
+			end
+			state.cleanupLoading = false
+			if pane_err then
+				state.cleanupInspectError = tostring(pane_err)
+				state.cleanupActiveCount = 0
+				state.cleanupActiveTitles = {}
+				cx:render()
+				return
+			end
+			state.cleanupInspectError = nil
+			state.cleanupActiveCount = active_count
+			state.cleanupActiveTitles = active_titles
+			cx:render()
+		end)
 	end)
 end
 

@@ -3,6 +3,7 @@
 
 local worktree = require("../lib/worktree")
 local git = require("../lib/git")
+local gh = require("../lib/gh")
 
 local tests = {}
 local function test(name: string, fn: () -> ())
@@ -362,6 +363,8 @@ test("safe_text_utf8_cap_is_valid", function()
 	eq(utf8.len(capped), 10)
 	eq(worktree.safe_text(12345, 80), "")
 	eq(worktree.safe_text("ok" .. string.char(0xFF) .. "!", 10), "ok!")
+	local f4 = "a" .. "\u{034F}" .. "b" .. "\u{FE0F}" .. "c" .. "\u{FDD0}" .. "d" .. "\u{1FFFE}" .. "e"
+	eq(worktree.safe_text(f4, 80), "abcde")
 end)
 
 test("all_producers_sanitize_bidi_and_esc", function()
@@ -412,6 +415,9 @@ test("normalize_meta_sanitizes_and_fails_closed", function()
 	bad("prUrl", "http://evil.example")
 	bad("prState", "WEIRD")
 	bad("cleanupDismissedKey", "bad")
+	bad("prNumber", 1e300)
+	eq(worktree.meta_key_ok("/"), false, "/ key rejected")
+	eq(worktree.meta_key_ok("/tmp/repo/.worktrees/x"), true)
 	eq(worktree.parse_pr_state("merged"), "MERGED")
 	eq(worktree.parse_pr_state("banana"), nil)
 	eq(worktree.parse_pr_state(nil), nil)
@@ -483,18 +489,55 @@ test("deletion_guard_realpath_and_worktrees_containment", function()
 	eq(ok, true)
 end)
 
-test("active_pane_count_matches_canonical_worktree_paths", function()
-	local count = worktree.active_pane_count("/tmp/root/.worktrees/w1", {
-		{ cwd = "/tmp/root/.worktrees/w1", title = "a" },
-		{ cwd = "/tmp/root/.worktrees/w1/sub", title = "b" },
-		{ cwd = "/tmp/root/.worktrees/w10", title = "c" },
-		{ cwd = "/tmp/root", title = "d" },
+test("active_pane_count_matches_resolved_paths", function()
+	local count = worktree.count_active_panes_resolved("/real/root/.worktrees/w1", {
+		{ resolved_cwd = "/real/root/.worktrees/w1", title = "a" },
+		{ resolved_cwd = "/real/root/.worktrees/w1/sub", title = "b" },
+		{ resolved_cwd = "/real/root/.worktrees/w10", title = "c" },
+		{ resolved_cwd = "/real/root", title = "d" },
 	})
 	eq(count, 2)
-	count = worktree.active_pane_count({ "/link/.worktrees/w1", "/tmp/root/.worktrees/w1" }, {
-		{ cwd = "/link/.worktrees/w1/sub" },
-	})
-	eq(count, 1)
+end)
+
+local function fake_resolve_runner(mapping: { [string]: string? }, missing: { [string]: boolean }?)
+	return function(argv: { string }, cb: any)
+		local lines: { string } = {}
+		local idx = 0
+		for i = 5, #argv do
+			idx += 1
+			local p = argv[i]
+			local resolved = if missing and missing[p] then nil else (mapping[p] or p)
+			lines[idx] = tostring(idx) .. "\t" .. (resolved or "")
+		end
+		cb({ status = 0, timed_out = false, stdout = table.concat(lines, "\n") .. "\n", stderr = "" })
+	end
+end
+
+test("check_active_panes_resolves_symlink_alias_cwd", function()
+	local count, _, err = 0, {}, nil
+	worktree.check_active_panes(
+		{ "/real/root/.worktrees/w1" },
+		{ { cwd = "/link/worktree", title = "shell" } },
+		function() return true end,
+		function(c: any, _t: any, e: any)
+			count, err = c, e
+		end,
+		fake_resolve_runner({ ["/link/worktree"] = "/real/root/.worktrees/w1/sub" })
+	)
+	eq(err, nil)
+	eq(count, 1, "symlink alias cwd must count as live")
+	local ucount, _, uerr = 0, {}, nil
+	worktree.check_active_panes(
+		{ "/real/root/.worktrees/w1" },
+		{ { cwd = "/missing/cwd", title = "gone" } },
+		function() return true end,
+		function(c: any, _t: any, e: any)
+			ucount, uerr = c, e
+		end,
+		fake_resolve_runner({}, { ["/missing/cwd"] = true })
+	)
+	eq(ucount, 0)
+	assert(uerr ~= nil and string.find(uerr, "could not resolve path", 1, true) ~= nil, tostring(uerr))
 end)
 
 -- Async/guard tests with stubbed git commands (no tern process/kv needed) ----
@@ -631,6 +674,24 @@ local function delete_stubs(opts: any)
 		branch_and_upstream = function(_path: string, cb: any) cb(opts.branch or "wt/w1", opts.upstream, nil) end,
 		detect_base_ref = function(_path: string, cb: any) cb(opts.base or "origin/main") end,
 		count_ahead = function(_path: string, _ref: string, cb: any) cb(opts.unpushed, nil) end,
+		branch_tip = function(_root: string, _branch: string, cb: any)
+			calls.tip_calls = (calls.tip_calls or 0) + 1
+			local vals = opts.branch_tips
+			local tip = if vals then vals[calls.tip_calls] or vals[#vals] else "tip1"
+			cb(tip, opts.tip_err)
+		end,
+		branch_upstream = function(_root: string, _branch: string, cb: any)
+			calls.upstream_calls = (calls.upstream_calls or 0) + 1
+			local up = opts.upstream
+			if opts.branch_upstream_after ~= nil and calls.upstream_calls >= 1 then
+				up = opts.branch_upstream_after
+			end
+			cb(up, nil)
+		end,
+		count_ref_ahead = function(_root: string, _ref: string, _branch: string, cb: any)
+			calls.count_ref_calls = (calls.count_ref_calls or 0) + 1
+			cb(opts.count_ref_after ~= nil and opts.count_ref_after or opts.unpushed, nil)
+		end,
 		remove_worktree_raw = function(_root: string, target: string, force: boolean, cb: any)
 			calls.remove += 1
 			calls.remove_force = force
@@ -664,6 +725,7 @@ local function run_delete(opts: any, delete_opts: any): (string?, any?, any)
 			forceBranch = delete_opts.forceBranch == true,
 			guard = function() return opts.live ~= false end,
 			get_panes = function() return opts.panes or {} end,
+			resolve_runner = opts.resolve_runner,
 		}, function(e: any, i: any)
 			err, info = e, i
 		end)
@@ -695,14 +757,53 @@ test("delete_worktree_branch_delete_requires_force_consent", function()
 	eq(calls2.delete_branch_force, true)
 end)
 
-test("delete_worktree_blocks_active_panes", function()
+test("delete_worktree_post_prune_revalidation_blocks_branch_delete", function()
+	local err, info, calls = run_delete({
+		dirty = {},
+		unpushed = 2,
+		branch_tips = { "tip1", "tip2" },
+	}, { force = true, deleteBranch = true, forceBranch = true })
+	eq(err, nil, "tip err")
+	eq(calls.remove, 1, "tip remove")
+	eq(calls.delete_branch, 0, "tip delete branch")
+	assert(type(info) == "table" and string.find(tostring(info.branch_warning), "local branch changed", 1, true) ~= nil)
+	local err2, info2, calls2 = run_delete({
+		dirty = {},
+		unpushed = 2,
+		count_ref_after = 3,
+	}, { force = true, deleteBranch = true, forceBranch = true })
+	eq(err2, nil, "count err")
+	eq(calls2.delete_branch, 0, "count delete branch")
+	assert(type(info2) == "table" and string.find(tostring(info2.branch_warning), "unpushed commit count changed", 1, true) ~= nil)
+	local err3, info3, calls3 = run_delete({
+		dirty = {},
+		unpushed = 2,
+		branch_upstream_after = "origin/wt/w1",
+	}, { force = true, deleteBranch = true, forceBranch = true })
+	eq(err3, nil, "upstream err")
+	eq(calls3.delete_branch, 0, "upstream delete branch")
+	assert(type(info3) == "table" and string.find(tostring(info3.branch_warning), "upstream changed", 1, true) ~= nil)
+end)
+
+test("delete_worktree_blocks_active_panes_including_symlink_alias", function()
 	local err, _, calls = run_delete({
 		dirty = {},
 		unpushed = 0,
-		panes = { { cwd = "/tmp/root/.worktrees/w1", title = "shell" } },
+		panes = { { cwd = "/link/w1", title = "shell" } },
+		resolve_runner = fake_resolve_runner({
+			["/link/w1"] = "/tmp/root/.worktrees/w1/sub",
+		}),
 	}, { force = false })
 	assert(err ~= nil and string.find(err, "live pane", 1, true) ~= nil, tostring(err))
 	eq(calls.remove, 0)
+	local err2, _, calls2 = run_delete({
+		dirty = {},
+		unpushed = 0,
+		panes = { { cwd = "/missing/user/cwd", title = "gone" } },
+		resolve_runner = fake_resolve_runner({}, { ["/missing/user/cwd"] = true }),
+	}, { force = false })
+	assert(err2 ~= nil and string.find(err2, "could not resolve path", 1, true) ~= nil, tostring(err2))
+	eq(calls2.remove, 0, "unresolved cwd must fail closed")
 end)
 
 test("delete_worktree_prune_live_guard_blocks_branch_delete", function()
@@ -808,6 +909,76 @@ test("inspect_rename_revalidation_refuses_changed_branch", function()
 	eq(rename_calls, 0, "changed HEAD branch must refuse branch -m")
 end)
 
+test("inspect_rename_refuses_upstream_changed_after_branch_exists", function()
+	local path = "/tmp/root/.worktrees/w1"
+	local rename_calls = 0
+	local branch_calls = 0
+	with_meta_store(path, valid_meta(), function()
+		with_git_stubs({
+			branch_and_upstream = function(_p: string, cb: any)
+				branch_calls += 1
+				if branch_calls == 1 then
+					cb("wt/fresh", nil, nil)
+				else
+					cb("wt/fresh", "origin/wt/fresh", nil)
+				end
+			end,
+			count_ahead = function(_p: string, _ref: string, cb: any) cb(1, nil) end,
+			first_commit_subject = function(_p: string, _ref: string, cb: any) cb("feat: add thing", nil) end,
+			branch_exists = function(_p: string, _branch: string, cb: any) cb(false) end,
+			rename_branch = function(_p: string, _old: string, _new: string, cb: any)
+				rename_calls += 1
+				cb(nil)
+			end,
+		}, function()
+			local meta, err
+			worktree.inspect_and_update(path, {
+				base_ref = "origin/main",
+				check_pr = false,
+				guard = function() return true end,
+			}, function(m: any, e: any)
+				meta, err = m, e
+			end)
+			eq(err, nil)
+			eq(meta.provisionalBranch, true)
+		end)
+	end)
+	eq(rename_calls, 0, "upstream appearing after branch_exists must refuse branch -m")
+end)
+
+test("inspect_rename_refuses_pr_link_after_branch_exists", function()
+	local path = "/tmp/root/.worktrees/w1"
+	local rename_calls = 0
+	with_meta_store(path, valid_meta(), function(store)
+		with_git_stubs({
+			branch_and_upstream = function(_p: string, cb: any) cb("wt/fresh", nil, nil) end,
+			count_ahead = function(_p: string, _ref: string, cb: any) cb(1, nil) end,
+			first_commit_subject = function(_p: string, _ref: string, cb: any) cb("feat: add thing", nil) end,
+			branch_exists = function(_p: string, _branch: string, cb: any)
+				store[path].prNumber = 12
+				store[path].prState = "OPEN"
+				cb(false)
+			end,
+			rename_branch = function(_p: string, _old: string, _new: string, cb: any)
+				rename_calls += 1
+				cb(nil)
+			end,
+		}, function()
+			local meta, err
+			worktree.inspect_and_update(path, {
+				base_ref = "origin/main",
+				check_pr = false,
+				guard = function() return true end,
+			}, function(m: any, e: any)
+				meta, err = m, e
+			end)
+			eq(err, nil)
+			eq(meta.provisionalBranch, true)
+		end)
+	end)
+	eq(rename_calls, 0, "PR link appearing after branch_exists must refuse branch -m")
+end)
+
 test("create_isolated_worktree_cancel_guard", function()
 	local result_path, result_err = "unset", "unset"
 	git.create_isolated_worktree("/tmp/root", {
@@ -820,6 +991,32 @@ test("create_isolated_worktree_cancel_guard", function()
 	end)
 	eq(result_path, nil)
 	eq(result_err, "stale")
+end)
+
+test("gh_normalize_row_sanitizes_title_branch_labels", function()
+	local row = {
+		number = 7,
+		title = "Bad" .. BIDI .. ESC .. "[31mTitle",
+		state = "open",
+		author = { login = "au" .. BIDI .. "thor" },
+		labels = { { name = "la" .. ESC .. "[0mbel" } },
+		url = "https://github.com/a/b/pull/7",
+		headRefName = "feat/" .. BIDI .. "branch",
+		baseRefName = "main" .. ESC .. "[31m",
+	}
+	local it = gh.normalize_row("a/b", row, "pr")
+	eq(it.title, "BadTitle")
+	eq(string.find(it.title, BIDI, 1, true), nil)
+	eq(string.find(it.title, ESC, 1, true), nil)
+	eq(it.author, "author")
+	eq(it.labels[1], "label")
+	eq(it.headRefName, "feat/branch")
+	eq(it.baseRefName, "main")
+	local bad_title = gh.normalize_row("a/b", { number = 8, title = 123 }, "pr")
+	eq(bad_title.title, "", "non-string title must not be coerced")
+	local pr_name = worktree.pr_display_name(9, "x" .. BIDI .. ESC .. "[31my")
+	eq(string.find(pr_name, BIDI, 1, true), nil)
+	eq(string.find(pr_name, ESC, 1, true), nil)
 end)
 
 -- Runner ---------------------------------------------------------------------

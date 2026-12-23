@@ -16,6 +16,171 @@ function util.trim(s: string?): string
 	return (string.match(s, "^%s*(.-)%s*$") or "")
 end
 
+local function decode_codepoints(s: string): { number }
+	local cps: { number } = {}
+	local i = 1
+	local n = #s
+	while i <= n do
+		local b1 = string.byte(s, i) or 0
+		if b1 < 0x80 then
+			table.insert(cps, b1)
+			i += 1
+		elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			if b2 >= 0x80 and b2 <= 0xBF then
+				table.insert(cps, (b1 - 0xC0) * 64 + (b2 - 0x80))
+				i += 2
+			else
+				i += 1
+			end
+		elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			local b3 = string.byte(s, i + 2) or 0
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+				local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+				if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) then
+					table.insert(cps, cp)
+					i += 3
+				else
+					i += 1
+				end
+			else
+				i += 1
+			end
+		elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
+			local b2 = string.byte(s, i + 1) or 0
+			local b3 = string.byte(s, i + 2) or 0
+			local b4 = string.byte(s, i + 3) or 0
+			if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+				local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+				if cp >= 0x10000 and cp <= 0x10FFFF then
+					table.insert(cps, cp)
+					i += 4
+				else
+					i += 1
+				end
+			else
+				i += 1
+			end
+		else
+			i += 1
+		end
+	end
+	return cps
+end
+
+local function encode_codepoint(cp: number): string
+	if cp < 0x80 then
+		return string.char(cp)
+	elseif cp < 0x800 then
+		return string.char(0xC0 + cp // 64, 0x80 + cp % 64)
+	elseif cp < 0x10000 then
+		return string.char(0xE0 + cp // 4096, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
+	end
+	return string.char(0xF0 + cp // 262144, 0x80 + (cp // 4096) % 64, 0x80 + (cp // 64) % 64, 0x80 + cp % 64)
+end
+
+local function is_space_cp(cp: number): boolean
+	return cp == 32 or (cp >= 9 and cp <= 13) or cp == 0x2028 or cp == 0x2029
+end
+
+local function is_format_cp(cp: number): boolean
+	return cp == 0x00AD
+		or cp == 0x034F
+		or cp == 0x061C
+		or cp == 0x180E
+		or (cp >= 0x200B and cp <= 0x200F)
+		or (cp >= 0x202A and cp <= 0x202E)
+		or (cp >= 0x2060 and cp <= 0x206F)
+		or (cp >= 0xFE00 and cp <= 0xFE0F)
+		or cp == 0xFEFF
+		or (cp >= 0xFFF9 and cp <= 0xFFFB)
+		or (cp >= 0xFDD0 and cp <= 0xFDEF)
+		or (cp % 0x10000 == 0xFFFE)
+		or (cp % 0x10000 == 0xFFFF)
+		or (cp >= 0xE0100 and cp <= 0xE01EF)
+		or (cp >= 0x1BCA0 and cp <= 0x1BCA3)
+		or (cp >= 0x1D173 and cp <= 0x1D17A)
+		or cp == 0xE0001
+		or (cp >= 0xE0020 and cp <= 0xE007F)
+end
+
+-- Single safe display-text sanitizer: strips C0/C1/DEL controls, ANSI escape
+-- sequences, bidi controls and other format characters, collapses whitespace
+-- and caps by codepoints without splitting UTF-8. Non-string input is empty.
+function util.safe_text(text: any, max_len: number?): string
+	if type(text) ~= "string" or text == "" then
+		return ""
+	end
+	local limit = max_len or 80
+	if limit <= 0 then
+		return ""
+	end
+	local cps = decode_codepoints(text)
+	local out: { number } = {}
+	local last_space = true
+	local i = 1
+	local n = #cps
+	while i <= n do
+		local cp = cps[i] or 0
+		if cp == 0x1B then
+			local nxt = cps[i + 1]
+			if nxt == 0x5B then
+				i += 2
+				while i <= n do
+					local c = cps[i] or 0
+					i += 1
+					if c >= 0x40 and c <= 0x7E then
+						break
+					end
+				end
+			elseif nxt == 0x5D then
+				i += 2
+				while i <= n do
+					local c = cps[i] or 0
+					if c == 0x07 then
+						i += 1
+						break
+					elseif c == 0x1B and cps[i + 1] == 0x5C then
+						i += 2
+						break
+					end
+					i += 1
+				end
+			elseif nxt ~= nil and nxt >= 0x40 and nxt <= 0x5F then
+				i += 2
+			else
+				i += 1
+			end
+		elseif cp == 0x7F or (cp >= 0x80 and cp <= 0x9F) then
+			i += 1
+		elseif is_space_cp(cp) then
+			if not last_space and #out < limit then
+				table.insert(out, 32)
+				last_space = true
+			end
+			i += 1
+		elseif cp < 0x20 or is_format_cp(cp) then
+			i += 1
+		else
+			if #out < limit then
+				table.insert(out, cp)
+				last_space = false
+			end
+			i += 1
+		end
+	end
+	while #out > 0 and out[#out] == 32 do
+		table.remove(out)
+	end
+	local parts: { string } = {}
+	for _, cp in out do
+		table.insert(parts, encode_codepoint(cp))
+	end
+	return table.concat(parts)
+end
+
+
 function util.repo_ok(r: any): boolean
 	if type(r) ~= "string" then
 		return false

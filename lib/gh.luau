@@ -42,6 +42,13 @@ local GH_ENV = {
 	NO_COLOR = "1",
 }
 
+local function safe_str(v: any, max: number?): string
+	if type(v) ~= "string" then
+		return ""
+	end
+	return util.safe_text(v, max or 300)
+end
+
 local function classify_problem(result: any): { kind: string, text: string, detail: string? }
 	if result.spawn_error then
 		return {
@@ -141,8 +148,9 @@ local function label_names(labels: any): { string }
 		return out
 	end
 	for _, l in labels do
-		local name = if type(l) == "string" then l else (if type(l) == "table" then (l.name or l.title) else nil)
-		if type(name) == "string" and name ~= "" then
+		local raw_name = if type(l) == "string" then l else (if type(l) == "table" then (l.name or l.title) else nil)
+		local name = safe_str(raw_name, 100)
+		if name ~= "" then
 			table.insert(out, name)
 		end
 	end
@@ -156,36 +164,36 @@ local function normalize_checks(checks: any): { { name: string, conclusion: stri
 	end
 	for _, c in checks do
 		if type(c) == "table" then
-			local conclusion = string.upper(tostring(c.conclusion or c.state or c.status or ""))
-			local status = string.lower(tostring(c.status or ""))
-			local name = tostring(c.name or c.context or "check")
-			table.insert(out, { name = name, conclusion = conclusion, status = status })
+			local conclusion = string.upper(safe_str(c.conclusion or c.state or c.status or "", 40))
+			local status = string.lower(safe_str(c.status or "", 40))
+			local name = safe_str(c.name or c.context or "check", 100)
+			table.insert(out, { name = if name ~= "" then name else "check", conclusion = conclusion, status = status })
 		end
 	end
 	return out
 end
 
-local function normalize_row(repo: string, row: any, kind: string): any
+function gh.normalize_row(repo: string, row: any, kind: string): any
 	local labels = label_names(row.labels)
-	local author = if type(row.author) == "table" then tostring(row.author.login or "") else tostring(row.author or "")
+	local author = if type(row.author) == "table" then safe_str(row.author.login, 100) else safe_str(row.author, 100)
 	local checks = normalize_checks(row.statusCheckRollup)
 	return {
 		kind = kind,
-		repo = repo,
+		repo = safe_str(repo, 200),
 		number = tonumber(row.number) or 0,
-		title = tostring(row.title or ""),
-		state = string.upper(tostring(row.state or "")),
+		title = safe_str(row.title, 300),
+		state = string.upper(safe_str(row.state, 20)),
 		isDraft = row.isDraft == true or row.draft == true,
 		author = author,
-		createdAt = tostring(row.createdAt or row.created_at or ""),
-		updatedAt = tostring(row.updatedAt or row.updated_at or ""),
+		createdAt = safe_str(row.createdAt or row.created_at, 40),
+		updatedAt = safe_str(row.updatedAt or row.updated_at, 40),
 		labels = labels,
-		url = tostring(row.url or row.html_url or ""),
-		reviewDecision = tostring(row.reviewDecision or ""),
+		url = safe_str(row.url or row.html_url, 500),
+		reviewDecision = safe_str(row.reviewDecision, 40),
 		statusCheckRollup = checks,
 		checks = checks,
-		headRefName = tostring(row.headRefName or ""),
-		baseRefName = tostring(row.baseRefName or ""),
+		headRefName = safe_str(row.headRefName, 200),
+		baseRefName = safe_str(row.baseRefName, 200),
 		isCrossRepository = row.isCrossRepository == true,
 	}
 end
@@ -290,7 +298,7 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 					table.insert(slot.errors, "unexpected gh output")
 				else
 					for _, row in data do
-						local it = normalize_row(repo, row, kind)
+						local it = gh.normalize_row(repo, row, kind)
 						if changes then
 							it.reviewDecision = "CHANGES_REQUESTED"
 						end
@@ -347,11 +355,14 @@ function gh.list_user_repos(limit: number?, cb: ({ { repo: string, private: bool
 			if type(data) == "table" then
 				for _, r in data do
 					if type(r) == "table" and type(r.nameWithOwner) == "string" then
-						table.insert(out, {
-							repo = r.nameWithOwner,
-							private = r.isPrivate == true,
-							updatedAt = tostring(r.updatedAt or ""),
-						})
+						local repo = safe_str(r.nameWithOwner, 200)
+						if util.repo_ok(repo) then
+							table.insert(out, {
+								repo = repo,
+								private = r.isPrivate == true,
+								updatedAt = safe_str(r.updatedAt, 40),
+							})
+						end
 					end
 				end
 			end
@@ -388,7 +399,7 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local assignees: { string } = {}
 			if type(data.assignees) == "table" then
 				for _, a in data.assignees do
-					local login = if type(a) == "string" then a else (if type(a) == "table" then tostring(a.login or a.name or "") else "")
+					local login = if type(a) == "string" then safe_str(a, 100) else (if type(a) == "table" then safe_str(a.login or a.name, 100) else "")
 					if login ~= "" then
 						table.insert(assignees, login)
 					end
@@ -397,7 +408,7 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local reviewers: { string } = {}
 			if type(data.reviewRequests) == "table" then
 				for _, r in data.reviewRequests do
-					local login = if type(r) == "table" then tostring((r.requestedReviewer and r.requestedReviewer.login) or r.login or r.name or "") else ""
+					local login = if type(r) == "table" then safe_str((r.requestedReviewer and r.requestedReviewer.login) or r.login or r.name, 100) else ""
 					if login ~= "" then
 						table.insert(reviewers, login)
 					end
@@ -407,37 +418,37 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			if type(data.comments) == "table" then
 				for _, c in data.comments do
 					if type(c) == "table" then
-						local author = if type(c.author) == "table" then tostring(c.author.login or "") else tostring(c.author or "")
+						local author = if type(c.author) == "table" then safe_str(c.author.login, 100) else safe_str(c.author, 100)
 						table.insert(comments, {
 							author = author,
-							body = tostring(c.body or ""),
-							createdAt = tostring(c.createdAt or c.created_at or ""),
+							body = if type(c.body) == "string" then c.body else "",
+							createdAt = safe_str(c.createdAt or c.created_at, 40),
 						})
 					end
 				end
 			end
-			local author = if type(data.author) == "table" then tostring(data.author.login or "") else tostring(data.author or "")
+			local author = if type(data.author) == "table" then safe_str(data.author.login, 100) else safe_str(data.author, 100)
 			local detail = {
 				number = tonumber(data.number) or item.number,
-				title = tostring(data.title or item.title or ""),
-				body = tostring(data.body or ""),
-				state = string.upper(tostring(data.state or item.state or "")),
+				title = safe_str(data.title or item.title, 300),
+				body = if type(data.body) == "string" then data.body else "",
+				state = string.upper(safe_str(data.state or item.state, 20)),
 				isDraft = data.isDraft == true,
 				author = author,
-				createdAt = tostring(data.createdAt or ""),
-				updatedAt = tostring(data.updatedAt or ""),
-				url = tostring(data.url or item.url or ""),
+				createdAt = safe_str(data.createdAt, 40),
+				updatedAt = safe_str(data.updatedAt, 40),
+				url = safe_str(data.url or item.url, 500),
 				labels = labels,
 				assignees = assignees,
 				reviewers = reviewers,
 				comments = comments,
-				reviewDecision = tostring(data.reviewDecision or item.reviewDecision or ""),
+				reviewDecision = safe_str(data.reviewDecision or item.reviewDecision, 40),
 				checks = normalize_checks(data.statusCheckRollup),
-				baseRefName = tostring(data.baseRefName or item.baseRefName or ""),
-				headRefName = tostring(data.headRefName or item.headRefName or ""),
+				baseRefName = safe_str(data.baseRefName or item.baseRefName, 200),
+				headRefName = safe_str(data.headRefName or item.headRefName, 200),
 				isCrossRepository = data.isCrossRepository == true or item.isCrossRepository == true,
-				mergeable = tostring(data.mergeable or ""),
-				closedAt = tostring(data.closedAt or ""),
+				mergeable = string.upper(safe_str(data.mergeable, 20)),
+				closedAt = safe_str(data.closedAt, 40),
 			}
 			cb(detail, nil)
 		end)
@@ -548,9 +559,9 @@ function gh.pr_for_branch(repo: string, branch: string, cb: (any) -> ()): ()
 			if best then
 				cb({
 					number = best.number,
-					url = tostring(best.url or ""),
-					title = tostring(best.title or ""),
-					state = string.upper(tostring(best.state or "OPEN")),
+					url = safe_str(best.url, 500),
+					title = safe_str(best.title, 300),
+					state = string.upper(safe_str(best.state or "OPEN", 20)),
 				})
 			else
 				cb(nil)
