@@ -1403,6 +1403,496 @@ test("part4_single_repo_refresh_merges_items_and_cache_for_actions", function()
 end)
 
 -- ---------------------------------------------------------------------------
+-- Security review round 1 regressions (F1-F4)
+-- ---------------------------------------------------------------------------
+
+test("part2_cache_rejects_unconfigured_and_worktree_repo_mismatch", function()
+	local repos = { "owner/repo" }
+	local env = make_env()
+	env.kv.repos = repos
+	env.kv.itemsCache = {
+		open = cache_entry(repos, { make_api_item("attacker/repo", 1, "Evil") }, os.time()),
+	}
+	env.process_handler = function(argv, _, cb)
+		env.pending_argv = argv
+		env.pending_cb = cb
+	end
+	local state = new_host(env)
+	eq("unconfigured cache item rejected", #state.items, 0)
+	check("unconfigured cache entry not retained", state.itemsCache == nil or state.itemsCache.open == nil)
+	eq("unconfigured cache triggers refresh", #env.calls, 1)
+
+	local env2 = make_env()
+	env2.kv.repos = repos
+	env2.kv.itemsCache = {
+		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Good") }, os.time()),
+	}
+	env2.process_handler = function(argv, _, cb)
+		env2.pending_argv = argv
+		env2.pending_cb = cb
+	end
+	local state2 = new_host(env2)
+	eq("lookup env hydrated configured", state2.items[1].title, "Good")
+	state2.itemsCache["closed"] = {
+		savedAt = os.time(),
+		reposKey = util.repos_signature(repos),
+		items = { make_api_item("attacker/repo", 2, "Evil closed") },
+	}
+	env2.calls = {}
+	host_def.event(state2, { ev = "change", id = "main.stateFilter", value = "closed" }, env2.cx)
+	eq("lookup membership rejects unconfigured", #state2.items, 0)
+	eq("lookup membership triggers refresh", #env2.calls, 1)
+
+	local env3 = make_env()
+	env3.kv.repos = repos
+	env3.kv.filter = { state = "open", kind = "worktree", sort = "updated", group = true }
+	local wt = make_worktree_item("/tmp/wt1", "owner/repo", "WT")
+	wt.repo = "attacker/repo"
+	env3.kv.itemsCache = { worktree = cache_entry(repos, { wt }, os.time()) }
+	env3.process_handler = function() end
+	local state3 = new_host(env3)
+	eq("worktree cache uses meta repo", state3.items[1] and state3.items[1].repo, "owner/repo")
+	eq("worktree cache fresh no refresh", #env3.calls, 0)
+
+	local env4 = make_env()
+	env4.kv.repos = repos
+	env4.kv.filter = { state = "open", kind = "worktree", sort = "updated", group = true }
+	local wt2 = make_worktree_item("/tmp/wt2", "attacker/repo", "Evil WT")
+	wt2.repo = "owner/repo"
+	env4.kv.itemsCache = { worktree = cache_entry(repos, { wt2 }, os.time()) }
+	env4.process_handler = function(argv, _, cb)
+		env4.pending_argv = argv
+		env4.pending_cb = cb
+	end
+	local state4 = new_host(env4)
+	eq("worktree unconfigured meta repo rejected", #state4.items, 0)
+	check("worktree bad entry not retained", state4.itemsCache == nil or state4.itemsCache.worktree == nil)
+	eq("worktree bad entry triggers refresh", #env4.calls, 1)
+end)
+
+test("part2_cache_reposkey_rejects_on_load_and_lookup", function()
+	local repos = { "owner/repo" }
+	local env = make_env()
+	env.kv.repos = repos
+	env.kv.itemsCache = {
+		open = {
+			savedAt = os.time(),
+			reposKey = "other/repo",
+			items = { make_api_item("owner/repo", 1, "Wrong key") },
+		},
+	}
+	env.process_handler = function(argv, _, cb)
+		env.pending_cb = cb
+	end
+	local state = new_host(env)
+	eq("wrong reposKey load rejects items", #state.items, 0)
+	check("wrong reposKey load not retained", state.itemsCache == nil or state.itemsCache.open == nil)
+	eq("wrong reposKey load triggers refresh", #env.calls, 1)
+
+	local env2 = make_env()
+	env2.kv.repos = repos
+	env2.kv.itemsCache = {
+		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Good") }, os.time()),
+	}
+	env2.process_handler = function(argv, _, cb)
+		env2.pending_cb = cb
+	end
+	local state2 = new_host(env2)
+	state2.itemsCache["closed"] = {
+		savedAt = os.time(),
+		reposKey = "other/repo",
+		items = { make_api_item("owner/repo", 2, "Wrong lookup key", { state = "CLOSED" }) },
+	}
+	env2.calls = {}
+	host_def.event(state2, { ev = "change", id = "main.stateFilter", value = "closed" }, env2.cx)
+	eq("wrong lookup reposKey rejects hydration", #state2.items, 0)
+	eq("wrong lookup reposKey triggers refresh", #env2.calls, 1)
+end)
+
+test("part2_cache_rejects_future_saved_at_load_and_lookup", function()
+	local repos = { "owner/repo" }
+	local future = os.time() + 3600
+	local env = make_env()
+	env.kv.repos = repos
+	env.kv.itemsCache = {
+		open = {
+			savedAt = future,
+			reposKey = util.repos_signature(repos),
+			items = { make_api_item("owner/repo", 1, "Future cache") },
+		},
+	}
+	env.process_handler = function(argv, _, cb)
+		env.pending_cb = cb
+	end
+	local state = new_host(env)
+	eq("future savedAt load rejects items", #state.items, 0)
+	check("future savedAt load not retained", state.itemsCache == nil or state.itemsCache.open == nil)
+	eq("future savedAt load triggers refresh", #env.calls, 1)
+
+	local env2 = make_env()
+	env2.kv.repos = repos
+	env2.kv.itemsCache = {
+		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Good") }, os.time()),
+	}
+	env2.process_handler = function(argv, _, cb)
+		env2.pending_cb = cb
+	end
+	local state2 = new_host(env2)
+	state2.itemsCache["closed"] = {
+		savedAt = future,
+		reposKey = util.repos_signature(repos),
+		items = { make_api_item("owner/repo", 2, "Future lookup", { state = "CLOSED" }) },
+	}
+	env2.calls = {}
+	host_def.event(state2, { ev = "change", id = "main.stateFilter", value = "closed" }, env2.cx)
+	eq("future savedAt lookup rejects hydration", #state2.items, 0)
+	eq("future savedAt lookup triggers refresh", #env2.calls, 1)
+end)
+
+test("part2_cache_validates_arrays_state_bytes_buckets_and_dedup", function()
+	local repos = { "owner/repo" }
+	local function reject_case(label: string, entry: any)
+		local env = make_env()
+		env.kv.repos = repos
+		env.kv.itemsCache = { open = entry }
+		env.process_handler = function(argv, _, cb)
+			env.pending_cb = cb
+		end
+		local ok, state = pcall(new_host, env)
+		check(label .. " init does not crash", ok, tostring(state))
+		if ok then
+			eq(label .. " rejects cached items", #state.items, 0)
+			check(label .. " does not retain entry", state.itemsCache == nil or state.itemsCache.open == nil)
+			eq(label .. " triggers refresh", #env.calls, 1)
+		end
+	end
+
+	local hash_labels = make_api_item("owner/repo", 1, "Hash labels")
+	local label_table: any = {}
+	for i = 1, 3 do
+		label_table[i] = "l" .. tostring(i)
+	end
+	for i = 10, 57 do
+		label_table[i] = "h" .. tostring(i)
+	end
+	hash_labels.labels = label_table
+	reject_case("hash-part label cap", { savedAt = os.time(), reposKey = util.repos_signature(repos), items = { hash_labels } })
+
+	local hash_checks = make_api_item("owner/repo", 2, "Hash checks")
+	local check_table: any = {}
+	for i = 1, 2 do
+		check_table[i] = { name = "c" .. tostring(i), conclusion = "SUCCESS", status = "completed" }
+	end
+	for i = 10, 108 do
+		check_table[i] = { name = "h" .. tostring(i), conclusion = "SUCCESS", status = "completed" }
+	end
+	hash_checks.statusCheckRollup = check_table
+	reject_case("hash-part check cap", { savedAt = os.time(), reposKey = util.repos_signature(repos), items = { hash_checks } })
+
+	local sparse_labels = make_api_item("owner/repo", 3, "Sparse labels")
+	sparse_labels.labels = { [1] = "a", [3] = "b" }
+	reject_case("sparse labels", { savedAt = os.time(), reposKey = util.repos_signature(repos), items = { sparse_labels } })
+
+	local huge_title = make_api_item("owner/repo", 4, "Huge title")
+	huge_title.title = string.rep("😀", 301)
+	reject_case("raw byte cap title", { savedAt = os.time(), reposKey = util.repos_signature(repos), items = { huge_title } })
+
+	local bad_state = make_api_item("owner/repo", 5, "Bad state")
+	bad_state.state = "HACKED"
+	reject_case("state allowlist", { savedAt = os.time(), reposKey = util.repos_signature(repos), items = { bad_state } })
+
+	local env_dedup = make_env()
+	env_dedup.kv.repos = repos
+	local first = make_api_item("owner/repo", 7, "First")
+	local duplicate = make_api_item("owner/repo", 7, "Second duplicate")
+	local other = make_api_item("owner/repo", 8, "Other")
+	env_dedup.kv.itemsCache = {
+		open = cache_entry(repos, { first, duplicate, other }, os.time()),
+		unknown = cache_entry(repos, { make_api_item("owner/repo", 9, "Unknown bucket") }, os.time()),
+	}
+	env_dedup.process_handler = function() end
+	local state_dedup = new_host(env_dedup)
+	eq("duplicate key dedup keeps two items", #state_dedup.items, 2)
+	eq("duplicate key keeps first title", state_dedup.items[1].title, "First")
+	eq("duplicate key keeps other item", state_dedup.items[2].title, "Other")
+	eq("stored deduped cache count", #state_dedup.itemsCache.open.items, 2)
+	check("unknown bucket ignored", state_dedup.itemsCache.unknown == nil)
+end)
+
+test("part2_cache_aborts_on_warnings_full_and_slice", function()
+	local repos = { "owner/repo" }
+	local old_checks = { { name = "checks", conclusion = "SUCCESS", status = "success" } }
+	local env = make_env()
+	env.kv.repos = repos
+	local old = make_api_item("owner/repo", 1, "Old cached", { checks = old_checks })
+	env.kv.itemsCache = { open = cache_entry(repos, { old }, os.time() - 120) }
+	env.process_handler = function(argv, _, cb)
+		local q = query_arg(argv) or ""
+		env.json_table = {
+			data = {
+				r0 = {
+					pullRequests = { nodes = { gql_pr("owner/repo", 1, "Partial") } },
+					issues = { nodes = {} },
+				},
+			},
+			errors = { { path = { "r0" }, type = "NOT_FOUND", message = "partial failure" } },
+		}
+		cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+	end
+	local state = new_host(env)
+	eq("full list warning keeps cached item", state.items[1].title, "Old cached")
+	eq("full list warning keeps cache", env.kv.itemsCache.open.items[1].title, "Old cached")
+	check("full list warning does not persist", env.writes.itemsCache == nil)
+	eq("full list warning error text", state.itemsError and state.itemsError.text, "Could not load every repository.")
+	check("full list warning recorded", #(state.itemsWarnings or {}) == 1)
+
+	local env2 = make_env()
+	local repo_list = { "a/one", "b/two" }
+	env2.kv.repos = repo_list
+	env2.kv.itemsCache = {
+		open = cache_entry(repo_list, {
+			make_api_item("a/one", 1, "Old A"),
+			make_api_item("b/two", 2, "Old B"),
+		}, os.time()),
+	}
+	env2.process_handler = function(argv, _, cb)
+		local q = query_arg(argv)
+		if q then
+			env2.json_table = {
+				data = {
+					r0 = {
+						pullRequests = { nodes = { gql_pr("a/one", 1, "Partial A") } },
+						issues = { nodes = {} },
+					},
+				},
+				errors = { { path = { "r0" }, type = "NOT_FOUND", message = "slice partial" } },
+			}
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		if argv[2] == "pr" and argv[3] == "view" then
+			env2.json_table = make_raw_detail("a/one", 1, "Old A")
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	local state2 = new_host(env2)
+	local item = nil
+	for _, it in state2.items do
+		if it.repo == "a/one" then
+			item = it
+			break
+		end
+	end
+	check("warning slice finds target", item ~= nil)
+	if item then
+		state2.mode = "detail"
+		state2.detailItem = item
+		state2.comment = "hello"
+		host_def.event(state2, { ev = "action", act = "detail.comment" }, env2.cx)
+		local titles = {}
+		for _, it in state2.items do
+			table.insert(titles, it.repo .. ":" .. it.title)
+		end
+		table.sort(titles)
+		eq("slice warning aborts items merge", table.concat(titles, "|"), "a/one:Old A|b/two:Old B")
+		local cached = env2.kv.itemsCache.open
+		local ctitles = {}
+		for _, it in cached.items do
+			table.insert(ctitles, it.repo .. ":" .. it.title)
+		end
+		table.sort(ctitles)
+		eq("slice warning aborts cache merge", table.concat(ctitles, "|"), "a/one:Old A|b/two:Old B")
+		eq("slice warning error text", state2.itemsError and state2.itemsError.text, "Could not refresh repository.")
+	end
+end)
+
+test("part4_scoped_refresh_discards_stale_repo_callback", function()
+	local repos = { "a/one", "b/two" }
+	local env = make_env()
+	env.kv.repos = repos
+	env.kv.itemsCache = {
+		open = cache_entry(repos, {
+			make_api_item("a/one", 1, "Old A"),
+			make_api_item("b/two", 2, "Old B"),
+		}, os.time()),
+	}
+	local pending: { any } = {}
+	env.process_handler = function(argv, _, cb)
+		local q = query_arg(argv)
+		if q then
+			table.insert(pending, { argv = argv, cb = cb })
+			return
+		end
+		if argv[2] == "pr" and argv[3] == "view" then
+			env.json_table = make_raw_detail("a/one", 1, "Old A")
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	local state = new_host(env)
+	local item = nil
+	for _, it in state.items do
+		if it.repo == "a/one" then
+			item = it
+			break
+		end
+	end
+	check("race target item found", item ~= nil)
+	if item then
+		state.mode = "detail"
+		state.detailItem = item
+		state.comment = "first"
+		host_def.event(state, { ev = "action", act = "detail.comment" }, env.cx)
+		state.comment = "second"
+		host_def.event(state, { ev = "action", act = "detail.comment" }, env.cx)
+		eq("two scoped refreshes pending", #pending, 2)
+		if #pending == 2 then
+			env.json_table = graphql_response_for(query_arg(pending[2].argv) or "", function(entry)
+				return { pullRequests = { nodes = { gql_pr(entry.repo, 1, "Fresh 2") } }, issues = { nodes = {} } }
+			end)
+			pending[2].cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			env.json_table = graphql_response_for(query_arg(pending[1].argv) or "", function(entry)
+				return { pullRequests = { nodes = { gql_pr(entry.repo, 1, "Stale 1") } }, issues = { nodes = {} } }
+			end)
+			pending[1].cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			local titles = {}
+			for _, it in state.items do
+				table.insert(titles, it.repo .. ":" .. it.title)
+			end
+			table.sort(titles)
+			eq("stale same-repo callback discarded", table.concat(titles, "|"), "a/one:Fresh 2|b/two:Old B")
+			local cached = env.kv.itemsCache.open
+			local cached_title = nil
+			for _, it in cached.items do
+				if it.repo == "a/one" then
+					cached_title = it.title
+				end
+			end
+			eq("cache keeps latest repo result", cached_title, "Fresh 2")
+		end
+	end
+end)
+
+test("part4_roots_change_evicts_worktree_cache_write_through", function()
+	local repos = { "owner/repo" }
+	local env = make_env()
+	env.kv.repos = repos
+	local old_checks = { { name = "checks", conclusion = "SUCCESS", status = "success" } }
+	local old = make_api_item("owner/repo", 1, "Open cached", { checks = old_checks })
+	local wt = make_worktree_item("/tmp/wt1", "owner/repo", "Cached WT")
+	env.kv.itemsCache = {
+		open = cache_entry(repos, { old }, os.time()),
+		worktree = cache_entry(repos, { wt }, os.time()),
+	}
+	env.process_handler = function(argv, _, cb)
+		local q = query_arg(argv)
+		if q then
+			env.json_table = graphql_response_for(q, function(entry)
+				return { pullRequests = { nodes = { gql_pr(entry.repo, 1, "Open cached") } }, issues = { nodes = {} } }
+			end)
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	local state = new_host(env)
+	eq("roots env hydrated open cache", state.items[1].title, "Open cached")
+	check("roots env loaded worktree cache", env.kv.itemsCache.worktree ~= nil)
+	host_def.event(state, { ev = "action", act = "openSettings" }, env.cx)
+	state.settingsRootsText = table.concat(util.DEFAULT_CLONE_ROOTS, "\n") .. "\n/tmp/extra-root"
+	host_def.event(state, { ev = "action", act = "settings.save" }, env.cx)
+	check("roots change persisted worktree eviction", env.kv.itemsCache.worktree == nil)
+	eq("roots change write-through count", env.writes.itemsCache, 1)
+end)
+
+test("part4_f4_spawn_error_sanitized_and_rate_limit_repo_name_not_misclassified", function()
+	local env = make_env()
+	use_env(env)
+	env.process_handler = function()
+		error("spawn " .. BIDI .. ESC .. "[31mboom")
+	end
+	local fatal: any = nil
+	gh.list_items({ "a/b" }, "open", function(_i: { any }, _w, f: any)
+		fatal = f
+	end)
+	eq("spawn error list kind", fatal and fatal.kind, "missing")
+	local detail = fatal and fatal.detail or ""
+	check("spawn error detail stripped", detail ~= "" and string.find(detail, BIDI, 1, true) == nil and string.find(detail, ESC, 1, true) == nil and valid_utf8(detail), detail)
+	local action_err: any = nil
+	gh.close_item({ kind = "pr", repo = "a/b", number = 1 }, false, function(e: string?)
+		action_err = e
+	end)
+	check("action spawn error stripped", action_err ~= nil and string.find(action_err, BIDI, 1, true) == nil and string.find(action_err, ESC, 1, true) == nil and valid_utf8(action_err), tostring(action_err))
+
+	local env2 = make_env()
+	use_env(env2)
+	env2.process_handler = function(_, _, cb)
+		env2.json_table = {
+			errors = { { type = "NOT_FOUND", message = "Could not resolve to a Repository with the name 'owner/rate_limit'." } },
+		}
+		cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+	end
+	local fatal2: any = nil
+	gh.list_items({ "owner/rate_limit" }, "open", function(_i: { any }, _w, f: any)
+		fatal2 = f
+	end)
+	eq("NOT_FOUND repo rate_limit is failed", fatal2 and fatal2.kind, "failed")
+
+	local env3 = make_env()
+	use_env(env3)
+	env3.process_handler = function(_, _, cb)
+		env3.json_table = {
+			errors = { { type = "NOT_FOUND", message = "owner/rate_limit has no access" } },
+		}
+		cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+	end
+	local fatal3: any = nil
+	gh.list_items({ "owner/rate_limit" }, "open", function(_i: { any }, _w, f: any)
+		fatal3 = f
+	end)
+	eq("NOT_FOUND structured type excludes rate limit", fatal3 and fatal3.kind, "failed")
+
+	local env3b = make_env()
+	use_env(env3b)
+	env3b.process_handler = function(_, _, cb)
+		env3b.json_table = {
+			errors = { { message = "owner/rate_limit is unavailable" } },
+		}
+		cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+	end
+	local fatal3b: any = nil
+	gh.list_items({ "owner/rate_limit" }, "open", function(_i: { any }, _w, f: any)
+		fatal3b = f
+	end)
+	eq("untyped repo name rate_limit is failed", fatal3b and fatal3b.kind, "failed")
+
+	local env4 = make_env()
+	use_env(env4)
+	env4.process_handler = function(_, _, cb)
+		cb({ status = 1, stdout = "", stderr = "Could not resolve repository owner/rate_limit: not found", timed_out = false })
+	end
+	local err4: any = nil
+	gh.close_item({ kind = "pr", repo = "owner/rate_limit", number = 1 }, false, function(e: string?)
+		err4 = e
+	end)
+	check("stderr repo name not rate limit", err4 ~= nil and string.find(string.lower(err4), "rate limit reached", 1, true) == nil, tostring(err4))
+
+	local env5 = make_env()
+	use_env(env5)
+	env5.process_handler = function(_, _, cb)
+		cb({ status = 1, stdout = "", stderr = "HTTP 429 Too Many Requests", timed_out = false })
+	end
+	local err5: any = nil
+	gh.close_item({ kind = "pr", repo = "a/b", number = 1 }, false, function(e: string?)
+		err5 = e
+	end)
+	has("HTTP 429 still classifies rate limit", tostring(err5 or ""), "GitHub API rate limit reached.")
+end)
+
+-- ---------------------------------------------------------------------------
 -- Runner
 -- ---------------------------------------------------------------------------
 

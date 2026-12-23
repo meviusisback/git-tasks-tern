@@ -64,22 +64,49 @@ local function safe_str(v: any, max: number?): string
 	return util.safe_text(v, max or 300)
 end
 
+local NON_RATE_GQL_TYPES: { [string]: boolean } = {
+	NOT_FOUND = true,
+	INSUFFICIENT_SCOPES = true,
+	UNAUTHORIZED = true,
+	UNPROCESSABLE = true,
+	BAD_USER_INPUT = true,
+}
+
+local NON_RATE_TEXT = {
+	"not found",
+	"http 404",
+	"could not resolve to a repository",
+	"repository not found",
+	"no such repository",
+	"invalid repository",
+}
+
+local function is_rate_limit_text(text: any): boolean
+	local lower = string.lower(tostring(text or ""))
+	for _, phrase in NON_RATE_TEXT do
+		if string.find(lower, phrase, 1, true) ~= nil then
+			return false
+		end
+	end
+	return string.find(lower, "rate limit", 1, true) ~= nil
+		or string.find(lower, "rate limited", 1, true) ~= nil
+		or string.find(lower, "http 429", 1, true) ~= nil
+		or string.find(lower, "too many requests", 1, true) ~= nil
+end
+
 local function classify_problem(result: any): { kind: string, text: string, detail: string? }
 	if result.spawn_error then
 		return {
 			kind = "missing",
 			text = "Tern could not start the GitHub CLI.",
-			detail = tostring(result.spawn_error),
+			detail = safe_str(result.spawn_error, 300),
 		}
 	end
 	if result.timed_out then
 		return { kind = "failed", text = "gh did not answer within 30 seconds." }
 	end
 	local err = tostring(result.stderr or "")
-	local lower_err = string.lower(err)
-	if string.find(lower_err, "rate limit", 1, true) ~= nil
-		or string.find(lower_err, "rate_limit", 1, true) ~= nil
-		or string.find(lower_err, "rate limited", 1, true) ~= nil then
+	if is_rate_limit_text(err) then
 		return {
 			kind = "rate_limit",
 			text = "GitHub API rate limit reached.",
@@ -138,7 +165,7 @@ end
 
 local function gh_json(result: any, cb: (any, string?) -> ())
 	if result.spawn_error then
-		cb(nil, tostring(result.spawn_error))
+		cb(nil, safe_str(result.spawn_error, 300))
 		return
 	end
 	if result.timed_out then
@@ -440,11 +467,8 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 			if type(e) == "table" then
 				local msg = safe_str(e.message, 300)
 				local kind = safe_str(e.type, 40)
-				local lower_msg = string.lower(msg)
-				local is_rate = kind == "RATE_LIMITED"
-					or string.find(lower_msg, "rate limit", 1, true) ~= nil
-					or string.find(lower_msg, "rate_limit", 1, true) ~= nil
-					or string.find(lower_msg, "rate limited", 1, true) ~= nil
+				local non_rate_type = kind ~= "" and kind ~= "RATE_LIMITED" and NON_RATE_GQL_TYPES[kind] == true
+				local is_rate = kind == "RATE_LIMITED" or ((not non_rate_type) and is_rate_limit_text(msg))
 				if is_rate then
 					rate_limited = true
 				end
@@ -461,9 +485,7 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 		if result.spawn_error or result.timed_out or data == nil then
 			local stderr = safe_str(result.stderr, 300)
 			local p: { kind: string, text: string, detail: string? }
-			if rate_limited
-				or string.find(string.lower(stderr), "rate limit", 1, true) ~= nil
-				or string.find(string.lower(stderr), "rate_limit", 1, true) ~= nil then
+			if rate_limited or is_rate_limit_text(stderr) then
 				p = {
 					kind = "rate_limit",
 					text = "GitHub API rate limit reached.",
@@ -710,7 +732,7 @@ end
 local function action_result(cb: (string?) -> ()): (any) -> ()
 	return function(result: any)
 		if result.spawn_error then
-			cb(tostring(result.spawn_error))
+			cb(safe_str(result.spawn_error, 300))
 			return
 		end
 		if result.timed_out then
