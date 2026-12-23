@@ -1649,6 +1649,10 @@ local function validate_diff_target(path: any): (string?, string?)
 	if not exists then
 		return nil, "worktree path not found"
 	end
+	local meta = worktree.get_meta(path)
+	if not meta then
+		return nil, "worktree is not registered"
+	end
 	return path, nil
 end
 

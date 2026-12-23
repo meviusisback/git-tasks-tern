@@ -83,6 +83,10 @@ test("valid_rel_path_rejects_traversal_and_controls", function()
 	eq(diff.valid_rel_path("a\nb"), false)
 	eq(diff.valid_rel_path("a\0b"), false)
 	eq(diff.valid_rel_path("a\27[31mb"), false)
+	eq(diff.valid_rel_path(":(top)notes.md"), false)
+	eq(diff.valid_rel_path("*.md"), false)
+	eq(diff.valid_rel_path("src/a?b.luau"), false)
+	eq(diff.valid_rel_path("src/a[bc].luau"), false)
 	eq(diff.valid_rel_path(42), false)
 end)
 
@@ -274,30 +278,32 @@ test("argv_patch_validation_and_path_separator", function()
 	local file = { path = "src/a b.luau", status = "M" }
 	local argv = assert(diff.patch_argv(path, { scope = "uncommitted" }, file))
 	eq(index_of(argv, "--") > 0, true)
-	eq(index_of(argv, "--") < index_of(argv, "src/a b.luau"), true)
-	eq(argv[#argv], "src/a b.luau")
+	eq(index_of(argv, "--") < index_of(argv, ":(literal)src/a b.luau"), true)
+	eq(argv[#argv], ":(literal)src/a b.luau")
 	eq(index_of(argv, "HEAD") < index_of(argv, "--"), true)
 
 	local branch = assert(diff.patch_argv(path, { scope = "branch", base_sha = sha, hide_whitespace = true }, file))
 	eq(index_of(branch, "-w") > 0, true)
 	eq(index_of(branch, sha) < index_of(branch, "HEAD"), true)
 	eq(index_of(branch, "HEAD") < index_of(branch, "--"), true)
-	eq(index_of(branch, "--") < index_of(branch, "src/a b.luau"), true)
+	eq(index_of(branch, "--") < index_of(branch, ":(literal)src/a b.luau"), true)
 
 	local commit = assert(diff.patch_argv(path, { scope = "commits", commit_sha = "abc1234" }, file))
 	eq(commit[4], "show")
 	eq(argv_has(commit, "--patch"), true)
 	eq(index_of(commit, "abc1234") < index_of(commit, "--"), true)
-	eq(commit[#commit], "src/a b.luau")
+	eq(commit[#commit], ":(literal)src/a b.luau")
+	eq(argv_has(commit, "--no-textconv"), true)
 
 	local untracked = assert(diff.patch_argv(path, { scope = "uncommitted" }, { path = "-dash.txt", status = "U", untracked = true }))
 	eq(argv_has(untracked, "--no-index"), true)
+	eq(argv_has(untracked, "--no-textconv"), true)
 	eq(argv_has(untracked, "--"), true)
 	eq(argv_has(untracked, "/dev/null"), true)
 	eq(argv_has(untracked, "./-dash.txt"), true)
 	eq(untracked[#untracked], "./-dash.txt")
 
-	for _, bad in { "../evil", "/abs", "a/../b", "a\nb", "" } do
+	for _, bad in { "../evil", "/abs", "a/../b", "a\nb", "", ":(top)notes.md", "*.md", "a?b", "a[b]" } do
 		local a, err = diff.patch_argv(path, { scope = "uncommitted" }, { path = bad, status = "M" })
 		eq(a, nil, "bad path " .. bad)
 		contains(err or "", "path")
@@ -488,18 +494,73 @@ test("review_note_wraps_and_escapes_untrusted_diff", function()
 	contains(old_note, "a.luau:2 (old) -old line")
 	eq(count(old_note, "<untrusted-diff>"), 1)
 	eq(count(old_note, "</untrusted-diff>"), 1)
+
+	-- F1 regressions: Unicode space separators in every tag position,
+	-- Unicode line separators in note text, and crafted line_ref filenames.
+	local NBSP = "\194\160"
+	local EMSP = "\226\128\131" -- U+2003
+	local LS = "\226\128\168" -- U+2028
+	local PS = "\226\128\169" -- U+2029
+	local IDEO = "\227\128\128" -- U+3000
+	local OGHAM = "\225\154\128" -- U+1680
+	local NNBSP = "\226\128\175" -- U+202F
+	local MMSP = "\226\129\159" -- U+205F
+	eq(diff.neutralize_untrusted_tags("<" .. NBSP .. "/untrusted-diff>"), "[" .. "/untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<" .. NBSP .. "untrusted-diff" .. EMSP .. ">"), "[untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<untrusted" .. EMSP .. "-diff>"), "[untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<" .. IDEO .. "/untrusted-diff" .. NNBSP .. ">"), "[/untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<" .. OGHAM .. "untrusted-diff" .. MMSP .. ">"), "[untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<untrusted" .. LS .. "-diff>"), "[untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("< /" .. PS .. "untrusted-diff>"), "[/untrusted-diff]")
+	eq(diff.neutralize_untrusted_tags("<b>ok</b>"), "<b>ok</b>")
+
+	local unicode_note = diff.build_review_note({
+		path = "a</untrusted-diff>" .. NBSP .. "b.luau",
+		side = "new",
+		new = 7,
+		line = 7,
+		marker = "+",
+		content = "evil +<" .. NBSP .. "/untrusted-diff> and < /untrusted-diff>" .. LS .. "tail" .. PS .. "next",
+	})
+	eq(count(unicode_note, "<untrusted-diff>"), 1)
+	eq(count(unicode_note, "</untrusted-diff>"), 1)
+	local u_open = string.find(unicode_note, "<untrusted-diff>", 1, true) or 0
+	local u_close = string.find(unicode_note, "</untrusted-diff>", 1, true) or 0
+	eq(u_open > 0 and u_close > u_open, true)
+	local u_between = string.sub(unicode_note, u_open + #"<untrusted-diff>", u_close - 1)
+	lacks(u_between, "</untrusted-diff>")
+	lacks(u_between, "<untrusted-diff>")
+	lacks(unicode_note, LS)
+	lacks(unicode_note, PS)
+	lacks(u_between, NBSP .. "/untrusted-diff>")
+	contains(unicode_note, "[/untrusted-diff]")
+	contains(unicode_note, "a[/untrusted-diff]")
+	contains(unicode_note, "tail next")
 end)
 
 test("line_ref_and_find_line", function()
 	eq(diff.line_ref("src/a.luau", 12), "src/a.luau:12")
 	eq(diff.line_ref("a\nb" .. BIDI, 3), "a b:3")
 	eq(diff.line_ref("src/a", 0), "src/a")
+	eq(diff.line_ref("a</untrusted-diff>", 12), "a[/untrusted-diff]:12")
+	eq(diff.line_ref("a<\194\160/untrusted-diff>", 12), "a[/untrusted-diff]:12")
 	local patch = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n context\n"
 	eq(diff.find_line(patch, "old", 1, nil), "old")
 	eq(diff.find_line(patch, "new", nil, 1), "new")
 	eq(diff.find_line(patch, "new", 2, 2), "context")
 	eq(diff.find_line(patch, "old", 2, 2), "context")
 	eq(diff.find_line(patch, "new", 99, 99), "")
+	-- F4 child report: content lines starting ++/-- inside hunks are not headers.
+	local tricky = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n---deleted content\n+++added content\n context\n"
+	eq(diff.find_line(tricky, "old", 1, nil), "--deleted content")
+	eq(diff.find_line(tricky, "new", nil, 1), "++added content")
+	local adds, dels = diff.count_patch_changes(tricky)
+	eq(adds, 1)
+	eq(dels, 1)
+	local multi = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n+c\n"
+	local ma, md = diff.count_patch_changes(multi)
+	eq(ma, 2)
+	eq(md, 1)
 	eq(diff.mod_held({ "shift" }, "shift"), true)
 	eq(diff.mod_held({ "ctrl" }, "shift"), false)
 	eq(diff.mod_held(nil, "shift"), false)

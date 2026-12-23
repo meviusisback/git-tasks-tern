@@ -742,6 +742,24 @@ do
 		local q = host_rt.kv.pendingOpen and host_rt.kv.pendingOpen[diff_path]
 		check("diff popout queue kind diff", type(q) == "table" and q.kind == "diff", tostring(q and q.kind))
 		check("diff popout link opened", type(host_rt.opened[1]) == "string" and string.find(host_rt.opened[1], "tern-git-tasks://diff?path=", 1, true) ~= nil)
+
+		-- F4: unregistered-but-existing path must fail closed on refresh/scope load.
+		local unreg = "/tmp/repo/.worktrees/unregistered"
+		host_rt.exists = function(path)
+			return path == diff_path or path == "/tmp/repo" or path == unreg
+		end
+		calls = {}
+		host_state.diffPath = unreg
+		host_state.diffFiles = {}
+		host_state.diffError = nil
+		host_rt.def.key(host_state, { name = "r", ctrl = false, alt = false, shift = false, meta = false }, host_cx)
+		eq("unregistered diff refresh phase error", host_state.diffPhase, "error")
+		has("unregistered diff refresh error", tostring(host_state.diffError or ""), "not registered")
+		eq("unregistered diff refresh launches no git", #calls, 0)
+		if host_rt.defs and host_rt.defs.diff then
+			local bad_diff = host_rt.defs.diff.init(host_cx, { unreg }, nil)
+			has("unregistered diff block init error", tostring(bad_diff.diffError or ""), "not registered")
+		end
 	end
 end
 

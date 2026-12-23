@@ -29,6 +29,10 @@ function diff.valid_rel_path(path: any): boolean
 	if string.sub(path, 1, 1) == "/" or string.find(path, "//", 1, true) then
 		return false
 	end
+	-- Git pathspec magic/globs are not filenames; reject them fail-closed.
+	if string.sub(path, 1, 1) == ":" or string.find(path, "*", 1, true) or string.find(path, "?", 1, true) or string.find(path, "[", 1, true) then
+		return false
+	end
 	for part in string.gmatch(path, "[^/]+") do
 		if part == "." or part == ".." then
 			return false
@@ -432,8 +436,35 @@ function diff.initial_expanded(files: any): { [string]: boolean }
 	return out
 end
 
+-- Unicode space separators that Lua's ASCII-only `%s` does not remove.
+local UNICODE_SPACE_SEQUENCES = {
+	"\194\160", -- U+00A0
+	"\225\154\128", -- U+1680
+	"\226\128\128", "\226\128\129", "\226\128\130", "\226\128\131", "\226\128\132",
+	"\226\128\133", "\226\128\134", "\226\128\135", "\226\128\136", "\226\128\137",
+	"\226\128\138", -- U+2000..U+200A
+	"\226\128\168", "\226\128\169", -- U+2028, U+2029
+	"\226\128\175", -- U+202F
+	"\226\129\159", -- U+205F
+	"\227\128\128", -- U+3000
+}
+
+local function compact_tag_inner(inner: string): string
+	local s = inner
+	for _, seq in UNICODE_SPACE_SEQUENCES do
+		s = string.gsub(s, seq, "")
+	end
+	return string.gsub(s, "%s+", "")
+end
+
+local function collapse_line_separators(text: string): string
+	local s = string.gsub(text, "\226\128\168", "\n")
+	s = string.gsub(s, "\226\128\169", "\n")
+	return string.gsub(s, "[\r\n]+", " ")
+end
+
 local function rewrite_untrusted_tag(inner: string): string?
-	local compact = string.gsub(inner, "%s+", "")
+	local compact = compact_tag_inner(inner)
 	local slash = ""
 	while string.sub(compact, 1, 1) == "/" do
 		slash = "/"
@@ -558,11 +589,19 @@ function diff.count_patch_changes(text: any): (number, number)
 	if type(text) ~= "string" then
 		return adds, dels
 	end
+	local in_hunk = false
 	for line in string.gmatch(text, "[^\r\n]+") do
-		if string.sub(line, 1, 1) == "+" and string.sub(line, 1, 3) ~= "+++" then
-			adds += 1
-		elseif string.sub(line, 1, 1) == "-" and string.sub(line, 1, 3) ~= "---" then
-			dels += 1
+		if string.match(line, "^diff %-%-git ") then
+			in_hunk = false
+		elseif string.match(line, "^@@ ") then
+			in_hunk = true
+		elseif in_hunk then
+			local c = string.sub(line, 1, 1)
+			if c == "+" then
+				adds += 1
+			elseif c == "-" then
+				dels += 1
+			end
 		end
 	end
 	return adds, dels
@@ -581,18 +620,20 @@ function diff.find_line(patch: any, side: any, old_no: any, new_no: any): string
 	local in_hunk = false
 	for line in string.gmatch(patch, "([^\n]*)\n?") do
 		local os, ns = string.match(line, "^@@ %-(%d+),?%d* %+(%d+),?%d* @@")
-		if os and ns then
+		if string.match(line, "^diff %-%-git ") then
+			in_hunk = false
+		elseif os and ns then
 			old_line = tonumber(os) or 1
 			new_line = tonumber(ns) or 1
 			in_hunk = true
 		elseif in_hunk then
 			local c = string.sub(line, 1, 1)
-			if c == "+" and string.sub(line, 1, 3) ~= "+++" then
+			if c == "+" then
 				if want_side == "new" and new_line == want_line then
 					return string.sub(line, 2)
 				end
 				new_line += 1
-			elseif c == "-" and string.sub(line, 1, 3) ~= "---" then
+			elseif c == "-" then
 				if want_side == "old" and old_line == want_line then
 					return string.sub(line, 2)
 				end
@@ -613,6 +654,8 @@ end
 
 function diff.line_ref(path: any, line: any): string
 	local p = util.safe_text(path, 500)
+	p = collapse_line_separators(p)
+	p = diff.neutralize_untrusted_tags(p)
 	local n = tonumber(line)
 	if n and n >= 1 and n == math.floor(n) then
 		return p .. ":" .. tostring(n)
@@ -643,7 +686,7 @@ end
 function diff.build_review_note(opts: any): string
 	local o = if type(opts) == "table" then opts else {}
 	local raw_path = util.safe_text(o.path, 500)
-	raw_path = string.gsub(raw_path, "[\r\n]+", " ")
+	raw_path = collapse_line_separators(raw_path)
 	raw_path = diff.neutralize_untrusted_tags(raw_path)
 	local side = if o.side == "old" then "old" else "new"
 	local old_no = tonumber(o.old)
@@ -653,7 +696,7 @@ function diff.build_review_note(opts: any): string
 		line_no = 0
 	end
 	local content = util.safe_text(o.content, true)
-	content = string.gsub(content, "[\r\n]+", " ")
+	content = collapse_line_separators(content)
 	content = diff.neutralize_untrusted_tags(content)
 	content = util.truncate_utf8(util.trim(content), 1000)
 	local ref = raw_path .. ":" .. tostring(line_no)
@@ -931,8 +974,9 @@ function diff.patch_argv(path: any, opts: any, file: any): ({ string }?, string?
 	local o = if type(opts) == "table" then opts else {}
 	local scope = o.scope or "uncommitted"
 	local rel = file.path
+	local tracked = ":(literal)" .. rel
 	if scope == "uncommitted" and (file.untracked or file.status == "U") then
-		local argv: { string } = { "git", "-C", path, "diff", "--no-index", "--no-color", "--no-ext-diff" }
+		local argv: { string } = { "git", "-C", path, "diff", "--no-index", "--no-color", "--no-ext-diff", "--no-textconv" }
 		if o.hide_whitespace then
 			table.insert(argv, "-w")
 		end
@@ -951,7 +995,7 @@ function diff.patch_argv(path: any, opts: any, file: any): ({ string }?, string?
 		end
 		table.insert(argv, diff.normalize_sha(o.commit_sha))
 		table.insert(argv, "--")
-		table.insert(argv, rel)
+		table.insert(argv, tracked)
 		return argv, nil
 	end
 	local revs, rerr = rev_args(o)
@@ -966,7 +1010,7 @@ function diff.patch_argv(path: any, opts: any, file: any): ({ string }?, string?
 		table.insert(argv, r)
 	end
 	table.insert(argv, "--")
-	table.insert(argv, rel)
+	table.insert(argv, tracked)
 	return argv, nil
 end
 
