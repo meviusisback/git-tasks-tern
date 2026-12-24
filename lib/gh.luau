@@ -33,10 +33,23 @@ gh.TIMEOUT_MS = 30000
 gh.CLONE_TIMEOUT_MS = 120000
 gh.MAX_COMMENTS = 30
 gh.MAX_COMMENT_CHARS = 4000
+gh.LIST_CHUNK = 15
 
-local PR_FIELDS =
-	"number,title,state,isDraft,author,createdAt,updatedAt,labels,url,reviewDecision,statusCheckRollup,headRefName,baseRefName,isCrossRepository"
-local ISSUE_FIELDS = "number,title,state,author,createdAt,updatedAt,labels,url"
+local LIST_CHUNK = gh.LIST_CHUNK
+local ALLOWED_STATES: { [string]: boolean } = { OPEN = true, CLOSED = true, MERGED = true }
+
+-- Listed as one aliased GraphQL query per chunk of repositories, so a poll
+-- costs one request instead of two `gh` processes per repository. The list
+-- only needs the rollup state, not every check context; full checks load with
+-- the detail view.
+local PR_GRAPHQL_FIELDS = [[
+	number title state isDraft author { login } createdAt updatedAt
+	labels(first: 10) { nodes { name } } url reviewDecision headRefName baseRefName isCrossRepository
+	commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+]]
+local ISSUE_GRAPHQL_FIELDS = [[
+	number title state author { login } createdAt updatedAt labels(first: 10) { nodes { name } } url
+]]
 
 local GH_ENV = {
 	GH_PROMPT_DISABLED = "1",
@@ -51,18 +64,55 @@ local function safe_str(v: any, max: number?): string
 	return util.safe_text(v, max or 300)
 end
 
+local NON_RATE_GQL_TYPES: { [string]: boolean } = {
+	NOT_FOUND = true,
+	INSUFFICIENT_SCOPES = true,
+	UNAUTHORIZED = true,
+	UNPROCESSABLE = true,
+	BAD_USER_INPUT = true,
+}
+
+local NON_RATE_TEXT = {
+	"not found",
+	"http 404",
+	"could not resolve to a repository",
+	"repository not found",
+	"no such repository",
+	"invalid repository",
+}
+
+local function is_rate_limit_text(text: any): boolean
+	local lower = string.lower(tostring(text or ""))
+	for _, phrase in NON_RATE_TEXT do
+		if string.find(lower, phrase, 1, true) ~= nil then
+			return false
+		end
+	end
+	return string.find(lower, "rate limit", 1, true) ~= nil
+		or string.find(lower, "rate limited", 1, true) ~= nil
+		or string.find(lower, "http 429", 1, true) ~= nil
+		or string.find(lower, "too many requests", 1, true) ~= nil
+end
+
 local function classify_problem(result: any): { kind: string, text: string, detail: string? }
 	if result.spawn_error then
 		return {
 			kind = "missing",
 			text = "Tern could not start the GitHub CLI.",
-			detail = tostring(result.spawn_error),
+			detail = safe_str(result.spawn_error, 300),
 		}
 	end
 	if result.timed_out then
 		return { kind = "failed", text = "gh did not answer within 30 seconds." }
 	end
 	local err = tostring(result.stderr or "")
+	if is_rate_limit_text(err) then
+		return {
+			kind = "rate_limit",
+			text = "GitHub API rate limit reached.",
+			detail = safe_str(util.first_lines(err, 6), 300),
+		}
+	end
 	local auth = result.status == 4
 		or string.find(err, "gh auth login", 1, true) ~= nil
 		or string.find(err, "GH_TOKEN", 1, true) ~= nil
@@ -115,7 +165,7 @@ end
 
 local function gh_json(result: any, cb: (any, string?) -> ())
 	if result.spawn_error then
-		cb(nil, tostring(result.spawn_error))
+		cb(nil, safe_str(result.spawn_error, 300))
 		return
 	end
 	if result.timed_out then
@@ -210,6 +260,119 @@ function gh.gh_state_param(state: string): string
 	return "open"
 end
 
+local function graphql_states(list_state: string): ({ string }, { string }?)
+	if list_state == "all" then
+		return { "OPEN", "CLOSED", "MERGED" }, { "OPEN", "CLOSED" }
+	elseif list_state == "closed" or list_state == "merged" then
+		return { "CLOSED", "MERGED" }, { "CLOSED" }
+	elseif list_state == "changes" then
+		return { "OPEN" }, nil
+	end
+	return { "OPEN" }, { "OPEN" }
+end
+
+local function state_list(states: { string }?): string?
+	if type(states) ~= "table" or #states == 0 then
+		return nil
+	end
+	for _, s in states do
+		if type(s) ~= "string" or not ALLOWED_STATES[s] then
+			return nil
+		end
+	end
+	return table.concat(states, ", ")
+end
+
+local function graphql_list_query(repos: { string }, pr_states: { string }, issue_states: { string }?): string?
+	local pr_state_list = state_list(pr_states)
+	if not pr_state_list then
+		return nil
+	end
+	local issue_state_list: string? = nil
+	if issue_states then
+		issue_state_list = state_list(issue_states)
+		if not issue_state_list then
+			return nil
+		end
+	end
+	local parts: { string } = {}
+	for i, repo in repos do
+		if not util.repo_ok(repo) then
+			return nil
+		end
+		local owner, name = string.match(repo, "^([A-Za-z0-9_.%-]+)/([A-Za-z0-9_.%-]+)$")
+		if not owner or not name then
+			return nil
+		end
+		local part = string.format(
+			'r%d: repository(owner: "%s", name: "%s") { pullRequests(first: %d, states: [%s], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { %s } }',
+			i - 1, owner, name, gh.LIMIT, pr_state_list, PR_GRAPHQL_FIELDS
+		)
+		if issue_states then
+			part ..= string.format(
+				' issues(first: %d, states: [%s], orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { %s } }',
+				gh.LIMIT, issue_state_list or "", ISSUE_GRAPHQL_FIELDS
+			)
+		end
+		table.insert(parts, part .. " }")
+	end
+	return "query { " .. table.concat(parts, " ") .. " }"
+end
+
+local function rollup_checks(node: any): { { name: string, conclusion: string, status: string } }?
+	local commits = type(node) == "table" and node.commits or nil
+	local nodes = type(commits) == "table" and commits.nodes or nil
+	local first = type(nodes) == "table" and nodes[1] or nil
+	local commit = type(first) == "table" and first.commit or nil
+	local rollup = type(commit) == "table" and commit.statusCheckRollup or nil
+	local state = if type(rollup) == "table" then string.upper(safe_str(rollup.state, 40)) else ""
+	if state == "" then
+		return nil
+	end
+	return { { name = "checks", conclusion = state, status = string.lower(state) } }
+end
+
+local function graphql_row(node: any, kind: string): any
+	local labels: { string } = {}
+	if type(node.labels) == "table" and type(node.labels.nodes) == "table" then
+		for _, l in node.labels.nodes do
+			if type(l) == "table" then
+				local name = safe_str(l.name, 100)
+				if name ~= "" then
+					table.insert(labels, name)
+				end
+			elseif type(l) == "string" then
+				local name = safe_str(l, 100)
+				if name ~= "" then
+					table.insert(labels, name)
+				end
+			end
+		end
+	end
+	local author = if type(node.author) == "table" then safe_str(node.author.login, 100) else safe_str(node.author, 100)
+	local row: any = {
+		number = tonumber(node.number),
+		title = safe_str(node.title, 300),
+		state = safe_str(node.state, 20),
+		isDraft = node.isDraft == true,
+		author = author,
+		createdAt = safe_str(node.createdAt, 40),
+		updatedAt = safe_str(node.updatedAt, 40),
+		labels = labels,
+		url = safe_str(node.url, 500),
+	}
+	if kind == "pr" then
+		row.reviewDecision = safe_str(node.reviewDecision, 40)
+		row.headRefName = safe_str(node.headRefName, 200)
+		row.baseRefName = safe_str(node.baseRefName, 200)
+		row.isCrossRepository = node.isCrossRepository == true
+		row.statusCheckRollup = rollup_checks(node)
+	end
+	return row
+end
+
+local PROBLEM_RANK: { [string]: number } = { missing = 0, auth = 1, rate_limit = 2, failed = 3 }
+
 -- Lists issues and PRs across `repos` for the given list state (`open`,
 -- `all`, `closed` or `changes`). Calls `cb(items, warnings, fatal)`.
 function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { string }, { kind: string, text: string, detail: string? }?) -> ()): ()
@@ -218,132 +381,233 @@ function gh.list_items(repos: { string }, list_state: string, cb: ({ any }, { st
 		return
 	end
 	local changes = list_state == "changes"
-	local state = gh.gh_state_param(list_state)
+	local pr_states, issue_states = graphql_states(list_state)
 	local slots: { { items: { any }, errors: { string } } } = {}
 	for i = 1, #repos do
 		slots[i] = { items = {}, errors = {} }
 	end
-	local remaining = 0
+	local failed_repos = 0
+	local problem: { kind: string, text: string, detail: string? }? = nil
+	local pending = 0
 	local finished = false
 
-	-- Track per-task failure kinds so an all-failed load reports the cause.
-	local task_total = 0
-	local task_failed = 0
-	local problem_kind: string? = nil
-	local problem_text: string? = nil
-	local problem_detail: string? = nil
+	local function remember_problem(p: { kind: string, text: string, detail: string? })
+		if not problem or (PROBLEM_RANK[p.kind] or 9) < (PROBLEM_RANK[problem.kind] or 9) then
+			problem = p
+		end
+	end
 
-	local function maybe_done()
-		remaining -= 1
-		if remaining > 0 then
-			return
+	local function fail_repo(index: number, p: { kind: string, text: string, detail: string? })
+		failed_repos += 1
+		remember_problem(p)
+		local msg = p.text
+		if p.detail and p.detail ~= "" then
+			msg ..= " (" .. safe_str(util.first_lines(p.detail, 1), 200) .. ")"
 		end
-		if task_total > 0 and task_failed == task_total then
-			cb({}, {}, {
-				kind = problem_kind or "failed",
-				text = problem_text or "Could not load tasks.",
-				detail = problem_detail,
-			})
-			return
+		table.insert(slots[index].errors, msg)
+	end
+
+	local valid_entries: { { index: number, repo: string } } = {}
+	for i, repo in ipairs(repos) do
+		if util.repo_ok(repo) then
+			table.insert(valid_entries, { index = i, repo = repo })
+		else
+			fail_repo(i, { kind = "failed", text = "Invalid repository name." })
 		end
+	end
+
+	local function finish()
 		if finished then
 			return
 		end
 		finished = true
+		if failed_repos >= #repos then
+			local p = problem or { kind = "failed", text = "Could not load tasks." }
+			cb({}, {}, { kind = p.kind, text = p.text, detail = p.detail })
+			return
+		end
 		local items: { any } = {}
 		local warnings: { string } = {}
-		for i in ipairs(repos) do
+		for i = 1, #repos do
 			for _, it in slots[i].items do
 				table.insert(items, it)
 			end
 			for _, err in slots[i].errors do
-				table.insert(warnings, repos[i] .. ": " .. err)
+				table.insert(warnings, safe_str(repos[i], 200) .. ": " .. safe_str(err, 300))
 			end
 		end
 		cb(items, warnings, nil)
 	end
 
-	local function record_failure(result: any, slot: any, repo: string, kind: string)
-		local p = classify_problem(result)
-		-- Repositories with GitHub Issues disabled are expected to reject
-		-- `gh issue list`; that is not a task-list warning.
-		if kind == "issue" and p.kind == "failed" and string.find(string.lower(tostring(p.detail or "")), "disabled issues", 1, true) then
+	local function maybe_done()
+		pending -= 1
+		if pending > 0 or finished then
 			return
 		end
-		task_failed += 1
-		if not problem_kind or (p.kind == "missing" or p.kind == "auth") then
-			problem_kind, problem_text, problem_detail = p.kind, p.text, p.detail
-		end
-		local msg = p.text
-		if p.detail and p.detail ~= "" then
-			msg ..= " (" .. util.first_lines(p.detail, 1) .. ")"
-		end
-		table.insert(slot.errors, msg)
+		finish()
 	end
 
-	local function add_task(repo_index: number, args: { string }, kind: string)
-		task_total += 1
-		remaining += 1
-		local repo = repos[repo_index]
-		gh.run(args, nil, function(result: any)
-			local slot = slots[repo_index]
-			if result.spawn_error or result.timed_out or result.status ~= 0 then
-				record_failure(result, slot, repo, kind)
-			else
-				local ok, data = pcall(tern.json.decode, tostring(result.stdout or ""))
-				if not ok or type(data) ~= "table" then
-					task_failed += 1
-					if not problem_kind then
-						problem_kind = "failed"
-						problem_text = "gh printed something other than a list of " .. kind .. "s."
-						problem_detail = util.safe_text(util.first_lines(tostring(result.stdout or ""), 4))
-					end
-					table.insert(slot.errors, "unexpected gh output")
-				else
-					for _, row in data do
-						local it = gh.normalize_row(repo, row, kind)
-						if changes then
-							it.reviewDecision = "CHANGES_REQUESTED"
-						end
-						if kind == "pr" then
-							-- gh uses uppercase states already; keep them canonical.
-							it.state = string.upper(it.state)
-						end
-						table.insert(slot.items, it)
-					end
+	local function process_chunk(chunk: any, result: any)
+		local chunk_indices = chunk.indices
+		local chunk_repos = chunk.repos
+		local raw = tostring(result.stdout or "")
+		local parsed: any = nil
+		if not result.spawn_error and not result.timed_out and util.trim(raw) ~= "" then
+			local ok, data = pcall(tern.json.decode, raw)
+			if ok then
+				parsed = data
+			end
+		end
+		local data = if type(parsed) == "table" and type(parsed.data) == "table" then parsed.data else nil
+		local gql_errors: { any } = if type(parsed) == "table" and type(parsed.errors) == "table" then parsed.errors else {}
+		local by_alias: { [string]: { message: string, rate_limited: boolean } } = {}
+		local global_error: string? = nil
+		local rate_limited = false
+		for _, e in gql_errors do
+			if type(e) == "table" then
+				local msg = safe_str(e.message, 300)
+				local kind = safe_str(e.type, 40)
+				local non_rate_type = kind ~= "" and kind ~= "RATE_LIMITED" and NON_RATE_GQL_TYPES[kind] == true
+				local is_rate = kind == "RATE_LIMITED" or ((not non_rate_type) and is_rate_limit_text(msg))
+				if is_rate then
+					rate_limited = true
+				end
+				local path = e.path
+				local alias = if type(path) == "table" and type(path[1]) == "string" and string.match(path[1], "^r%d+$") ~= nil then path[1] else nil
+				if alias then
+					by_alias[alias] = { message = msg, rate_limited = is_rate }
+				elseif msg ~= "" then
+					global_error = msg
 				end
 			end
+		end
+
+		if result.spawn_error or result.timed_out or data == nil then
+			local stderr = safe_str(result.stderr, 300)
+			local p: { kind: string, text: string, detail: string? }
+			if rate_limited or is_rate_limit_text(stderr) then
+				p = {
+					kind = "rate_limit",
+					text = "GitHub API rate limit reached.",
+					detail = safe_str(global_error or stderr, 300),
+				}
+			elseif result.status ~= 0 or result.spawn_error or result.timed_out then
+				p = classify_problem(result)
+			else
+				p = {
+					kind = "failed",
+					text = "gh printed something other than task data.",
+					detail = safe_str(global_error or (if parsed == nil then raw else stderr), 300),
+				}
+			end
+			for _, idx in chunk_indices do
+				fail_repo(idx, p)
+			end
+			return
+		end
+
+		for i, idx in chunk_indices do
+			local alias = "r" .. tostring(i - 1)
+			local node = data[alias]
+			local alias_err = by_alias[alias]
+			if type(node) == "table" then
+				local slot = slots[idx]
+				local prs = if type(node.pullRequests) == "table" and type(node.pullRequests.nodes) == "table" then node.pullRequests.nodes else {}
+				for _, n in prs do
+					if type(n) == "table" then
+						local row = graphql_row(n, "pr")
+						if not changes or string.upper(tostring(row.reviewDecision or "")) == "CHANGES_REQUESTED" then
+							table.insert(slot.items, gh.normalize_row(chunk_repos[i], row, "pr"))
+						end
+					end
+				end
+				if issue_states then
+					local issues = if type(node.issues) == "table" and type(node.issues.nodes) == "table" then node.issues.nodes else {}
+					for _, n in issues do
+						if type(n) == "table" then
+							table.insert(slot.items, gh.normalize_row(chunk_repos[i], graphql_row(n, "issue"), "issue"))
+						end
+					end
+				end
+				if alias_err and alias_err.message ~= "" then
+					table.insert(slot.errors, safe_str(util.first_lines(alias_err.message, 1), 200))
+				end
+			else
+				local p: { kind: string, text: string, detail: string? }
+				if alias_err then
+					if alias_err.rate_limited then
+						p = { kind = "rate_limit", text = "GitHub API rate limit reached.", detail = safe_str(alias_err.message, 300) }
+					else
+						p = { kind = "failed", text = "Could not load this repository.", detail = safe_str(alias_err.message, 300) }
+					end
+				elseif rate_limited then
+					p = { kind = "rate_limit", text = "GitHub API rate limit reached.", detail = safe_str(global_error or "", 300) }
+				else
+					p = classify_problem(result)
+					if p.kind == "failed" and result.status == 0 then
+						p = { kind = "failed", text = "GitHub returned no data for this repository.", detail = safe_str(global_error or "", 300) }
+					end
+				end
+				fail_repo(idx, p)
+			end
+		end
+	end
+
+	local chunks: { any } = {}
+	for start = 1, #valid_entries, LIST_CHUNK do
+		local chunk_indices: { number } = {}
+		local chunk_repos: { string } = {}
+		for i = start, math.min(start + LIST_CHUNK - 1, #valid_entries) do
+			local entry = valid_entries[i]
+			table.insert(chunk_indices, entry.index)
+			table.insert(chunk_repos, entry.repo)
+		end
+		local query = graphql_list_query(chunk_repos, pr_states, issue_states)
+		if query then
+			table.insert(chunks, { indices = chunk_indices, repos = chunk_repos, query = query })
+		else
+			for _, idx in chunk_indices do
+				fail_repo(idx, { kind = "failed", text = "Invalid repository query." })
+			end
+		end
+	end
+	pending = #chunks
+	if pending == 0 then
+		finish()
+		return
+	end
+	for _, chunk in chunks do
+		gh.run({ "api", "graphql", "-f", "query=" .. chunk.query }, nil, function(result: any)
+			process_chunk(chunk, result)
 			maybe_done()
 		end)
 	end
+end
 
-	for i, repo in repos do
-		if changes then
-			local args = {
-				"pr", "list", "--repo", repo,
-				"--search", "review:changes-requested",
-				"--state", "open",
-				"--limit", tostring(gh.LIMIT),
-				"--json", PR_FIELDS,
-			}
-			add_task(i, args, "pr")
-		else
-			local pr_args = {
-				"pr", "list", "--repo", repo,
-				"--state", state,
-				"--limit", tostring(gh.LIMIT),
-				"--json", PR_FIELDS,
-			}
-			local issue_args = {
-				"issue", "list", "--repo", repo,
-				"--state", state,
-				"--limit", tostring(gh.LIMIT),
-				"--json", ISSUE_FIELDS,
-			}
-			add_task(i, pr_args, "pr")
-			add_task(i, issue_args, "issue")
+-- Asks GitHub when the GraphQL rate limit window resets (unix seconds), via
+-- the uncounted REST rate_limit endpoint so backoff can wait for it.
+function gh.rate_limit_reset(cb: (number?) -> ()): ()
+	gh.run({ "api", "rate_limit" }, { timeout_ms = 10000 }, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil)
+			return
 		end
-	end
+		local ok, data = pcall(tern.json.decode, tostring(result.stdout or ""))
+		if not ok or type(data) ~= "table" or type(data.resources) ~= "table" then
+			cb(nil)
+			return
+		end
+		local resources = data.resources
+		local reset: number? = nil
+		for _, key in { "graphql", "core" } do
+			local res = resources[key]
+			if type(res) == "table" and type(res.reset) == "number" and res.reset == res.reset and res.reset ~= math.huge and res.reset ~= -math.huge and res.reset > 0 then
+				reset = res.reset
+				break
+			end
+		end
+		cb(reset)
+	end)
 end
 
 function gh.list_user_repos(limit: number?, cb: ({ { repo: string, private: boolean, updatedAt: string } }, string?) -> ()): ()
@@ -468,7 +732,7 @@ end
 local function action_result(cb: (string?) -> ()): (any) -> ()
 	return function(result: any)
 		if result.spawn_error then
-			cb(tostring(result.spawn_error))
+			cb(safe_str(result.spawn_error, 300))
 			return
 		end
 		if result.timed_out then

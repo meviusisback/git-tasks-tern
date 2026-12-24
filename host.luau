@@ -13,7 +13,18 @@ local diff = require("./lib/diff")
 
 type State = { [string]: any }
 
-local POLL_MS = 90 * 1000
+local POLL_MS = 5 * 60 * 1000
+local RATE_LIMIT_RETRY_MS = 15 * 60 * 1000
+local RATE_LIMIT_MIN_MS = 60 * 1000
+local RATE_LIMIT_MAX_MS = 60 * 60 * 1000
+local CACHE_FUTURE_SKEW_S = 5
+local ITEMS_CACHE_KEY = "itemsCache"
+local ITEMS_CACHE_MAX = util.ITEMS_CACHE_MAX
+local ITEMS_CACHE_FRESH_S = util.ITEMS_CACHE_FRESH_S
+local ITEMS_CACHE_BUCKET: { [string]: boolean } = {}
+for _, b in util.ITEMS_CACHE_BUCKETS do
+	ITEMS_CACHE_BUCKET[b] = true
+end
 local DIFF_KV_TREE = "diffFileTree"
 local DIFF_KV_MODE = "diffMode"
 
@@ -258,6 +269,7 @@ local function update_field_after_change(state: State, field: string)
 		end
 	elseif field == "settingsRepos" or field == "settingsRoots" or field == "settingsAgent" then
 		state.settingsSaved = false
+		state.settingsDirty = true
 	elseif field == "setupBranch" or field == "setupSkill" or field == "setupTarget" then
 		state.setupError = nil
 	elseif field == "newWorktreeNote" then
@@ -462,6 +474,337 @@ local function sync_attached_meta(state: State, path: string, meta: any)
 	end
 end
 
+-- ---------------------------------------------------------------------------
+-- Bounded, sanitized per-view-bucket item cache
+-- ---------------------------------------------------------------------------
+
+local function current_bucket(state: State): string
+	return util.view_bucket(state.filter)
+end
+
+local ALLOWED_ITEM_STATES: { [string]: boolean } = { OPEN = true, CLOSED = true, MERGED = true }
+
+local function allowed_repo_set(repos: any): { [string]: boolean }
+	local set: { [string]: boolean } = {}
+	if type(repos) == "table" then
+		for _, r in repos do
+			if util.repo_ok(r) then
+				set[r] = true
+			end
+		end
+	end
+	return set
+end
+
+local function repo_is_allowed(allowed: any, repo: any): boolean
+	return type(allowed) == "table" and type(repo) == "string" and allowed[repo] == true
+end
+
+local function bounded_array_len(value: any, max: number): number?
+	if type(value) ~= "table" then
+		return nil
+	end
+	local count = 0
+	for k in pairs(value) do
+		if type(k) ~= "number" or k ~= math.floor(k) or k < 1 or k > max then
+			return nil
+		end
+		count += 1
+	end
+	if count > 0 then
+		for i = 1, count do
+			if value[i] == nil then
+				return nil
+			end
+		end
+	end
+	return count
+end
+
+local function under_byte_cap(value: any, max_codepoints: number): boolean
+	return type(value) ~= "string" or #value <= max_codepoints * 4
+end
+
+local function cache_entry_fresh(entry: any, now: number?): boolean
+	if type(entry) ~= "table" or type(entry.savedAt) ~= "number" then
+		return false
+	end
+	local age = (now or os.time()) - entry.savedAt
+	return age >= 0 and age < ITEMS_CACHE_FRESH_S
+end
+
+local function sanitize_cached_item(raw: any, bucket: string, allowed_repos: any): any?
+	if not ITEMS_CACHE_BUCKET[bucket] or type(raw) ~= "table" then
+		return nil
+	end
+	if bucket == "worktree" then
+		if raw.kind ~= "worktree" then
+			return nil
+		end
+		local path = raw.path
+		if type(path) ~= "string" or not worktree.meta_key_ok(path) then
+			return nil
+		end
+		if type(raw.branch) ~= "string" or #raw.branch > 800 then
+			return nil
+		end
+		local branch = util.safe_text(raw.branch, 200)
+		if branch == "" then
+			return nil
+		end
+		if raw.title ~= nil and (type(raw.title) ~= "string" or #raw.title > 1200) then
+			return nil
+		end
+		if raw.headRefName ~= nil and (type(raw.headRefName) ~= "string" or #raw.headRefName > 800) then
+			return nil
+		end
+		if raw.baseRefName ~= nil and (type(raw.baseRefName) ~= "string" or #raw.baseRefName > 800) then
+			return nil
+		end
+		if type(raw.meta) ~= "table" then
+			return nil
+		end
+		if not under_byte_cap(raw.meta.repo, 200)
+			or not under_byte_cap(raw.meta.repoRoot, 1000)
+			or not under_byte_cap(raw.meta.displayName, 80)
+			or not under_byte_cap(raw.meta.prUrl, 500) then
+			return nil
+		end
+		local meta = worktree.normalize_meta(raw.meta)
+		if not meta then
+			return nil
+		end
+		-- Worktree repo identity comes solely from validated metadata, never raw.repo.
+		local repo = meta.repo
+		if not repo_is_allowed(allowed_repos, repo) then
+			return nil
+		end
+		local title = if type(raw.title) == "string" then util.safe_text(raw.title, 300) else ""
+		local item: any = {
+			kind = "worktree",
+			repo = repo,
+			repoRoot = meta.repoRoot,
+			number = 0,
+			title = if title ~= "" then title else branch,
+			branch = branch,
+			path = path,
+			state = "OPEN",
+			isDraft = false,
+			author = "",
+			createdAt = "",
+			updatedAt = "",
+			labels = {},
+			url = "",
+			reviewDecision = "",
+			statusCheckRollup = {},
+			checks = {},
+			headRefName = if type(raw.headRefName) == "string" then util.safe_text(raw.headRefName, 200) else "",
+			baseRefName = if type(raw.baseRefName) == "string" then util.safe_text(raw.baseRefName, 200) else "",
+			isCrossRepository = false,
+		}
+		attach_meta_to_item(item, meta)
+		return item
+	end
+	local kind = raw.kind
+	if kind ~= "pr" and kind ~= "issue" then
+		return nil
+	end
+	if type(raw.repo) ~= "string" or #raw.repo > 800 or not util.repo_ok(raw.repo) or not repo_is_allowed(allowed_repos, raw.repo) then
+		return nil
+	end
+	local number = raw.number
+	if type(number) ~= "number" or number ~= math.floor(number) or number <= 0 or number > 1000000000 then
+		return nil
+	end
+	if type(raw.state) ~= "string" or #raw.state > 80 or not ALLOWED_ITEM_STATES[string.upper(raw.state)] then
+		return nil
+	end
+	if type(raw.title) ~= "string" or #raw.title > 1200 or type(raw.author) ~= "string" or #raw.author > 400 then
+		return nil
+	end
+	if type(raw.url) ~= "string" or #raw.url > 2000 then
+		return nil
+	end
+	if type(raw.createdAt) ~= "string" or #raw.createdAt > 160 or type(raw.updatedAt) ~= "string" or #raw.updatedAt > 160 then
+		return nil
+	end
+	if raw.reviewDecision ~= nil and (type(raw.reviewDecision) ~= "string" or #raw.reviewDecision > 160) then
+		return nil
+	end
+	if raw.headRefName ~= nil and (type(raw.headRefName) ~= "string" or #raw.headRefName > 800) then
+		return nil
+	end
+	if raw.baseRefName ~= nil and (type(raw.baseRefName) ~= "string" or #raw.baseRefName > 800) then
+		return nil
+	end
+	if raw.isDraft ~= nil and type(raw.isDraft) ~= "boolean" then
+		return nil
+	end
+	if raw.isCrossRepository ~= nil and type(raw.isCrossRepository) ~= "boolean" then
+		return nil
+	end
+	local label_count = bounded_array_len(raw.labels, 50)
+	if not label_count then
+		return nil
+	end
+	for i = 1, label_count do
+		local l = raw.labels[i]
+		if type(l) ~= "string" or #l > 400 then
+			return nil
+		end
+	end
+	local raw_checks = if raw.statusCheckRollup ~= nil then raw.statusCheckRollup else raw.checks
+	local check_count = bounded_array_len(raw_checks, 100)
+	if not check_count then
+		return nil
+	end
+	for i = 1, check_count do
+		local c = raw_checks[i]
+		if type(c) ~= "table" then
+			return nil
+		end
+		if c.name ~= nil and (type(c.name) ~= "string" or #c.name > 400) then
+			return nil
+		end
+		if c.conclusion ~= nil and (type(c.conclusion) ~= "string" or #c.conclusion > 160) then
+			return nil
+		end
+		if c.status ~= nil and (type(c.status) ~= "string" or #c.status > 160) then
+			return nil
+		end
+	end
+	return gh.normalize_row(raw.repo, raw, kind)
+end
+
+local function sanitize_cache_entry(raw: any, bucket: string, repos_key: string, allowed_repos: any, now: number?): any?
+	if not ITEMS_CACHE_BUCKET[bucket] or type(raw) ~= "table" then
+		return nil
+	end
+	if raw.reposKey ~= repos_key then
+		return nil
+	end
+	local saved_at = raw.savedAt
+	local current = now or os.time()
+	if type(saved_at) ~= "number" or saved_at ~= saved_at or saved_at == math.huge or saved_at == -math.huge
+		or saved_at < 0 or saved_at > current + CACHE_FUTURE_SKEW_S then
+		return nil
+	end
+	local raw_items = raw.items
+	local n = bounded_array_len(raw_items, ITEMS_CACHE_MAX)
+	if not n then
+		return nil
+	end
+	local items: { any } = {}
+	local seen: { [string]: boolean } = {}
+	for i = 1, n do
+		local clean = sanitize_cached_item(raw_items[i], bucket, allowed_repos)
+		if not clean then
+			return nil
+		end
+		local key = if clean.kind == "worktree"
+			then "worktree:" .. clean.repo .. ":" .. tostring(clean.path)
+			else tostring(clean.kind) .. ":" .. clean.repo .. ":" .. tostring(clean.number)
+		if not seen[key] then
+			seen[key] = true
+			table.insert(items, clean)
+		end
+	end
+	return { savedAt = saved_at, reposKey = raw.reposKey, items = items }
+end
+
+local function load_items_cache(repos_key: string, allowed_repos: any): { [string]: any }
+	local map: { [string]: any } = {}
+	local ok, raw = pcall(function()
+		return tern.kv.get(ITEMS_CACHE_KEY)
+	end)
+	if not ok or type(raw) ~= "table" then
+		return map
+	end
+	local now = os.time()
+	for _, bucket in util.ITEMS_CACHE_BUCKETS do
+		local entry = raw[bucket]
+		if entry ~= nil then
+			local clean = sanitize_cache_entry(entry, bucket, repos_key, allowed_repos, now)
+			if clean then
+				map[bucket] = clean
+			end
+		end
+	end
+	return map
+end
+
+local function find_cached_bucket(state: State, bucket: string): any?
+	if not ITEMS_CACHE_BUCKET[bucket] then
+		return nil
+	end
+	if type(state.itemsCache) ~= "table" then
+		return nil
+	end
+	local entry = state.itemsCache[bucket]
+	if type(entry) ~= "table" then
+		return nil
+	end
+	if entry.reposKey ~= util.repos_signature(state.repos) then
+		return nil
+	end
+	local saved = entry.savedAt
+	local now = os.time()
+	if type(saved) ~= "number" or saved ~= saved or saved == math.huge or saved == -math.huge
+		or saved < 0 or saved > now + CACHE_FUTURE_SKEW_S then
+		return nil
+	end
+	if type(entry.items) ~= "table" then
+		return nil
+	end
+	local allowed = allowed_repo_set(state.repos)
+	for _, it in entry.items do
+		if type(it) ~= "table" or not repo_is_allowed(allowed, it.repo) then
+			return nil
+		end
+	end
+	return entry
+end
+
+local function persist_bucket(state: State, bucket: string, items: any, saved_at: number?)
+	if not ITEMS_CACHE_BUCKET[bucket] then
+		return
+	end
+	local allowed = allowed_repo_set(state.repos)
+	local clean_items: { any } = {}
+	local limit = math.min(#(items or {}), ITEMS_CACHE_MAX)
+	for i = 1, limit do
+		local clean = sanitize_cached_item(items[i], bucket, allowed)
+		if clean then
+			table.insert(clean_items, clean)
+		end
+	end
+	local sig = util.repos_signature(state.repos)
+	local entry = { savedAt = saved_at or os.time(), reposKey = sig, items = clean_items }
+	local map: { [string]: any } = {}
+	if type(state.itemsCache) == "table" then
+		for _, b in util.ITEMS_CACHE_BUCKETS do
+			local e = state.itemsCache[b]
+			if type(e) == "table" and e.reposKey == sig and type(e.savedAt) == "number" and type(e.items) == "table" then
+				map[b] = e
+			end
+		end
+	end
+	map[bucket] = entry
+	state.itemsCache = map
+	tern.kv.set(ITEMS_CACHE_KEY, map)
+end
+
+local function rate_limit_delay(reset: number?): number
+	local delay = RATE_LIMIT_RETRY_MS
+	if type(reset) == "number" and reset == reset and reset ~= math.huge and reset ~= -math.huge then
+		local wait_s = reset - os.time()
+		if wait_s > 0 then
+			delay = math.clamp((wait_s + 5) * 1000, RATE_LIMIT_MIN_MS, RATE_LIMIT_MAX_MS)
+		end
+	end
+	return delay
+end
+
 local refresh_worktree_meta_batch: (State, any) -> ()
 local refresh_worktree_meta_single: (State, string, any) -> ()
 
@@ -543,11 +886,17 @@ function refresh_worktree_meta_single(state: State, path: string, opts: any)
 	end)
 end
 
+local arm_poll: (State, number) -> ()
+
 -- Starts or refreshes the list for the current filter.
 local function refresh_list(state: State, silent: boolean)
 	local cx = state.cx
 	state.listGen += 1
 	local gen = state.listGen
+	if state.timer then
+		state.timer:cancel()
+		state.timer = nil
+	end
 	if not silent then
 		state.err = nil
 	end
@@ -560,35 +909,63 @@ local function refresh_list(state: State, silent: boolean)
 			if not alive(state) or state.listGen ~= gen then
 				return
 			end
+			local warning_list = warnings or {}
+			if #warning_list > 0 then
+				state.itemsLoading = false
+				state.itemsError = { kind = "failed", text = "Could not refresh all worktrees.", detail = warning_list[1] }
+				state.itemsWarnings = warning_list
+				publish_widget(state)
+				cx:render()
+				arm_poll(state, POLL_MS)
+				return
+			end
 			adopt_worktree_items(items)
 			state.itemsLoading = false
-			state.items = items
+			local bucket = "worktree"
+			local had_cache = find_cached_bucket(state, bucket) ~= nil
+			local had_error = state.itemsError ~= nil
+			local changed = not had_cache or not util.items_equal(state.items, items)
 			state.itemsWarnings = warnings
 			state.itemsError = nil
 			state.fetchedAt = os.time()
-			sync_selection(state)
-			publish_widget(state)
-			cx:render()
+			if changed then
+				state.items = items
+				persist_bucket(state, bucket, items)
+			end
+			if changed or had_error then
+				sync_selection(state)
+				publish_widget(state)
+				cx:render()
+			end
+			arm_poll(state, POLL_MS)
 			refresh_worktree_meta_batch(state, { check_pr = true })
 		end)
-		if cx then
+		if cx and not silent then
 			cx:render()
 		end
 		return
 	end
 	if #state.repos == 0 then
+		local bucket = current_bucket(state)
+		local had_cache = find_cached_bucket(state, bucket) ~= nil
+		local changed = not had_cache or #(state.items or {}) > 0
 		state.items = {}
 		state.itemsLoading = false
 		state.itemsError = nil
 		state.itemsWarnings = {}
 		state.fetchedAt = os.time()
+		if changed then
+			persist_bucket(state, bucket, {})
+		end
 		sync_selection(state)
 		publish_widget(state)
-		if cx then
+		if cx and (changed or not silent) then
 			cx:render()
 		end
+		arm_poll(state, POLL_MS)
 		return
 	end
+	local bucket = current_bucket(state)
 	state.itemsLoading = true
 	if not silent then
 		state.itemsError = nil
@@ -603,40 +980,191 @@ local function refresh_list(state: State, silent: boolean)
 			if #(state.items or {}) == 0 then
 				state.itemsWarnings = warnings
 			end
-		else
+			sync_selection(state)
+			publish_widget(state)
+			cx:render()
+			if fatal.kind == "rate_limit" then
+				gh.rate_limit_reset(function(reset: number?)
+					if not alive(state) or state.listGen ~= gen then
+						return
+					end
+					arm_poll(state, rate_limit_delay(reset))
+				end)
+			else
+				arm_poll(state, POLL_MS)
+			end
+			return
+		end
+		local warning_list = warnings or {}
+		if #warning_list > 0 then
+			state.itemsError = { kind = "failed", text = "Could not load every repository.", detail = warning_list[1] }
+			state.itemsWarnings = warning_list
+			sync_selection(state)
+			publish_widget(state)
+			cx:render()
+			arm_poll(state, POLL_MS)
+			return
+		end
+		local had_cache = find_cached_bucket(state, bucket) ~= nil
+		local had_error = state.itemsError ~= nil
+		local changed = not had_cache or not util.items_equal(state.items, items)
+		state.itemsError = nil
+		state.itemsWarnings = warnings
+		state.fetchedAt = os.time()
+		if changed then
 			state.items = items
-			state.itemsError = nil
-			state.itemsWarnings = warnings
-			state.fetchedAt = os.time()
+			persist_bucket(state, bucket, items)
 		end
-		sync_selection(state)
-		publish_widget(state)
-		cx:render()
-		if not fatal then
-			refresh_worktree_meta_batch(state, { pr_items = items, check_pr = false })
+		if changed or had_error then
+			sync_selection(state)
+			publish_widget(state)
+			cx:render()
 		end
+		arm_poll(state, POLL_MS)
+		refresh_worktree_meta_batch(state, { pr_items = items, check_pr = false })
 	end)
-	if cx then
+	if cx and not silent then
 		cx:render()
 	end
 end
 
-local function schedule_poll(state: State)
+arm_poll = function(state: State, delay_ms: number)
 	if state.timer then
+		state.timer:cancel()
+		state.timer = nil
+	end
+	if state.retired then
 		return
 	end
-	state.timer = tern.timer(POLL_MS, function()
+	local ms = delay_ms
+	if type(ms) ~= "number" or ms ~= ms or ms < 0 or ms == math.huge then
+		ms = POLL_MS
+	end
+	state.timer = tern.timer(ms, function()
+		state.timer = nil
 		if not alive(state) then
 			return
 		end
-		state.timer = nil
-		if state.mode == "list" and not state.itemsLoading then
-			refresh_list(state, true)
-			refresh_worktree_meta_batch(state, { check_pr = true })
-		elseif state.mode == "detail" then
-			refresh_worktree_meta_batch(state, { check_pr = true })
+		if state.mode == "list" then
+			if not state.itemsLoading then
+				-- Completion of refresh_list arms the next poll.
+				refresh_list(state, true)
+			end
+		else
+			-- Do not poll every worktree while a detail/setup screen is open.
+			arm_poll(state, POLL_MS)
 		end
-		schedule_poll(state)
+	end)
+end
+
+-- Restores the target view bucket from cache immediately, then silently
+-- refreshes only when that bucket is missing or stale.
+local function switch_filter_bucket(state: State, cx: BlockCx?)
+	local bucket = current_bucket(state)
+	state.listGen += 1
+	state.itemsLoading = false
+	if state.timer then
+		state.timer:cancel()
+		state.timer = nil
+	end
+	local cached = find_cached_bucket(state, bucket)
+	local now = os.time()
+	if cached then
+		state.items = table.clone(cached.items)
+		state.fetchedAt = cached.savedAt
+	else
+		state.items = {}
+		state.fetchedAt = nil
+	end
+	state.itemsError = nil
+	state.itemsWarnings = {}
+	sync_selection(state)
+	publish_widget(state)
+	local target = cx or state.cx
+	if target then
+		target:render()
+	end
+	local fresh = cache_entry_fresh(cached, now)
+	if not fresh then
+		refresh_list(state, true)
+	else
+		arm_poll(state, POLL_MS)
+	end
+end
+
+-- Refreshes only the repository of the item affected by a detail action and
+-- merges the returned slice into the current list and cache.
+local function refresh_item_repo(state: State, item: any)
+	if not item or not util.repo_ok(item.repo) then
+		return
+	end
+	local bucket = current_bucket(state)
+	if bucket == "worktree" then
+		return
+	end
+	local repo = item.repo
+	local in_config = false
+	for _, r in state.repos do
+		if r == repo then
+			in_config = true
+			break
+		end
+	end
+	if not in_config then
+		return
+	end
+	local list_state = state.filter.state
+	local repos_key = util.repos_signature(state.repos)
+	local gen = state.listGen
+	local repo_gens = state.repoRefreshGen
+	if type(repo_gens) ~= "table" then
+		repo_gens = {}
+		state.repoRefreshGen = repo_gens
+	end
+	local repo_gen = (tonumber(repo_gens[repo]) or 0) + 1
+	repo_gens[repo] = repo_gen
+	gh.list_items({ repo }, list_state, function(items: { any }, warnings: { string }, fatal: any)
+		if not alive(state) then
+			return
+		end
+		if state.listGen ~= gen or current_bucket(state) ~= bucket or repo_gens[repo] ~= repo_gen then
+			return
+		end
+		if util.repos_signature(state.repos) ~= repos_key then
+			return
+		end
+		if fatal then
+			if #(state.items or {}) == 0 then
+				state.itemsError = fatal
+				state.cx:render()
+			end
+			return
+		end
+		local warning_list = warnings or {}
+		if #warning_list > 0 then
+			state.itemsError = { kind = "failed", text = "Could not refresh repository.", detail = warning_list[1] }
+			state.cx:render()
+			return
+		end
+		local merged: { any } = {}
+		for _, it in (state.items or {}) do
+			if it.repo ~= repo then
+				table.insert(merged, it)
+			end
+		end
+		for _, it in (items or {}) do
+			table.insert(merged, it)
+		end
+		local changed = not util.items_equal(state.items, merged)
+		state.itemsError = nil
+		state.items = merged
+		persist_bucket(state, bucket, merged)
+		state.fetchedAt = os.time()
+		if changed then
+			sync_selection(state)
+			publish_widget(state)
+			state.cx:render()
+		end
 	end)
 end
 
@@ -2584,6 +3112,8 @@ local function open_settings(state: State)
 	state.agentCommand = util.trim(tern.kv.get("agentCommand"))
 	state.settingsAgentText = state.agentCommand
 	state.settingsSaved = false
+	state.settingsDirty = false
+	state.pickerDirty = false
 	state.err = nil
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
@@ -2592,6 +3122,8 @@ end
 
 local function save_settings(state: State)
 	local cx = state.cx
+	local old_repos_key = util.repos_signature(state.repos)
+	local old_roots = table.concat(state.cloneRoots, "\n")
 	local repos = util.parse_repo_list(state.settingsReposText)
 	local roots = util.parse_clone_roots(state.settingsRootsText)
 	local agentCommand = util.trim(state.settingsAgentText)
@@ -2603,10 +3135,26 @@ local function save_settings(state: State)
 	state.settingsRootsText = table.concat(roots, "\n")
 	state.settingsAgentText = agentCommand
 	state.settingsSaved = true
+	state.settingsDirty = false
+	state.pickerDirty = false
 	state.err = nil
 	state.selectedKey = nil
 	state.repoFilter = {}
+	local new_repos_key = util.repos_signature(state.repos)
+	if new_repos_key ~= old_repos_key then
+		state.itemsCache = load_items_cache(new_repos_key, allowed_repo_set(state.repos))
+		state.items = {}
+		state.fetchedAt = nil
+	elseif table.concat(state.cloneRoots, "\n") ~= old_roots then
+		if type(state.itemsCache) == "table" then
+			state.itemsCache["worktree"] = nil
+			tern.kv.set(ITEMS_CACHE_KEY, state.itemsCache)
+		end
+	end
 	cx:toast("success", "Settings saved")
+	cx:render()
+	-- Save refreshes the list once; returning to the list through Back must not
+	-- trigger a second redundant refresh.
 	refresh_list(state, true)
 end
 
@@ -2614,6 +3162,7 @@ local function open_picker(state: State)
 	local cx = state.cx
 	state.pickerReturn = if state.mode == "settings" then "settings" else "list"
 	state.mode = "picker"
+	state.pickerDirty = false
 	state.pickerQuery = ""
 	state.pickerError = nil
 	state.pickerRepos = nil
@@ -2643,15 +3192,22 @@ end
 
 local function picker_back(state: State)
 	local cx = state.cx
+	local dirty = state.pickerDirty == true
+	state.pickerDirty = false
 	state.pickerGen += 1
 	state.pickerLoading = false
 	state.mode = state.pickerReturn or "list"
 	state.focus = nil
 	if state.mode == "settings" then
 		state.settingsReposText = table.concat(state.repos, "\n")
+		if dirty then
+			state.settingsDirty = true
+		end
 	else
 		state.selectedKey = nil
-		refresh_list(state, true)
+		if dirty then
+			refresh_list(state, true)
+		end
 	end
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
@@ -2674,6 +3230,7 @@ local function toggle_repo(state: State, repo: string)
 		end
 		table.insert(state.repos, repo)
 	end
+	state.pickerDirty = true
 	persist_repos(state)
 	state.settingsReposText = table.concat(state.repos, "\n")
 end
@@ -2706,7 +3263,7 @@ local function submit_comment(state: State)
 			cx:frame({ { "focus", tern.json.null } })
 			cx:toast("success", "Comment posted")
 			fetch_detail(state, item)
-			refresh_list(state, true)
+			refresh_item_repo(state, item)
 		end
 		cx:render()
 	end)
@@ -2906,7 +3463,7 @@ local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 		state.filter.state = cycle(list, state.filter.state)
 		persist_filter(state)
 		state.selectedKey = nil
-		refresh_list(state, false)
+		switch_filter_bucket(state, cx)
 		return true
 	elseif k == "t" then
 		local list = { "all", "pr", "issue", "worktree" }
@@ -2915,9 +3472,10 @@ local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 		persist_filter(state)
 		state.selectedKey = nil
 		if state.filter.kind == "worktree" or previous == "worktree" then
-			refresh_list(state, false)
+			switch_filter_bucket(state, cx)
 		else
 			sync_selection(state)
+			cx:render()
 		end
 		return true
 	elseif k == "o" then
@@ -2987,6 +3545,20 @@ local function handle_detail_key(state: State, key: Key, cx: BlockCx): boolean
 	return false
 end
 
+local function leave_settings(state: State, cx: BlockCx)
+	state.mode = "list"
+	state.focus = nil
+	state.selectedKey = nil
+	state.err = nil
+	local dirty = state.settingsDirty == true
+	state.settingsDirty = false
+	cx:frame({ { "focus", tern.json.null } })
+	if dirty then
+		refresh_list(state, true)
+	end
+	cx:render()
+end
+
 local function handle_settings_key(state: State, key: Key, cx: BlockCx): boolean
 	local k = key.name
 	if (key.ctrl or key.meta) and k == "s" then
@@ -2994,10 +3566,7 @@ local function handle_settings_key(state: State, key: Key, cx: BlockCx): boolean
 		return true
 	end
 	if k == "escape" then
-		state.mode = "list"
-		state.focus = nil
-		state.selectedKey = nil
-		refresh_list(state, true)
+		leave_settings(state, cx)
 		return true
 	elseif k == "tab" or k == "e" then
 		focus_field(state, cx, "settingsRepos")
@@ -3243,7 +3812,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				state.err = nil
 				cx:toast("success", "Approved " .. util.item_ref(item))
 				fetch_detail(state, item)
-				refresh_list(state, true)
+				refresh_item_repo(state, item)
 			end
 			cx:render()
 		end)
@@ -3266,7 +3835,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				state.err = nil
 				cx:toast("success", (if reopen then "Reopened " else "Closed ") .. util.item_ref(item))
 				fetch_detail(state, item)
-				refresh_list(state, true)
+				refresh_item_repo(state, item)
 			end
 			cx:render()
 		end)
@@ -3296,7 +3865,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				state.err = nil
 				cx:toast("success", "Merged " .. util.item_ref(item) .. " (" .. method .. ")")
 				fetch_detail(state, item)
-				refresh_list(state, true)
+				refresh_item_repo(state, item)
 			end
 			cx:render()
 		end)
@@ -3383,24 +3952,22 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				end
 				cx:toast("success", if pr_url then "PR created: " .. pr_url else "Checkout updated.")
 				load_checkout(state, item, path, gen)
-				refresh_list(state, true)
+				refresh_item_repo(state, item)
 			end
 			cx:render()
 		end)
 	elseif act == "settings.back" then
-		state.mode = "list"
-		state.focus = nil
-		state.selectedKey = nil
-		state.err = nil
-		refresh_list(state, true)
+		leave_settings(state, cx)
 	elseif act == "settings.save" then
 		save_settings(state)
 	elseif act == "settings.resetRoots" then
 		state.settingsRootsText = table.concat(util.DEFAULT_CLONE_ROOTS, "\n")
 		state.settingsSaved = false
+		state.settingsDirty = true
 	elseif act == "settings.clearRepos" then
 		state.settingsReposText = ""
 		state.settingsSaved = false
+		state.settingsDirty = true
 	elseif act == "settings.pickRepos" then
 		open_picker(state)
 	elseif act == "picker.back" then
@@ -3505,7 +4072,7 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 			state.filter.state = util.parse_filter_state(ev.value)
 			persist_filter(state)
 			state.selectedKey = nil
-			refresh_list(state, false)
+			switch_filter_bucket(state, cx)
 		end
 		return
 	end
@@ -3516,7 +4083,7 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 			persist_filter(state)
 			state.selectedKey = nil
 			if ev.value == "worktree" or previous == "worktree" then
-				refresh_list(state, false)
+				switch_filter_bucket(state, cx)
 			else
 				sync_selection(state)
 				cx:render()
@@ -3700,6 +4267,10 @@ local def: BlockDef<State> = {
 			settingsRootsText = "",
 			settingsAgentText = "",
 			settingsSaved = false,
+			settingsDirty = false,
+			pickerDirty = false,
+			itemsCache = {},
+			repoRefreshGen = {},
 			pickerRepos = nil,
 			pickerLoading = false,
 			pickerError = nil,
@@ -3727,9 +4298,25 @@ local def: BlockDef<State> = {
 		state.diffReturnMode = "list"
 		init_diff_fields(state)
 		running[cx.pane] = state
+		local allowed_repos = allowed_repo_set(state.repos)
+		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
+		local bucket = current_bucket(state)
+		local cached = find_cached_bucket(state, bucket)
+		if cached then
+			state.items = table.clone(cached.items)
+			state.fetchedAt = cached.savedAt
+		end
+		sync_selection(state)
+		if cached then
+			publish_widget(state)
+		end
 		cx:render()
-		refresh_list(state, false)
-		schedule_poll(state)
+		local fresh = cache_entry_fresh(cached)
+		if fresh then
+			arm_poll(state, POLL_MS)
+		else
+			refresh_list(state, true)
+		end
 		return state
 	end,
 
