@@ -311,144 +311,161 @@ local function shrink_text(spans: { any }): Node
 	return n
 end
 
--- Chat-style GUI rendering of one item: a card with badges, author avatar,
--- and a stable motionKey so the feed glides when filters change.
+-- GUI rendering of one item: a state badge in the card head, a clean
+-- author/repository identity row, and state/label details on their own row.
+-- motionKey keeps the feed's layout transition stable when filters change.
 local function gui_card(item: any, selected: boolean, cols: number): Node
 	local token = util.item_token(item)
 	local is_pr = item.kind == "pr"
 	local is_wt = item.kind == "worktree"
 	local full_title = if is_wt then worktree_name(item) else (if worktree.safe_text(item.title, 300) ~= "" then worktree.safe_text(item.title, 300) else "(untitled)")
-	-- The card head is one unwrapped line: fit it to the pane so the text
-	-- ends in an ellipsis instead of being clipped by the card edge.
-	local title = fit_text(full_title, math.max(12, cols - 8))
+	local author = worktree.safe_text(tostring(item.author or ""), 100)
+	local age = util.fmt_age(item.updatedAt)
 
-	-- Chips are packed greedily into as few rows as the pane allows, so a
-	-- wide card reads as one line and pills only move down when space runs out.
-	local entries: { { node: Node, width: number } } = {}
-	local function chip(node: Node, width: number)
-		table.insert(entries, { node = node, width = width })
-	end
-	local function chip_badge(label: string, tone: string?)
-		-- Pill padding and border cost roughly three cells.
-		chip(ui.badge(label, tone), (utf8.len(label) or #label) + 3)
-	end
+	local state_label = ""
+	local state_tone: string? = nil
 	if is_wt then
-		chip_badge("worktree", "info")
-		local branch = worktree.safe_text(item.branch, 200)
-		if branch ~= "" and branch ~= worktree_name(item) then
-			chip_badge(branch, "neutral")
-		end
-		local pr_badge, pr_tone = worktree_pr_badge(item)
-		if pr_badge then
-			chip_badge(pr_badge, pr_tone)
-		else
-			chip_badge("open", "success")
+		local pr_label, pr_tone = worktree_pr_badge(item)
+		if pr_label then
+			state_label, state_tone = pr_label, pr_tone
 		end
 	else
-		local ref = util.item_ref(item)
-		if cols < 46 then
-			local slash = string.find(ref, "/", 1, true)
-			if slash then
-				ref = string.sub(ref, slash + 1)
-			end
-		end
-		chip_badge(ref)
 		local st = util.state_text(item)
-		local st_tone = if item.isDraft then "muted" elseif st == "open" then "accent" elseif st == "merged" then "info" else "muted"
-		chip_badge(st, st_tone)
+		if st ~= "" then
+			state_label = string.upper(string.sub(st, 1, 1)) .. string.sub(st, 2)
+			state_tone = if item.isDraft then "muted" elseif st == "open" then "accent" elseif st == "merged" then "info" else "muted"
+		end
+	end
+	local title = fit_text(full_title, math.max(12, cols - 8 - (if state_label ~= "" then 4 else 0)))
+	local children: { Node } = {}
+
+	-- Identity row: author/avatar and age on the left, repository and number
+	-- on the right. Worktrees show their checkout path here instead.
+	local meta: { Node } = {}
+	if is_wt then
+		local path = worktree.safe_text(item.path, 500)
+		if path ~= "" then
+			table.insert(meta, ui.node("avatar", {
+				variant = "square",
+				icon = "folder",
+				seed = tostring(item.path or item.repo or "worktree"),
+				size = "sm",
+				title = path,
+			}))
+			table.insert(meta, shrink_text({ ui.span(path, "muted") }))
+		end
+	else
+		if author ~= "" then
+			table.insert(meta, ui.node("avatar", { text = author, seed = author, size = "sm", title = "@" .. author }))
+			table.insert(meta, shrink_text({ ui.span("@" .. author) }))
+		end
+	end
+	if age ~= "" then
+		table.insert(meta, ui.text({ ui.span(age, "muted") }))
+	end
+	local ref_node: Node? = nil
+	if not is_wt then
+		local repo = tostring(item.repo or "")
+		local number = tonumber(item.number)
+		local owner, name = string.match(repo, "^([^/]+)/(.+)$")
+		local shown = repo
+		-- Avoid repeating the owner when it is already beside the avatar, and
+		-- drop it on narrow panes so the identity row stays readable.
+		if owner and name and (cols < 56 or (author ~= "" and string.lower(owner) == string.lower(author))) then
+			shown = name
+		end
+		local spans: { any } = {}
+		if shown ~= "" then
+			table.insert(spans, ui.span(worktree.safe_text(shown, 120), "muted"))
+		end
+		if number and number > 0 then
+			if #spans > 0 then
+				table.insert(spans, "  ")
+			end
+			table.insert(spans, ui.span("#" .. tostring(number), "mono"))
+		end
+		if #spans > 0 then
+			ref_node = shrink_text(spans)
+		end
+	end
+	if ref_node then
+		if #meta > 0 then
+			table.insert(meta, ui.node("row", { key = "metaSpacer", grow = 1 }))
+		end
+		table.insert(meta, ref_node)
+	end
+	if #meta > 0 then
+		table.insert(children, ui.node("row", { key = "meta", gap = "sm", align = "center", wrap = true }, meta))
+	end
+
+	-- State details and labels occupy their own row; the identity line stays
+	-- uncluttered when none of them apply.
+	local badges: { Node } = {}
+	if is_wt then
+		local branch = worktree.safe_text(item.branch, 200)
+		if branch ~= "" and branch ~= worktree_name(item) then
+			table.insert(badges, ui.badge(branch, "neutral"))
+		end
+	else
 		local rl = util.review_label(item.reviewDecision)
 		if rl ~= "" then
 			local rl_tone = if rl == "approved" then "success" elseif rl == "changes requested" then "error" else "warning"
-			chip_badge(rl, rl_tone)
+			table.insert(badges, ui.badge(rl, rl_tone))
 		end
 		local cs = util.check_summary(item)
 		if cs.tone ~= "none" then
 			local ct = if cs.tone == "ok" then "success" elseif cs.tone == "fail" then "error" else "pending"
-			chip_badge(cs.label, ct)
+			table.insert(badges, ui.badge(cs.label, ct))
 		end
-	end
-	local author = tostring(item.author or "")
-	local age = util.fmt_age(item.updatedAt)
-	if author ~= "" then
-		local who = "@" .. author
-		if age ~= "" then
-			who = who .. " · " .. age
-		end
-		chip(ui.node("row", { key = "who", gap = "xs", align = "center" }, {
-			ui.node("avatar", { text = author, seed = author, size = "xs", title = "@" .. author }),
-			shrink_text({ ui.span(who, "muted") }),
-		}), 3 + 1 + (utf8.len(who) or #who))
-	elseif age ~= "" then
-		chip(shrink_text({ ui.span(age, "muted") }), utf8.len(age) or #age)
-	end
-	if is_wt then
-		local p = worktree.safe_text(item.path, 500)
-		if p ~= "" then
-			chip(shrink_text({ ui.span(p, "muted") }), utf8.len(p) or #p)
-		end
-	end
-	if type(item.labels) == "table" and #item.labels > 0 then
-		for i, lab in item.labels do
-			if i > 3 then
-				break
+		if type(item.labels) == "table" then
+			for i, lab in item.labels do
+				if i > 3 then
+					break
+				end
+				local safe_lab = worktree.safe_text(if type(lab) == "table" then (lab.name or "") else lab, 100)
+				if safe_lab ~= "" then
+					table.insert(badges, ui.badge(safe_lab, "neutral"))
+				end
 			end
-			local safe_lab = worktree.safe_text(if type(lab) == "table" then (lab.name or "") else lab, 100)
-			if safe_lab ~= "" then
-				chip_badge(safe_lab, "neutral")
+			if #item.labels > 3 then
+				table.insert(badges, ui.text({ ui.span("+" .. tostring(#item.labels - 3) .. " more", "muted") }))
 			end
 		end
-		if #item.labels > 3 then
-			local more = "+" .. tostring(#item.labels - 3)
-			chip(ui.text({ ui.span(more, "muted") }), #more)
-		end
+	end
+	if #badges > 0 then
+		table.insert(children, ui.node("row", { key = "badges", gap = "sm", align = "center", wrap = true }, badges))
 	end
 
-	local children: { Node } = {}
-	local budget = math.max(12, cols - 8)
-	local current: { Node } = {}
-	local used = 0
-	local function flush()
-		if #current == 0 then
-			return
-		end
-		table.insert(children, ui.node("row", { key = "chips" .. tostring(#children), gap = "xs", align = "center" }, current))
-		current = {}
-		used = 0
-	end
-	for _, e in entries do
-		local need = e.width + (if #current > 0 then 1 else 0)
-		if #current > 0 and used + need > budget then
-			flush()
-			need = e.width
-		end
-		table.insert(current, e.node)
-		used += need
-	end
-	flush()
 	if is_wt then
-		local wt_actions: { Node } = {
+		table.insert(children, ui.node("row", { key = "wtActions", gap = "sm", align = "center" }, {
 			button("View diff", "wt.diff:" .. token, { size = "sm", icon = "diff", keys = { "d" } }),
-		}
-		table.insert(children, with_key(ui.node("row", { gap = "xs", align = "center" }, wt_actions), "wtdiff"))
+		}))
 		local prompt = worktree_prompt(item)
 		if prompt then
-			local row_children: { Node } = {
+			table.insert(children, ui.node("col", { key = "wtPrompt", gap = "sm" }, {
 				ui.text({ ui.span(prompt.message, if prompt.highlight then "warning strong" else "info strong") }),
-				button("Clean up worktree", "wt.cleanup:" .. token, { size = "sm", variant = if prompt.highlight then "primary" else "default" }),
-				button("Keep", "wt.keep:" .. token, { size = "sm" }),
-			}
-			table.insert(children, with_key(ui.node("row", { gap = "xs", align = "center" }, row_children), "wtprompt"))
+				ui.node("row", { gap = "sm", align = "center", wrap = true }, {
+					button("Clean up worktree", "wt.cleanup:" .. token, { size = "sm", variant = if prompt.highlight then "primary" else "default" }),
+					button("Keep", "wt.keep:" .. token, { size = "sm" }),
+				}),
+			}))
 		end
 	end
 
-	local card = with_key(ui.card({ ui.span(title, "strong") }, children, {
+	local card_key = "i" .. token
+	local props: { [string]: any } = {
 		icon = if is_pr then "merge" elseif is_wt then "branch" else "inbox",
 		title = full_title,
-		tone = if selected then "accent" else nil,
+		selected = selected,
 		motionKey = token,
 		grow = 1,
 		actions = { click = "open:" .. token },
-	}), "i" .. token)
+	}
+	if state_label ~= "" then
+		table.insert(children, with_key(ui.badge(state_label, state_tone), "end"))
+		props["end"] = "main.feed.wrap" .. token .. "." .. card_key .. ".end"
+	end
+	local card = with_key(ui.card({ ui.span(title, "strong") }, children, props), card_key)
 	return ui.node("row", { key = "wrap" .. token, grow = 1 }, { card })
 end
 
@@ -497,7 +514,7 @@ local function gui_feed(state: any, cols: number): Node
 		key = "feed",
 		transition = "layout",
 		transitionMs = 280,
-		gap = "sm",
+		gap = "md",
 		align = "stretch",
 	}, cards)
 end
@@ -1756,7 +1773,7 @@ local function diff_tree_nodes(nodes: any): { any }
 	return out
 end
 
-local function diff_file_card(state: any, file: any, index: number, prefix: string, opts: any): Node
+local function diff_file_card(state: any, file: any, index: number): Node
 	local token = "f" .. tostring(index)
 	local card_key = "file" .. token
 	local path_text = worktree.safe_text(file.path, 500)
@@ -1772,14 +1789,6 @@ local function diff_file_card(state: any, file: any, index: number, prefix: stri
 	local adds = math.max(0, tonumber(file.adds) or 0)
 	local dels = math.max(0, tonumber(file.dels) or 0)
 	local body: { Node } = {}
-	local end_node = ui.text({
-		ui.span("+" .. tostring(adds), "ins"),
-		" ",
-		ui.span("-" .. tostring(dels), "del"),
-	})
-	end_node.p = end_node.p or {}
-	end_node.p.key = "end"
-	table.insert(body, end_node)
 
 	local patch_state = file.patch_state or "none"
 	if patch_state == "loaded" or patch_state == "loaded_truncated" then
@@ -1821,20 +1830,25 @@ local function diff_file_card(state: any, file: any, index: number, prefix: stri
 		}), "placeholder"))
 	else
 		table.insert(body, with_key(ui.col({
-			ui.text({ ui.span("Patch not loaded — expand the card or load it on demand.", "muted") }),
+			ui.text({ ui.span("Patch not loaded — load it on demand.", "muted") }),
 			diff_button("Load patch", "diff.load=" .. token, { size = "sm" }),
 		}), "placeholder"))
 	end
 
-	local end_id = prefix .. "." .. card_key .. ".end"
-	return ui.node("card", {
+	local head: { any } = {
+		ui.span(path_text, "strong"),
+		ui.span("  "),
+		ui.span(status_text, difflib.status_tone(file.status)),
+		ui.span("  "),
+		ui.span("+" .. tostring(adds), "ins"),
+		ui.span(" "),
+		ui.span("-" .. tostring(dels), "del"),
+	}
+	return ui.node("section", {
 		key = card_key,
 		collapsible = true,
 		collapsed = not expanded,
-		head = path_text,
-		meta = status_text,
-		["end"] = end_id,
-		inset = true,
+		head = head,
 		title = worktree.safe_text(file.path, 500),
 	}, body)
 end
@@ -1844,87 +1858,65 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 	local popped = o.popped == true
 	local visible = difflib.visible_files(state.diffFiles or {}, state.diffHideTests == true)
 	local totals = difflib.totals(visible)
-	local tree_open = state.diffTreeOpen ~= false
-	local display_name = worktree.safe_text(state.diffDisplayName, 80)
-	if display_name == "" then
-		display_name = "worktree"
-	end
-	local branch = worktree.safe_text(state.diffBranch, 200)
-
-	local top_row: { Node } = {}
-	if not popped then
-		table.insert(top_row, diff_button("Back", "diff.back", { size = "sm", icon = "arrow-left", keys = { "esc" } }))
-	end
-	local title_spans: { any } = {
-		ui.span(display_name, "strong"),
-	}
-	if branch ~= "" and branch ~= display_name then
-		table.insert(title_spans, ui.span("  " .. branch, "muted"))
-	end
-	table.insert(top_row, ui.text(title_spans))
-	table.insert(top_row, ui.node("row", { key = "space", grow = 1 }))
-	local aggregate: { any } = {
-		ui.span("+" .. tostring(totals.adds), "ins"),
-		" ",
-		ui.span("-" .. tostring(totals.dels), "del"),
-		"  ",
-		ui.span(tostring(totals.count) .. if totals.count == 1 then " file" else " files", "muted"),
-	}
-	table.insert(top_row, ui.text(aggregate))
-	table.insert(top_row, diff_button("Pop out", "diff.popout", {
-		size = "sm",
-		icon = "split",
-		disabled = if popped then "Already in a diff block" else false,
-		title = if popped then "Already in a diff block" else "Open a side-by-side diff block",
-	}))
-	table.insert(top_row, diff_button("", "diff.refresh", {
-		size = "sm",
-		icon = "repeat",
-		variant = "quiet",
-		title = "Refresh",
-		keys = { "r" },
-	}))
-
-	local controls: { Node } = {
-		ui.node("tabs", {
-			key = "diffScope",
-			variant = "segmented",
-			active = state.diffScope or "uncommitted",
-			items = {
-				{ id = "uncommitted", label = "Uncommitted" },
-				{ id = "branch", label = "Branch" },
-				{ id = "commits", label = "Commits" },
-			},
-		}),
-	}
-	local base_options: { any } = {
-		{ value = "", label = "Automatic merge-base" },
-	}
-	local base_seen: { [string]: boolean } = { [""] = true }
-	for _, ref in state.diffBaseOptions or {} do
-		if type(ref) == "string" and ref ~= "" and not base_seen[ref] then
-			base_seen[ref] = true
-			table.insert(base_options, { value = ref, label = worktree.safe_text(ref, 200) })
+	local tree_open = state.diffTreeOpen == true
+	local mode = if state.diffMode == "split" then "split" else "unified"
+	local expanded_map = if type(state.diffExpanded) == "table" then state.diffExpanded else {}
+	local all_collapsed = true
+	for _, f in visible do
+		if type(f) == "table" and expanded_map[f.path] == true then
+			all_collapsed = false
+			break
 		end
 	end
-	local selected_base = state.diffBaseRef or ""
-	if selected_base ~= "" and not base_seen[selected_base] then
-		table.insert(base_options, { value = selected_base, label = worktree.safe_text(selected_base, 200) })
+
+	local left: { Node } = {}
+	if not popped then
+		table.insert(left, diff_button("", "diff.back", {
+			size = "sm",
+			icon = "arrow-left",
+			variant = "quiet",
+			title = "Back to tasks (Esc)",
+		}))
 	end
-	table.insert(controls, ui.node("select", {
-		key = "diffBaseRef",
-		variant = "quiet",
-		size = "sm",
-		label = "Base",
-		value = selected_base,
-		options = base_options,
-		placeholder = "Automatic merge-base",
-		disabled = state.diffBaseLoading == true,
+	table.insert(left, ui.node("tabs", {
+		key = "diffScope",
+		variant = "segmented",
+		active = state.diffScope or "uncommitted",
+		items = {
+			{ id = "uncommitted", label = "Uncommitted" },
+			{ id = "branch", label = "Branch" },
+			{ id = "commits", label = "Commits" },
+		},
 	}))
-	if state.diffBaseError and state.diffBaseError ~= "" then
-		table.insert(controls, ui.text({ ui.span("Base refs: " .. worktree.safe_text(state.diffBaseError, 200), "warning") }))
-	end
-	if state.diffScope == "commits" then
+	if state.diffScope == "branch" then
+		local base_options: { any } = {
+			{ value = "", label = "Automatic merge-base" },
+		}
+		local base_seen: { [string]: boolean } = { [""] = true }
+		for _, ref in state.diffBaseOptions or {} do
+			if type(ref) == "string" and ref ~= "" and not base_seen[ref] then
+				base_seen[ref] = true
+				table.insert(base_options, { value = ref, label = worktree.safe_text(ref, 200) })
+			end
+		end
+		local selected_base = state.diffBaseRef or ""
+		if selected_base ~= "" and not base_seen[selected_base] then
+			table.insert(base_options, { value = selected_base, label = worktree.safe_text(selected_base, 200) })
+		end
+		table.insert(left, ui.node("select", {
+			key = "diffBaseRef",
+			variant = "quiet",
+			size = "sm",
+			label = "Base",
+			value = selected_base,
+			options = base_options,
+			placeholder = "Automatic merge-base",
+			disabled = state.diffBaseLoading == true,
+		}))
+		if state.diffBaseError and state.diffBaseError ~= "" then
+			table.insert(left, ui.text({ ui.span("Base refs: " .. worktree.safe_text(state.diffBaseError, 200), "warning") }))
+		end
+	elseif state.diffScope == "commits" then
 		local commit_options: { any } = {}
 		for _, c in state.diffCommits or {} do
 			if type(c) == "table" and type(c.sha) == "string" then
@@ -1934,7 +1926,7 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 				})
 			end
 		end
-		table.insert(controls, ui.node("select", {
+		table.insert(left, ui.node("select", {
 			key = "diffCommitPick",
 			variant = "quiet",
 			size = "sm",
@@ -1945,51 +1937,70 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 			disabled = state.diffCommitsLoading == true,
 		}))
 		if state.diffCommitsError and state.diffCommitsError ~= "" then
-			table.insert(controls, ui.text({ ui.span("Commits: " .. worktree.safe_text(state.diffCommitsError, 200), "warning") }))
+			table.insert(left, ui.text({ ui.span("Commits: " .. worktree.safe_text(state.diffCommitsError, 200), "warning") }))
 		end
 	end
-	table.insert(controls, ui.node("tabs", {
-		key = "diffLayoutMode",
-		variant = "segmented",
-		active = state.diffMode or "unified",
-		items = {
-			{ id = "unified", label = "Unified" },
-			{ id = "split", label = "Split" },
-		},
+
+	local right: { Node } = {}
+	table.insert(right, ui.text({
+		ui.span("+" .. tostring(totals.adds), "ins"),
+		" ",
+		ui.span("-" .. tostring(totals.dels), "del"),
+		"  ",
+		ui.span(tostring(totals.count) .. if totals.count == 1 then " file" else " files", "muted"),
 	}))
-	table.insert(controls, ui.node("switch", {
-		key = "diffWrap",
-		variant = "compact",
-		label = "Wrap",
+	table.insert(right, ui.node("buttons", { key = "diffLayoutMode", variant = "joined", size = "sm", label = "Diff layout" }, {
+		diff_button("", "diff.mode=unified", { icon = "unified", title = "Unified diff view", on = mode == "unified" }),
+		diff_button("", "diff.mode=split", { icon = "split", title = "Split diff view", on = mode == "split" }),
+	}))
+	local tools: { Node } = {}
+	table.insert(tools, diff_button("", "diff.refresh", {
+		icon = "repeat",
+		title = "Refresh diff (r)",
+		busy = state.diffLoading == true,
+	}))
+	if #visible > 0 then
+		table.insert(tools, diff_button("", if all_collapsed then "diff.expandAll" else "diff.collapseAll", {
+			icon = if all_collapsed then "expand" else "shrink",
+			title = if all_collapsed then "Expand all files" else "Collapse all files",
+		}))
+	end
+	table.insert(tools, diff_button("", "diff.toggleWrap", {
+		icon = "align-justify",
+		title = if state.diffWrap ~= false then "Disable line wrapping" else "Enable line wrapping",
 		on = state.diffWrap ~= false,
 	}))
-	table.insert(controls, ui.node("switch", {
-		key = "diffWhitespace",
-		variant = "compact",
-		label = "Hide whitespace",
-		title = "Hide whitespace changes (-w)",
+	table.insert(tools, diff_button("", "diff.toggleWhitespace", {
+		icon = "eraser",
+		title = if state.diffHideWhitespace == true then "Show whitespace changes" else "Hide whitespace changes",
 		on = state.diffHideWhitespace == true,
 	}))
 	if difflib.has_tests(state.diffFiles or {}) then
-		table.insert(controls, ui.node("switch", {
-			key = "diffHideTests",
-			variant = "compact",
-			label = "Hide tests",
+		table.insert(tools, diff_button("", "diff.toggleTests", {
+			icon = "list-checks",
+			title = if state.diffHideTests == true then "Show test files" else "Hide test files",
 			on = state.diffHideTests == true,
 		}))
 	end
-	table.insert(controls, diff_button("Expand all", "diff.expandAll", { size = "sm" }))
-	table.insert(controls, diff_button("Collapse all", "diff.collapseAll", { size = "sm" }))
-	table.insert(controls, ui.node("switch", {
-		key = "diffTree",
-		variant = "compact",
-		label = "File tree",
-		on = tree_open,
-	}))
+	if #visible > 0 then
+		table.insert(tools, diff_button("", "diff.toggleTree", {
+			icon = "tree",
+			title = if tree_open then "Hide file tree" else "Show file tree",
+			on = tree_open,
+		}))
+	end
+	if not popped then
+		table.insert(tools, diff_button("", "diff.popout", {
+			icon = "pip",
+			title = "Open in dedicated diff block",
+		}))
+	end
+	table.insert(right, ui.node("buttons", { key = "diffTools", variant = "toolbar", size = "sm", label = "Diff tools" }, tools))
 
-	local header = ui.node("col", { key = "header", gap = "xs" }, {
-		ui.node("row", { key = "top", gap = "xs", align = "center", wrap = true }, top_row),
-		ui.node("row", { key = "controls", gap = "xs", align = "center", wrap = true }, controls),
+	local header = ui.node("row", { key = "header", gap = "sm", align = "center", wrap = true }, {
+		ui.node("row", { key = "diffLeft", gap = "xs", align = "center", wrap = true }, left),
+		ui.node("row", { key = "diffSpace", grow = 1 }),
+		ui.node("row", { key = "diffRight", gap = "xs", align = "center", wrap = true }, right),
 	})
 
 	local body: Node
@@ -2011,53 +2022,48 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 			}, { icon = "check" }), "empty"),
 		})
 	elseif tree_open then
-		local cards: { Node } = {}
+		local files: { Node } = {}
 		for i, f in state.diffFiles or {} do
 			if type(f) == "table" and (state.diffHideTests ~= true or not f.test) then
-				table.insert(cards, diff_file_card(state, f, i, "main.body.files", o))
+				table.insert(files, diff_file_card(state, f, i))
 			end
 		end
-		local files_col = ui.node("col", { key = "files", gap = "sm" }, cards)
+		local files_col = ui.node("col", { key = "files", gap = "sm" }, files)
 		local tree_nodes = diff_tree_nodes(difflib.build_tree(visible))
 		body = ui.node("split", {
 			key = "body",
 			variant = "hairline",
-			sizes = { 0.72, 0.28 },
-			min = { "36ch", "22ch" },
+			sizes = { 0.64, 0.36 },
+			min = { "34ch", "22ch" },
 		}, {
 			files_col,
 			ui.node("tree", { key = "diffTree", nodes = tree_nodes }),
 		})
 	else
-		local cards: { Node } = {}
+		local files: { Node } = {}
 		for i, f in state.diffFiles or {} do
 			if type(f) == "table" and (state.diffHideTests ~= true or not f.test) then
-				table.insert(cards, diff_file_card(state, f, i, "main.body", o))
+				table.insert(files, diff_file_card(state, f, i))
 			end
 		end
-		body = ui.node("col", { key = "body", gap = "sm" }, cards)
+		body = ui.node("col", { key = "body", gap = "sm" }, files)
 	end
 
 	local main_children: { Node } = { header, body }
-
-	local dock_children: { Node } = {}
-	local hint = "Click a diff line to copy path:line · Shift-click to queue a review note"
-	if not popped then
-		hint = "Esc back  r refresh  ·  " .. hint
-	end
-	table.insert(dock_children, ui.text({ ui.span(hint, "dim") }))
 	local notes = if type(state.diffReviewNotes) == "table" then state.diffReviewNotes else {}
 	if #notes > 0 then
-		table.insert(dock_children, ui.node("row", { key = "notes", gap = "xs", align = "center" }, {
-			ui.text({ ui.span(tostring(#notes) .. if #notes == 1 then " review note queued" else " review notes queued", "muted") }),
-			diff_button("Copy notes", "diff.copyNotes", { size = "sm", icon = "copy" }),
-			diff_button("Clear", "diff.clearNotes", { size = "sm" }),
-		}))
+		return {
+			main = ui.col(main_children),
+			dock = ui.col({
+				ui.node("row", { key = "notes", gap = "xs", align = "center", wrap = true }, {
+					ui.text({ ui.span(tostring(#notes) .. if #notes == 1 then " review note queued" else " review notes queued", "muted") }),
+					diff_button("Copy notes", "diff.copyNotes", { size = "sm", icon = "copy" }),
+					diff_button("Clear", "diff.clearNotes", { size = "sm", variant = "quiet" }),
+				}),
+			}),
+		}
 	end
-	return {
-		main = ui.col(main_children),
-		dock = ui.col(dock_children),
-	}
+	return { main = ui.col(main_children) }
 end
 
 function views.render(state: any, cx: BlockCx): BlockView

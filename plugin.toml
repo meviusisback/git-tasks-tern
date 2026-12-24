@@ -1,7 +1,7 @@
 schema = 1
 id = "git-tasks"
 name = "Git Tasks"
-version = "0.1.0"
+version = "0.2.0"
 description = "Multi-repo GitHub issues and pull requests in one Tern pane, with review actions and git worktrees."
 icon = "list"
 host = "host.luau"

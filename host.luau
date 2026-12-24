@@ -2268,7 +2268,7 @@ local function reset_diff_view(state: State)
 	state.diffWrap = true
 	state.diffHideWhitespace = false
 	state.diffHideTests = false
-	state.diffTreeOpen = tern.kv.get(DIFF_KV_TREE) ~= false
+	state.diffTreeOpen = tern.kv.get(DIFF_KV_TREE) == true
 	state.diffFiles = {}
 	state.diffExpanded = {}
 	state.diffLoading = false
@@ -2777,13 +2777,6 @@ local function diff_handle_event(state: State, ev: UiEvent, cx: BlockCx)
 				diff_start_load(state)
 			end
 			return
-		elseif ends_with(eid, "diffLayoutMode") then
-			if ev.item == "unified" or ev.item == "split" then
-				state.diffMode = ev.item
-				tern.kv.set(DIFF_KV_MODE, state.diffMode)
-				cx:render()
-			end
-			return
 		end
 	elseif ev.ev == "change" then
 		if ends_with(eid, "diffBaseRef") and type(ev.value) == "string" then
@@ -2798,34 +2791,6 @@ local function diff_handle_event(state: State, ev: UiEvent, cx: BlockCx)
 				state.diffCommitSha = diff.normalize_sha(ev.value)
 				diff_start_load(state)
 			end
-			return
-		elseif ends_with(eid, "diffWrap") then
-			state.diffWrap = ev.value == true
-			cx:render()
-			return
-		elseif ends_with(eid, "diffWhitespace") then
-			state.diffHideWhitespace = ev.value == true
-			diff_start_load(state)
-			return
-		elseif ends_with(eid, "diffHideTests") then
-			state.diffHideTests = ev.value == true
-			if not state.diffHideTests then
-				local n = 0
-				for _, f in diff.visible_files(state.diffFiles or {}, false) do
-					if state.diffExpanded[f.path] == nil then
-						state.diffExpanded[f.path] = n < diff.MAX_AUTO_EXPANDED
-					end
-					if state.diffExpanded[f.path] then
-						n += 1
-					end
-				end
-			end
-			cx:render()
-			return
-		elseif ends_with(eid, "diffTree") then
-			state.diffTreeOpen = ev.value == true
-			tern.kv.set(DIFF_KV_TREE, state.diffTreeOpen)
-			cx:render()
 			return
 		end
 	elseif ev.ev == "toggle" and type(ev.key) == "string" then
@@ -2853,6 +2818,36 @@ local function diff_handle_event(state: State, ev: UiEvent, cx: BlockCx)
 			diff_back(state, cx)
 		elseif act == "diff.refresh" then
 			diff_start_load(state)
+		elseif act == "diff.mode" and type(ev.value) == "string" then
+			if ev.value == "unified" or ev.value == "split" then
+				state.diffMode = ev.value
+				tern.kv.set(DIFF_KV_MODE, state.diffMode)
+				cx:render()
+			end
+		elseif act == "diff.toggleWrap" then
+			state.diffWrap = not (state.diffWrap == true)
+			cx:render()
+		elseif act == "diff.toggleWhitespace" then
+			state.diffHideWhitespace = not (state.diffHideWhitespace == true)
+			diff_start_load(state)
+		elseif act == "diff.toggleTests" then
+			state.diffHideTests = not (state.diffHideTests == true)
+			if not state.diffHideTests then
+				local n = 0
+				for _, f in diff.visible_files(state.diffFiles or {}, false) do
+					if state.diffExpanded[f.path] == nil then
+						state.diffExpanded[f.path] = n < diff.MAX_AUTO_EXPANDED
+					end
+					if state.diffExpanded[f.path] then
+						n += 1
+					end
+				end
+			end
+			cx:render()
+		elseif act == "diff.toggleTree" then
+			state.diffTreeOpen = not (state.diffTreeOpen == true)
+			tern.kv.set(DIFF_KV_TREE, state.diffTreeOpen)
+			cx:render()
 		elseif act == "diff.popout" then
 			if state.diffBlock then
 				cx:toast("info", "Diff is already popped out")
@@ -2901,7 +2896,7 @@ local function diff_handle_key(state: State, key: Key, cx: BlockCx): boolean?
 		diff_back(state, cx)
 		return true
 	elseif k == "t" then
-		state.diffTreeOpen = not (state.diffTreeOpen ~= false)
+		state.diffTreeOpen = not (state.diffTreeOpen == true)
 		tern.kv.set(DIFF_KV_TREE, state.diffTreeOpen)
 		cx:render()
 		return true
@@ -2916,7 +2911,7 @@ local function diff_handle_key(state: State, key: Key, cx: BlockCx): boolean?
 		cx:render()
 		return true
 	elseif k == "w" then
-		state.diffWrap = not (state.diffWrap ~= false)
+		state.diffWrap = not (state.diffWrap == true)
 		cx:render()
 		return true
 	elseif k == "h" then
@@ -4382,6 +4377,7 @@ local function block_key(state: State, key: Key, cx: BlockCx): boolean?
 end
 
 local def: BlockDef<State> = {
+	font = "sans",
 	init = function(cx: BlockCx, _args: { string }, saved: any): State
 		local previous = running[cx.pane]
 		if previous then
@@ -4597,6 +4593,7 @@ tern.block.define("tasks", def)
 -- Dedicated side-by-side diff block, opened by `Pop out` through the
 -- capability-checked `tern-git-tasks://diff?path=...` link.
 local diff_def: BlockDef<State> = {
+	font = "sans",
 	init = function(cx: BlockCx, args: { string }, saved: any): State
 		local state: State = {
 			cx = cx,
