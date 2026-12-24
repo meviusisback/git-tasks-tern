@@ -100,7 +100,7 @@ local function load_config(): ({ string }, { string }, any, string, string)
 	end
 	local filter = util.sanitize_filter(tern.kv.get("filter"))
 	local look = if tern.kv.get("look") == "tui" then "tui" else "gui"
-	local agentCommand = util.trim(tern.kv.get("agentCommand"))
+	local agentCommand = util.clean_agent_command(tern.kv.get("agentCommand"))
 	return repos, roots, filter, look, agentCommand
 end
 
@@ -894,6 +894,8 @@ local function refresh_list(state: State, silent: boolean)
 	local cx = state.cx
 	state.listGen += 1
 	local gen = state.listGen
+	local repos_key = util.repos_signature(state.repos)
+	local roots_key = table.concat(state.cloneRoots, "\n")
 	if state.timer then
 		state.timer:cancel()
 		state.timer = nil
@@ -907,7 +909,9 @@ local function refresh_list(state: State, silent: boolean)
 			state.itemsError = nil
 		end
 		git.scan_worktree_items(state.cloneRoots, function(items: { any }, warnings: { string })
-			if not alive(state) or state.listGen ~= gen then
+			if not alive(state) or state.listGen ~= gen
+				or util.repos_signature(state.repos) ~= repos_key
+				or table.concat(state.cloneRoots, "\n") ~= roots_key then
 				return
 			end
 			local warning_list = warnings or {}
@@ -972,7 +976,9 @@ local function refresh_list(state: State, silent: boolean)
 		state.itemsError = nil
 	end
 	gh.list_items(state.repos, state.filter.state, function(items: { any }, warnings: { string }, fatal: any)
-		if not alive(state) or state.listGen ~= gen then
+		if not alive(state) or state.listGen ~= gen
+			or current_bucket(state) ~= bucket
+			or util.repos_signature(state.repos) ~= repos_key then
 			return
 		end
 		state.itemsLoading = false
@@ -986,7 +992,9 @@ local function refresh_list(state: State, silent: boolean)
 			cx:render()
 			if fatal.kind == "rate_limit" then
 				gh.rate_limit_reset(function(reset: number?)
-					if not alive(state) or state.listGen ~= gen then
+					if not alive(state) or state.listGen ~= gen
+						or current_bucket(state) ~= bucket
+						or util.repos_signature(state.repos) ~= repos_key then
 						return
 					end
 					arm_poll(state, rate_limit_delay(reset))
@@ -1243,11 +1251,11 @@ function load_checkout(state: State, item: any, path: string, gen: number)
 	state.detailCheckout = nil
 	state.detailCheckoutPr = nil
 	git.checkout_state(path, item, function(st: any)
-		if not alive(state) or state.detailGen ~= gen then
+		if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item or state.mode ~= "detail" then
 			return
 		end
 		local function finish(pr: any)
-			if not alive(state) or state.detailGen ~= gen then
+			if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item or state.mode ~= "detail" then
 				return
 			end
 			state.detailCheckout = st
@@ -1260,7 +1268,7 @@ function load_checkout(state: State, item: any, path: string, gen: number)
 		end
 		if st.isGit and st.branch ~= "" then
 			gh.pr_for_branch(item.repo, st.branch, function(pr: any)
-				if not alive(state) or state.detailGen ~= gen then
+				if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item or state.mode ~= "detail" then
 					return
 				end
 				if not pr and item.kind == "pr" and item.state == "OPEN" then
@@ -1352,6 +1360,12 @@ local function queue_pending_entry(path: string, payload: { [string]: any })
 	local pending = tern.kv.get("pendingOpen")
 	if type(pending) ~= "table" then
 		pending = {}
+	end
+	if type(payload.prompt) == "string" then
+		local clean_prompt = util.safe_text(payload.prompt, true)
+		payload.prompt = if #clean_prompt > 16384 then util.truncate_utf8(clean_prompt, 16384) else clean_prompt
+	else
+		payload.prompt = ""
 	end
 	local now = os.time()
 	local queued = util.pending_open_prune(pending, now)
@@ -1531,8 +1545,11 @@ local function setup_create(state: State)
 	state.setupBusy = true
 	state.setupError = nil
 	cx:render()
-	git.create_worktree(cloneRoot, state.setupBranch, state.setupBase, function(path: string?, usedBranch: string?, err: string?)
-		if not alive(state) or state.mode ~= "setup" then
+	local gen = state.setupGen
+	local branch = state.setupBranch
+	local base = state.setupBase
+	git.create_worktree(cloneRoot, branch, base, function(path: string?, usedBranch: string?, err: string?)
+		if not alive(state) or state.mode ~= "setup" or state.setupGen ~= gen or state.setupItem ~= item then
 			return
 		end
 		if err or not path then
@@ -1583,6 +1600,12 @@ local function setup_clone(state: State)
 	state.setupBusy = true
 	state.setupError = nil
 	cx:render()
+	local gen = state.setupGen
+	local branch = state.setupBranch
+	local base = state.setupBase
+	local function still_setup(): boolean
+		return alive(state) and state.mode == "setup" and state.setupGen == gen and state.setupItem == item
+	end
 	local home = tern.getenv("HOME") or ""
 	local expanded = util.expand_root(target, home)
 	local is_existing_clone = false
@@ -1598,8 +1621,8 @@ local function setup_clone(state: State)
 	end
 	local destRoot = if is_existing_clone then expanded else util.clone_target_path(target, item.repo, home)
 	local function after_clone(cloneRoot: string)
-		git.create_worktree(cloneRoot, state.setupBranch, state.setupBase, function(path: string?, usedBranch: string?, err: string?)
-			if not alive(state) or state.mode ~= "setup" then
+		git.create_worktree(cloneRoot, branch, base, function(path: string?, usedBranch: string?, err: string?)
+			if not still_setup() then
 				return
 			end
 			if err or not path then
@@ -1652,7 +1675,7 @@ local function setup_clone(state: State)
 					cleanup_err = tostring(remove_err)
 				end
 			end
-			if not alive(state) or state.mode ~= "setup" then
+			if not still_setup() then
 				return
 			end
 			state.setupBusy = false
@@ -1665,7 +1688,7 @@ local function setup_clone(state: State)
 			cx:render()
 			return
 		end
-		if not alive(state) or state.mode ~= "setup" then
+		if not still_setup() then
 			return
 		end
 		after_clone(destRoot)
@@ -3242,7 +3265,7 @@ local function open_settings(state: State)
 	state.settingsReposText = table.concat(state.repos, "\n")
 	state.settingsRootsText = table.concat(state.cloneRoots, "\n")
 	-- Read live: another VM (or a hand edit) may have changed it since init.
-	state.agentCommand = util.trim(tern.kv.get("agentCommand"))
+	state.agentCommand = util.clean_agent_command(tern.kv.get("agentCommand"))
 	state.settingsAgentText = state.agentCommand
 	state.settingsSaved = false
 	state.settingsDirty = false
@@ -3259,7 +3282,7 @@ local function save_settings(state: State)
 	local old_roots = table.concat(state.cloneRoots, "\n")
 	local repos = util.parse_repo_list(state.settingsReposText)
 	local roots = util.parse_clone_roots(state.settingsRootsText)
-	local agentCommand = util.trim(state.settingsAgentText)
+	local agentCommand = util.clean_agent_command(state.settingsAgentText)
 	state.repos = repos
 	state.cloneRoots = roots
 	state.agentCommand = agentCommand
@@ -3380,9 +3403,10 @@ local function submit_comment(state: State)
 	end
 	state.busy = true
 	state.err = nil
+	local gen = state.detailGen
 	cx:render()
 	gh.comment(item, body, function(err: string?)
-		if not alive(state) then
+		if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item then
 			return
 		end
 		state.busy = false
@@ -3984,8 +4008,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		state.busy = true
 		state.err = nil
+		local gen = state.detailGen
 		gh.approve_pr(item, function(err: string?)
-			if not alive(state) then
+			if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item then
 				return
 			end
 			state.busy = false
@@ -4008,8 +4033,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		local reopen = act == "detail.reopenItem" or item.state ~= "OPEN"
 		state.busy = true
 		state.err = nil
+		local gen = state.detailGen
 		gh.close_item(item, reopen, function(err: string?)
-			if not alive(state) then
+			if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item then
 				return
 			end
 			state.busy = false
@@ -4037,8 +4063,9 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		local method = state.pendingMerge
 		state.busy = true
 		state.err = nil
+		local gen = state.detailGen
 		gh.merge_pr(item, method, function(err: string?)
-			if not alive(state) then
+			if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item then
 				return
 			end
 			state.busy = false
@@ -4103,7 +4130,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		local path = state.detailWorktree
 		local gen = state.detailGen
 		git.run_flow(item, path, st.branch, st, action, function(pr_url: string?, err: string?)
-			if not alive(state) then
+			if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item or state.mode ~= "detail" then
 				return
 			end
 			state.busy = false
@@ -4578,7 +4605,7 @@ local def: BlockDef<State> = {
 -- Keep the configured agent wrapper when Tern reopens a chat after a daemon
 -- restart or Reopen closed tab. Tern knows `omp`, not the wrapper around it.
 tern.on("reopen", function(ev: any): string?
-	local command = util.trim(tern.kv.get("agentCommand"))
+	local command = util.clean_agent_command(tern.kv.get("agentCommand"))
 	if command == "" or ev.agent ~= "omp" or ev.command == command then
 		return nil
 	end

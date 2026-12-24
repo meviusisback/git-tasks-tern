@@ -33,6 +33,11 @@ gh.TIMEOUT_MS = 30000
 gh.CLONE_TIMEOUT_MS = 120000
 gh.MAX_COMMENTS = 30
 gh.MAX_COMMENT_CHARS = 4000
+gh.MAX_BODY_CHARS = 16384
+gh.MAX_LABELS = 30
+gh.MAX_ASSIGNEES = 30
+gh.MAX_REVIEWERS = 30
+gh.MAX_CHECKS = 100
 gh.LIST_CHUNK = 15
 
 local LIST_CHUNK = gh.LIST_CHUNK
@@ -61,7 +66,7 @@ local function safe_str(v: any, max: number?): string
 	if type(v) ~= "string" then
 		return ""
 	end
-	return util.safe_text(v, max or 300)
+	return util.safe_text(util.redact_secrets(v), max or 300)
 end
 
 local NON_RATE_GQL_TYPES: { [string]: boolean } = {
@@ -119,12 +124,12 @@ local function classify_problem(result: any): { kind: string, text: string, deta
 		or string.find(err, "HTTP 401", 1, true) ~= nil
 		or string.find(err, "not logged into", 1, true) ~= nil
 	if auth then
-		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = util.safe_text(util.first_lines(err, 3)) }
+		return { kind = "auth", text = "The GitHub CLI is not signed in.", detail = safe_str(util.first_lines(err, 3), 300) }
 	end
 	return {
 		kind = "failed",
 		text = "gh exited with status " .. tostring(result.status) .. ".",
-		detail = util.safe_text(util.first_lines(err, 6)),
+		detail = safe_str(util.first_lines(err, 6), 300),
 	}
 end
 
@@ -188,7 +193,7 @@ local function gh_json(result: any, cb: (any, string?) -> ())
 	end
 	local ok, data = pcall(tern.json.decode, text)
 	if not ok then
-		cb(nil, "gh printed invalid JSON: " .. util.safe_text(string.sub(text, 1, 120)))
+		cb(nil, "gh printed invalid JSON: " .. safe_str(string.sub(text, 1, 120), 300))
 		return
 	end
 	cb(data, nil)
@@ -200,6 +205,9 @@ local function label_names(labels: any): { string }
 		return out
 	end
 	for _, l in labels do
+		if #out >= gh.MAX_LABELS then
+			break
+		end
 		local raw_name = if type(l) == "string" then l else (if type(l) == "table" then (l.name or l.title) else nil)
 		local name = safe_str(raw_name, 100)
 		if name ~= "" then
@@ -215,6 +223,9 @@ local function normalize_checks(checks: any): { { name: string, conclusion: stri
 		return out
 	end
 	for _, c in checks do
+		if #out >= gh.MAX_CHECKS then
+			break
+		end
 		if type(c) == "table" then
 			local conclusion = string.upper(safe_str(c.conclusion or c.state or c.status or "", 40))
 			local status = string.lower(safe_str(c.status or "", 40))
@@ -666,6 +677,9 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local assignees: { string } = {}
 			if type(data.assignees) == "table" then
 				for _, a in data.assignees do
+					if #assignees >= gh.MAX_ASSIGNEES then
+						break
+					end
 					local login = if type(a) == "string" then safe_str(a, 100) else (if type(a) == "table" then safe_str(a.login or a.name, 100) else "")
 					if login ~= "" then
 						table.insert(assignees, login)
@@ -675,6 +689,9 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 			local reviewers: { string } = {}
 			if type(data.reviewRequests) == "table" then
 				for _, r in data.reviewRequests do
+					if #reviewers >= gh.MAX_REVIEWERS then
+						break
+					end
 					local login = if type(r) == "table" then safe_str((r.requestedReviewer and r.requestedReviewer.login) or r.login or r.name, 100) else ""
 					if login ~= "" then
 						table.insert(reviewers, login)
@@ -702,10 +719,14 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				end
 			end
 			local author = if type(data.author) == "table" then safe_str(data.author.login, 100) else safe_str(data.author, 100)
+			local body = if type(data.body) == "string" then util.safe_text(data.body, true) else ""
+			if #body > gh.MAX_BODY_CHARS then
+				body = util.truncate_utf8(body, gh.MAX_BODY_CHARS - 3) .. "…"
+			end
 			local detail = {
 				number = tonumber(data.number) or item.number,
 				title = safe_str(data.title or item.title, 300),
-				body = if type(data.body) == "string" then data.body else "",
+				body = body,
 				state = string.upper(safe_str(data.state or item.state, 20)),
 				isDraft = data.isDraft == true,
 				author = author,

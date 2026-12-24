@@ -177,13 +177,7 @@ local function sync_after_open(cx: WindowCx)
 end
 
 local function clean_command(raw: any): string?
-	if type(raw) ~= "string" then
-		return nil
-	end
-	local command = string.match(raw, "^%s*(.-)%s*$") or ""
-	if string.find(command, "[%z\1-\31\127]") then
-		return nil
-	end
+	local command = util.clean_agent_command(raw)
 	return if command ~= "" then command else nil
 end
 
@@ -278,7 +272,13 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		cx:toast("error", "Git Tasks link has expired")
 		return { handled = true }
 	end
-	local prompt = if type(payload.prompt) == "string" then payload.prompt else ""
+	local prompt = ""
+	if type(payload.prompt) == "string" then
+		prompt = util.safe_text(payload.prompt, true)
+		if #prompt > 16384 then
+			prompt = util.truncate_utf8(prompt, 16384)
+		end
+	end
 
 	local exists = false
 	pcall(function()

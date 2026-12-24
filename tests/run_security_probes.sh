@@ -31,4 +31,4 @@ trap 'rm -f "$out"' EXIT
 	cat tests/security_probes.luau
 } > "$out"
 
-mise x luau@latest -- luau "$out"
+mise x luau@0.751 -- luau "$out"

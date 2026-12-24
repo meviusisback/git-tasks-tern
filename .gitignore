@@ -1,0 +1,5 @@
+# Local worktrees and generated development artifacts
+.worktrees/
+tern.d.luau
+.security_probes.*.luau
+.silent_cache_tests.*.luau

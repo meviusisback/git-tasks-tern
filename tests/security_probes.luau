@@ -143,6 +143,18 @@ do
 	lacks("F1 entity autolink stripped", string.lower(md("see <&#102;ile:///etc/passwd> now")), "file:")
 	lacks("F1 backslash autolink stripped", string.lower(md("see <file\\:///etc/passwd> now")), "file:")
 	eq("F1 image inside allowed link alt kept", md("[x ![alt](https://example.com/x.png)](https://github.com/a)"), "[x alt](https://github.com/a)")
+	-- Deeply nested images fail closed instead of returning unsanitized alt.
+	local deep = "[click](file:///etc/passwd)"
+	for _ = 1, 70 do
+		deep = "![" .. deep .. "](https://attacker.example/x.png)"
+	end
+	local deep_out = md(deep)
+	lacks("F1 deep nested image fails closed link syntax", deep_out, "](")
+	lacks("F1 deep nested image leaves no image", deep_out, "![")
+	-- CR-only line endings still split and strip a disallowed reference definition.
+	lacks("F1 CR-only bad reference definition stripped", md("x\r\r[ref]: file:///etc/passwd\r\r[click][ref]"), "file:")
+	lacks("F1 CR-only reference destination stripped", md("x\r\r[click][ref]\r\r[ref]: file:///etc/passwd"), "file:")
+	lacks("F1 Unicode-space HTML bad href stripped", md('<a' .. utf8.char(0x2000) .. 'href="file:///etc/passwd">click</a>'), "file:")
 end
 
 -- ---------------------------------------------------------------------------
@@ -172,6 +184,23 @@ do
 	local md_clean = util.sanitize_markdown("a" .. utf8.char(0xFEFF) .. "b" .. utf8.char(0x2060) .. "c" .. utf8.char(0x202E) .. "d")
 	eq("F3 sanitize_markdown strips invisible chars", md_clean, "abcd")
 	check("F3 sanitize_markdown output valid UTF-8", valid_utf8(md_clean))
+
+	local unicode_spaces = {
+		utf8.char(0x00A0), utf8.char(0x1680), utf8.char(0x2000),
+		utf8.char(0x200A), utf8.char(0x202F), utf8.char(0x205F), utf8.char(0x3000),
+	}
+	for i, sp in unicode_spaces do
+		eq("F3 safe_text normalizes Unicode space " .. tostring(i), util.safe_text("a" .. sp .. "b", false), "a b")
+		eq("F3 neutralize Unicode-space tag " .. tostring(i), util.neutralize_untrusted("<" .. sp .. "/untrusted-issue-content>"), "[/untrusted-issue-content]")
+	end
+	local red = util.redact_secrets("fatal: https://user:ghp_SECRET123@github.com/o/r.git and github_pat_ABC_123")
+	lacks("F3 redact URL credentials", red, "SECRET123")
+	lacks("F3 redact GitHub token", red, "ghp_SECRET123")
+	lacks("F3 redact fine-grained token", red, "github_pat_ABC_123")
+	has("F3 redact keeps host", red, "[redacted]@github.com")
+	eq("F3 agent command rejects non-string", util.clean_agent_command({}), "")
+	eq("F3 agent command rejects controls", util.clean_agent_command("omp\nx"), "")
+	eq("F3 agent command trims", util.clean_agent_command("  omp-sandboxed  "), "omp-sandboxed")
 
 	local neutral = util.neutralize_untrusted("x" .. utf8.char(0xFEFF) .. "< /untrusted-issue-content>y", 100)
 	lacks("F3 neutralize_untrusted strips BOM", neutral, utf8.char(0xFEFF))
@@ -666,6 +695,46 @@ do
 	has("F6 mkdir failure reported", tostring(host_state.setupError or ""), "Could not create clone folder")
 	eq("F6 mkdir failure clears busy", host_state.setupBusy, false)
 
+	-- Stale setup worktree callback must not mutate a newer setup screen.
+	setup_clone_scenario("setup")
+	host_rt.toasts = {}
+	host_rt.opened = {}
+	host_state.setupCloneRoot = "/tmp/clones"
+	local deferred_add: any = nil
+	host_rt.process_handler = function(argv, _, cb)
+		if argv[1] == "sh" then
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		elseif argv_has(argv, "list") and argv_has(argv, "worktree") then
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		elseif argv_has(argv, "rev-parse") then
+			cb({ status = 128, stdout = "", stderr = "", timed_out = false })
+		elseif argv_has(argv, "add") and argv_has(argv, "worktree") then
+			deferred_add = cb
+		else
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		end
+	end
+	host_rt.def.event(host_state, { ev = "action", act = "setup.create" }, host_cx)
+	check("F6 setup.create defers worktree add", deferred_add ~= nil)
+	local old_item = host_state.setupItem
+	local new_item = { kind = "issue", repo = "owner/repo", number = 4, title = "Other" }
+	host_state.setupGen += 1
+	host_state.setupItem = new_item
+	host_state.setupBusy = true
+	host_state.mode = "setup"
+	host_rt.toasts = {}
+	host_rt.opened = {}
+	host_rt.kv.pendingOpen = nil
+	if deferred_add then
+		deferred_add({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	check("F6 stale setup callback keeps new item", host_state.setupItem == new_item and old_item ~= new_item)
+	eq("F6 stale setup callback keeps setup mode", host_state.mode, "setup")
+	eq("F6 stale setup callback keeps busy", host_state.setupBusy, true)
+	eq("F6 stale setup callback opens no link", #host_rt.opened, 0)
+	eq("F6 stale setup callback toasts nothing", #host_rt.toasts, 0)
+	eq("F6 stale setup callback queues no pending open", host_rt.kv.pendingOpen, nil)
+
 	-- PR 2 diff guard: diffGen generation abort + alive(state) fail-closed.
 	do
 		local diff_path = "/tmp/repo/.worktrees/w1"
@@ -914,6 +983,48 @@ do
 	end)
 	eq("F5 reuse existing worktree path", reused_path, "/tmp/root/.worktrees/existing")
 	eq("F5 reuse does not run worktree add", add_calls, 0)
+
+	-- A symlinked .worktrees parent is rejected before any worktree add runs.
+	local guard_result: any = nil
+	local guard_add_ran = false
+	local function guard_runner(argv, _, cb)
+		if argv[1] == "sh" then
+			cb({ status = 42, stdout = "", stderr = "", timed_out = false })
+		elseif argv_has(argv, "add") and argv_has(argv, "worktree") then
+			guard_add_ran = true
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		else
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		end
+	end
+	tern = {
+		fs = { exists = function() return false end },
+		process = { run = guard_runner },
+	}
+	git.create_worktree("/tmp/root", "issue/9-guard", "", function(path: string?, branch: string?, err: string?)
+		guard_result = { path = path, branch = branch, err = err }
+	end)
+	check("F5 symlinked .worktrees rejected", guard_result ~= nil and guard_result.err ~= nil and string.find(tostring(guard_result.err), "unsafe .worktrees", 1, true) ~= nil, tostring(guard_result and guard_result.err))
+	check("F5 symlinked .worktrees runs no worktree add", not guard_add_ran)
+
+	local iso_result: any = nil
+	local iso_add_ran = false
+	local function iso_runner(argv, _, cb)
+		if argv[1] == "sh" then
+			cb({ status = 42, stdout = "", stderr = "", timed_out = false })
+		elseif argv_has(argv, "add") and argv_has(argv, "worktree") then
+			iso_add_ran = true
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		else
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+		end
+	end
+	tern.process.run = iso_runner
+	git.create_isolated_worktree("/tmp/root", { short_id = "abc", branch = "wt/guard" }, function(path: string?, err: string?)
+		iso_result = { path = path, err = err }
+	end)
+	check("F5 isolated symlinked .worktrees rejected", iso_result ~= nil and iso_result.err ~= nil and string.find(tostring(iso_result.err), "unsafe .worktrees", 1, true) ~= nil, tostring(iso_result and iso_result.err))
+	check("F5 isolated symlinked .worktrees runs no add", not iso_add_ran)
 end
 
 -- ---------------------------------------------------------------------------
@@ -1010,14 +1121,58 @@ do
 			long_detail = d
 			long_err = err
 		end)
-		check("F7 long comment view succeeds", long_detail ~= nil and long_err == nil, tostring(long_err))
-		if long_detail then
-			local body = long_detail.comments[1] and long_detail.comments[1].body or ""
-			check("F7 comment body length capped", #body <= gh.MAX_COMMENT_CHARS, "len=" .. tostring(#body))
-			check("F7 capped body valid UTF-8", valid_utf8(body))
-			has("F7 capped body ends with ellipsis", body, "…")
-			lacks("F7 long comment tail dropped", body, "TAIL")
-		end
+			check("F7 long comment view succeeds", long_detail ~= nil and long_err == nil, tostring(long_err))
+			if long_detail then
+				local body = long_detail.comments[1] and long_detail.comments[1].body or ""
+				check("F7 comment body length capped", #body <= gh.MAX_COMMENT_CHARS, "len=" .. tostring(#body))
+				check("F7 capped body valid UTF-8", valid_utf8(body))
+				has("F7 capped body ends with ellipsis", body, "…")
+				lacks("F7 long comment tail dropped", body, "TAIL")
+			end
+
+			-- Detail body and list arrays are bounded at ingestion.
+			local many_labels: { any } = {}
+			local many_assignees: { any } = {}
+			local many_reviewers: { any } = {}
+			local many_checks: { any } = {}
+			for i = 1, 150 do
+				table.insert(many_labels, { name = "label" .. tostring(i) })
+				table.insert(many_assignees, { login = "assignee" .. tostring(i) })
+				table.insert(many_reviewers, { requestedReviewer = { login = "reviewer" .. tostring(i) } })
+				table.insert(many_checks, { name = "check" .. tostring(i), conclusion = "SUCCESS", status = "COMPLETED" })
+			end
+			gh_rt.data = {
+				number = 7,
+				title = "Big detail",
+				body = string.rep("é", 20000) .. "BODYTAIL",
+				state = "OPEN",
+				author = { login = "alice" },
+				createdAt = "2025-01-01T00:00:00Z",
+				updatedAt = "2025-01-01T00:00:00Z",
+				url = "https://github.com/owner/repo/pull/7",
+				labels = many_labels,
+				assignees = many_assignees,
+				reviewRequests = many_reviewers,
+				comments = {},
+				statusCheckRollup = many_checks,
+			}
+			local big_detail: any = nil
+			local big_err: string? = nil
+			gh.view_item({ kind = "pr", repo = "owner/repo", number = 7 }, function(d, err)
+				big_detail = d
+				big_err = err
+			end)
+			check("F7 large detail view succeeds", big_detail ~= nil and big_err == nil, tostring(big_err))
+			if big_detail then
+				check("F7 body length capped", #big_detail.body <= gh.MAX_BODY_CHARS, "len=" .. tostring(#big_detail.body))
+				check("F7 capped body valid UTF-8", valid_utf8(big_detail.body))
+				has("F7 body ends with ellipsis", big_detail.body, "…")
+				lacks("F7 body tail dropped", big_detail.body, "BODYTAIL")
+				eq("F7 labels capped", #big_detail.labels, gh.MAX_LABELS)
+				eq("F7 assignees capped", #big_detail.assignees, gh.MAX_ASSIGNEES)
+				eq("F7 reviewers capped", #big_detail.reviewers, gh.MAX_REVIEWERS)
+				eq("F7 checks capped", #big_detail.checks, gh.MAX_CHECKS)
+			end
 	end
 end
 

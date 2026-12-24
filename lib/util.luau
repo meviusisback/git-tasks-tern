@@ -116,7 +116,16 @@ local function encode_codepoint(cp: number): string
 end
 
 local function is_space_cp(cp: number): boolean
-	return cp == 32 or (cp >= 9 and cp <= 13) or cp == 0x2028 or cp == 0x2029
+	return cp == 32
+		or (cp >= 9 and cp <= 13)
+		or cp == 0xA0
+		or cp == 0x1680
+		or (cp >= 0x2000 and cp <= 0x200A)
+		or cp == 0x2028
+		or cp == 0x2029
+		or cp == 0x202F
+		or cp == 0x205F
+		or cp == 0x3000
 end
 
 local function is_format_cp(cp: number): boolean
@@ -207,7 +216,7 @@ function util.safe_text(text: any, opt: any?): string
 		elseif is_space_cp(cp) then
 			if keep_newlines then
 				if max_len == nil or #out < max_len then
-					table.insert(out, cp)
+					table.insert(out, 32)
 				end
 				last_space = false
 			elseif not last_space and (max_len == nil or #out < max_len) then
@@ -237,6 +246,32 @@ function util.safe_text(text: any, opt: any?): string
 	return table.concat(parts)
 end
 
+
+-- Redacts URL credentials and common GitHub token shapes from error text
+-- before it reaches UI toasts, details or logs.
+function util.redact_secrets(text: any): string
+	if type(text) ~= "string" or text == "" then
+		return ""
+	end
+	local s = text
+	s = string.gsub(s, "([Hh][Tt][Tt][Pp][Ss]?://)[^/%s@]+@", "%1[redacted]@")
+	s = string.gsub(s, "github_pat_[%w_]+", "[redacted]")
+	s = string.gsub(s, "gh[pousr]_[%w_]+", "[redacted]")
+	s = string.gsub(s, "([Aa]uthorization%s*:%s*)[^%s]+", "%1[redacted]")
+	return s
+end
+
+-- A configured agent command: string only, trimmed, without controls.
+function util.clean_agent_command(raw: any): string
+	if type(raw) ~= "string" then
+		return ""
+	end
+	local s = util.trim(raw)
+	if s == "" or #s > 1000 or string.find(s, "[%z\1-\31\127]") then
+		return ""
+	end
+	return s
+end
 
 function util.repo_ok(r: any): boolean
 	if type(r) ~= "string" then
@@ -631,9 +666,42 @@ local function find_code_span_end(s: string, i: number): number?
 	return nil
 end
 
+-- Linear bracket matcher: one pass records the `]` for each `[`, honouring
+-- nesting, backslash escapes and code spans.
+local function build_bracket_pairs(s: string): { [number]: number }
+	local pairs: { [number]: number } = {}
+	local stack: { number } = {}
+	local i = 1
+	local n = #s
+	while i <= n do
+		local b = string.byte(s, i)
+		if b == 92 then
+			i += 2
+		elseif b == 96 then
+			local after = find_code_span_end(s, i)
+			i = if after then after else i + 1
+		elseif b == 91 then
+			table.insert(stack, i)
+			i += 1
+		elseif b == 93 then
+			local open = table.remove(stack)
+			if open then
+				pairs[open] = i
+			end
+			i += 1
+		else
+			i += 1
+		end
+	end
+	return pairs
+end
+
 -- Finds the `]` matching the `[` at `open`, honouring nesting, backslash
 -- escapes and code spans inside the label.
-local function find_matching_bracket(s: string, open: number): number?
+local function find_matching_bracket(s: string, open: number, pairs: { [number]: number }?): number?
+	if pairs then
+		return pairs[open]
+	end
 	local n = #s
 	local i = open + 1
 	local depth = 1
@@ -881,13 +949,14 @@ end
 
 local function check_ref_definition(line: string, next_line: string?): (boolean, boolean)
 	local n = #line
+	local pairs = build_bracket_pairs(line)
 	local i = 1
 	while i <= n do
 		local b = string.byte(line, i)
 		if b == 92 then
 			i += 2
 		elseif b == 91 then
-			local close = find_matching_bracket(line, i)
+			local close = find_matching_bracket(line, i, pairs)
 			if close and close > i + 1 and close + 1 <= n and string.byte(line, close + 1) == 58 then
 				local prefix = string.sub(line, 1, i - 1)
 				if string.match(prefix, "^[%s>%+%-%*%d%.%)]*$") then
@@ -985,10 +1054,25 @@ local function strip_bad_reference_definitions(s: string): string
 	return table.concat(out)
 end
 
-local sanitize_markdown_pass: (string) -> string
+-- Fail closed for pathological nesting or non-convergence: remove every
+-- character that can start a link, image, autolink or HTML tag.
+local function fail_closed_markdown(s: string): string
+	return string.gsub(util.safe_text(s, true), "[%[%]<>]", "")
+end
 
-sanitize_markdown_pass = function(s: string): string
+local MAX_MARKDOWN_DEPTH = 16
+local MAX_MARKDOWN_PASSES = 64
+local MAX_MARKDOWN_BYTES = 65536
+
+local sanitize_markdown_pass: (string, number?) -> string
+
+sanitize_markdown_pass = function(s: string, depth: number?): string
+	local d = depth or 1
+	if d > MAX_MARKDOWN_DEPTH then
+		return fail_closed_markdown(s)
+	end
 	s = strip_bad_reference_definitions(s)
+	local pairs = build_bracket_pairs(s)
 	local out: { string } = {}
 	local n = #s
 	local i = 1
@@ -998,9 +1082,9 @@ sanitize_markdown_pass = function(s: string): string
 			table.insert(out, "\\")
 			i += 1
 		elseif b == 33 and i + 1 <= n and string.byte(s, i + 1) == 91 then
-			local close = find_matching_bracket(s, i + 1)
+			local close = find_matching_bracket(s, i + 1, pairs)
 			if close then
-				local alt = string.sub(s, i + 2, close - 1)
+				local alt = sanitize_markdown_pass(string.sub(s, i + 2, close - 1), d + 1)
 				local after = close + 1
 				if after <= n and string.byte(s, after) == 40 then
 					local link_end, _raw_dest, dest_stop = parse_inline_link(s, after)
@@ -1013,7 +1097,7 @@ sanitize_markdown_pass = function(s: string): string
 						i = after + 1
 					end
 				elseif after <= n and string.byte(s, after) == 91 then
-					local close2 = find_matching_bracket(s, after)
+					local close2 = find_matching_bracket(s, after, pairs)
 					table.insert(out, alt)
 					i = if close2 then close2 + 1 else after
 				else
@@ -1025,7 +1109,7 @@ sanitize_markdown_pass = function(s: string): string
 				i += 1
 			end
 		elseif b == 91 then
-			local close = find_matching_bracket(s, i)
+			local close = find_matching_bracket(s, i, pairs)
 			if close then
 				local label = string.sub(s, i + 1, close - 1)
 				local after = close + 1
@@ -1033,11 +1117,11 @@ sanitize_markdown_pass = function(s: string): string
 					local link_end, raw_dest, dest_stop = parse_inline_link(s, after)
 					if raw_dest ~= nil then
 						if link_end ~= nil and destination_allowed(raw_dest) then
-							local clean_label = sanitize_markdown_pass(label)
+							local clean_label = sanitize_markdown_pass(label, d + 1)
 							table.insert(out, "[" .. clean_label .. "]" .. string.sub(s, close + 1, link_end))
 							i = link_end + 1
 						else
-							table.insert(out, label)
+							table.insert(out, sanitize_markdown_pass(label, d + 1))
 							if link_end ~= nil then
 								i = link_end + 1
 							elseif dest_stop ~= nil and dest_stop > after then
@@ -1051,9 +1135,9 @@ sanitize_markdown_pass = function(s: string): string
 						i += 1
 					end
 				elseif after <= n and string.byte(s, after) == 91 then
-					local close2 = find_matching_bracket(s, after)
+					local close2 = find_matching_bracket(s, after, pairs)
 					if close2 then
-						local clean_label = sanitize_markdown_pass(label)
+						local clean_label = sanitize_markdown_pass(label, d + 1)
 						table.insert(out, "[" .. clean_label .. "]" .. string.sub(s, close + 1, close2))
 						i = close2 + 1
 					else
@@ -1098,14 +1182,18 @@ end
 
 function util.sanitize_markdown(text: any): string
 	local s = util.safe_text(text, true)
-	for _ = 1, 64 do
-		local next_s = sanitize_markdown_pass(s)
+	s = string.gsub(s, "\r\n?", "\n")
+	if #s > MAX_MARKDOWN_BYTES then
+		s = util.truncate_utf8(s, MAX_MARKDOWN_BYTES)
+	end
+	for _ = 1, MAX_MARKDOWN_PASSES do
+		local next_s = sanitize_markdown_pass(s, 1)
 		if next_s == s then
 			return s
 		end
 		s = next_s
 	end
-	return s
+	return fail_closed_markdown(s)
 end
 
 -- Branch text for an agent seed. A fork PR's head branch is named by its

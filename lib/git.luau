@@ -32,7 +32,30 @@ local function err_text(result: any): string
 	if util.trim(text) == "" then
 		text = tostring(result.stdout or "")
 	end
-	return util.safe_text(util.first_lines(text, 4))
+	return util.safe_text(util.first_lines(util.redact_secrets(text), 4))
+end
+
+-- Refuses a repository whose `.worktrees` entry is a symlink or a
+-- non-directory before git writes worktree files through it.
+local function assert_safe_worktrees(root: string, cb: (string?) -> ())
+	local script = [=[
+root="$1"
+[ -n "$root" ] && [ -d "$root" ] || exit 43
+if [ -L "$root/.worktrees" ]; then exit 42; fi
+if [ -e "$root/.worktrees" ] && [ ! -d "$root/.worktrees" ]; then exit 42; fi
+if [ -d "$root/.worktrees" ]; then
+  real_root=$(cd "$root" && pwd -P) || exit 43
+  real_dir=$(cd "$root/.worktrees" && pwd -P) || exit 43
+  [ "$real_dir" = "$real_root/.worktrees" ] || exit 42
+fi
+]=]
+	run({ "sh", "-c", script, "sh", root }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb("unsafe .worktrees path in repository: symlink or non-directory")
+			return
+		end
+		cb(nil)
+	end)
 end
 
 local function split_lines(text: string?): { string }
@@ -271,21 +294,27 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 					n += 1
 				until not tern.fs.exists(path)
 			end
-			run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(fetch: any)
-				if fetch.spawn_error or fetch.timed_out or fetch.status ~= 0 then
-					cb(nil, nil, "git fetch failed: " .. err_text(fetch))
+			assert_safe_worktrees(root, function(safe_err: string?)
+				if safe_err then
+					cb(nil, nil, safe_err)
 					return
 				end
-				local argv = { "git", "-C", root, "worktree", "add", "-b", used, dir }
-				if base ~= "" then
-					table.insert(argv, base)
-				end
-				run(argv, 60000, function(add: any)
-					if add.spawn_error or add.timed_out or add.status ~= 0 then
-						cb(nil, nil, "git worktree add failed: " .. err_text(add))
+				run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(fetch: any)
+					if fetch.spawn_error or fetch.timed_out or fetch.status ~= 0 then
+						cb(nil, nil, "git fetch failed: " .. err_text(fetch))
 						return
 					end
-					cb(path, used, nil)
+					local argv = { "git", "-C", root, "worktree", "add", "-b", used, dir }
+					if base ~= "" then
+						table.insert(argv, base)
+					end
+					run(argv, 60000, function(add: any)
+						if add.spawn_error or add.timed_out or add.status ~= 0 then
+							cb(nil, nil, "git worktree add failed: " .. err_text(add))
+							return
+						end
+						cb(path, used, nil)
+					end)
 				end)
 			end)
 		end)
@@ -574,46 +603,52 @@ function git.create_isolated_worktree(repo_root: string, opts: any, cb: (string?
 		cb(nil, "stale")
 		return
 	end
-	-- Best-effort fetch; offline/remote failures are ignored.
-	run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(_fetch: any)
-		if not live() then
-			cb(nil, "stale")
+	assert_safe_worktrees(root, function(safe_err: string?)
+		if safe_err then
+			cb(nil, safe_err)
 			return
 		end
-		local argv: { string } = { "git", "-C", root, "worktree", "add", "--no-track", "-b", branch, "--", rel }
-		if base ~= "" then
-			table.insert(argv, base)
-		end
-		run(argv, 60000, function(add: any)
-			if add.spawn_error or add.timed_out or add.status ~= 0 then
-				local failed_err = "git worktree add failed: " .. err_text(add)
-				-- A failed add may still have created the worktree directory/branch;
-				-- clean up only our exact path so no orphan remains.
-				local created_dir = false
-				pcall(function()
-					created_dir = tern.fs.exists(path)
-				end)
-				if created_dir then
+		-- Best-effort fetch; offline/remote failures are ignored.
+		run({ "git", "-C", root, "fetch", "--prune", "origin" }, 60000, function(_fetch: any)
+			if not live() then
+				cb(nil, "stale")
+				return
+			end
+			local argv: { string } = { "git", "-C", root, "worktree", "add", "--no-track", "-b", branch, "--", rel }
+			if base ~= "" then
+				table.insert(argv, base)
+			end
+			run(argv, 60000, function(add: any)
+				if add.spawn_error or add.timed_out or add.status ~= 0 then
+					local failed_err = "git worktree add failed: " .. err_text(add)
+					-- A failed add may still have created the worktree directory/branch;
+					-- clean up only our exact path so no orphan remains.
+					local created_dir = false
+					pcall(function()
+						created_dir = tern.fs.exists(path)
+					end)
+					if created_dir then
+						run({ "git", "-C", root, "worktree", "remove", "--force", "--", path }, 30000, function(_rm: any)
+							run({ "git", "-C", root, "branch", "-D", "--", branch }, 20000, function(_br: any)
+								cb(nil, failed_err)
+							end)
+						end)
+					else
+						cb(nil, failed_err)
+					end
+					return
+				end
+				if not live() then
+					-- Cancelled while adding: best-effort cleanup so no orphan remains.
 					run({ "git", "-C", root, "worktree", "remove", "--force", "--", path }, 30000, function(_rm: any)
 						run({ "git", "-C", root, "branch", "-D", "--", branch }, 20000, function(_br: any)
-							cb(nil, failed_err)
+							cb(nil, "stale")
 						end)
 					end)
-				else
-					cb(nil, failed_err)
+					return
 				end
-				return
-			end
-			if not live() then
-				-- Cancelled while adding: best-effort cleanup so no orphan remains.
-				run({ "git", "-C", root, "worktree", "remove", "--force", "--", path }, 30000, function(_rm: any)
-					run({ "git", "-C", root, "branch", "-D", "--", branch }, 20000, function(_br: any)
-						cb(nil, "stale")
-					end)
-				end)
-				return
-			end
-			cb(path, nil)
+				cb(path, nil)
+			end)
 		end)
 	end)
 end

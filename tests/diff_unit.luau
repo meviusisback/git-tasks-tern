@@ -1,7 +1,7 @@
 -- Deterministic unit checks for lib/diff.luau (pure parsing, path/ref/argv
 -- validation, patch caps, tree flattening, untrusted diff notes and guarded
 -- async loaders).
--- Run: mise x luau@latest -- luau tests/diff_unit.luau [--program-args <filter>]
+-- Run: mise x luau@0.751 -- luau tests/diff_unit.luau [--program-args <filter>]
 
 local diff = require("../lib/diff")
 local util = require("../lib/util")

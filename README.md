@@ -13,7 +13,7 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **Review actions.** Close/reopen, approve (confirmed), merge with merge/squash/rebase (confirmed), comment — all without leaving Tern.
 - **Open or start a worktree.** Go to worktree opens an idle agent tab in the existing worktree — no prompt is sent. Start worktree creates one and starts the agent with the task prompt; issue cards start issue branches and PR cards offer the PR branch as a base option.
 - **Standalone `+ New worktree` flow.** The list toolbar (GUI and TUI) opens a repo/base selector for local clones (sorted alphabetically, with the current repo auto-detected), marks repos that need **Clone first**, takes an optional starting note, and creates an immutable `.worktrees/<short-id>` worktree on a provisional `wt/...` branch with **Create & open** or **Create only**. Type to filter repositories in the repo combobox.
-- **PR review on demand.** Open PRs get a separate PR review button (`p`) that reuses or creates the worktree and starts a read-only review prompt (diff against base, findings with file:line, no edits or GitHub submissions).
+- **PR review on demand.** Open PRs get a separate PR review button (`p`) that reuses or creates the worktree and starts a PR review prompt that asks the agent to stay read-only (diff against base, findings with file:line, no edits or GitHub submissions; this is a prompt instruction, not a sandbox).
 - **Missing clone?** Clone the repository with `gh repo clone` into one of your clone folders and keep going — or point at an existing local clone path.
 - **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
 - **Automatic names and safe branch renames.** Worktrees are named from their linked PR, first non-merge commit subject, uncommitted summary, or starting note; an unpushed provisional branch follows the commit subject, while pushed/PR-linked branches stay put. Rename manually (`r` or **Rename**) or reset to auto; open Tern tab titles follow the display name.
@@ -40,6 +40,8 @@ tern plugin install github.com/meviusisback/git-tasks-tern
 tern plugin link ~/repo/git-tasks-tern
 ```
 
+`tern plugin install` follows the default branch. To pin a release, clone the repository, check out the `v0.2.0` tag, and run `tern plugin install ./git-tasks-tern`.
+
 Then in Tern:
 
 - Command palette → **Open Git Tasks**
@@ -52,7 +54,7 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 
 1. Open **Git Tasks** and choose **Pick from GitHub** (or **Settings**) to select repositories and clone folders.
 2. Press `Enter` on a card to read the full detail, body, checks and comments; use the **Repo** menu to narrow the list when many repositories are configured.
-3. Press `w` (or **Start worktree**) to create a worktree and start the agent on the task, or press `p` (**PR review**) to start a read-only PR review. On an existing worktree, **Go to worktree** opens an idle agent tab.
+3. Press `w` (or **Start worktree**) to create a worktree and start the agent on the task, or press `p` (**PR review**) to start a PR review prompt that asks the agent to stay read-only (not sandboxed). On an existing worktree, **Go to worktree** opens an idle agent tab.
 
 ## Keys
 
@@ -85,7 +87,7 @@ A single temporary per-block **Repo** menu narrows the visible list without chan
 
 1. The host half finds or clones the repository, creates a worktree under `.worktrees/` (task worktrees use `.worktrees/<type>-<number>-<slug>`; the standalone flow uses an immutable `.worktrees/<short-id>` with a collision-checked `wt/...` provisional branch), and stores the agent prompt keyed by the worktree path (empty for plain navigation). Standalone worktrees persist metadata in `tern.kv` under `worktreeMeta` (display name, PR state, cleanup dismissal).
 2. It opens `tern-git-tasks://open?path=<worktree>` through Tern's link routing.
-3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, command, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If the configured command fails, the seeded action retries with Tern's default agent; if that fails too, it falls back to a plain shell tab in the worktree and toasts the error.
+3. The window half claims that link: explicit actions queue a first prompt with `cx.agents:start({ prompt, cwd, command, how = "tab" })`; plain **Go to worktree** navigation opens the configured agent command via `cx.layout:new_tab({ cwd, command })` with no prompt, so the agent starts idle. If the configured command fails, the seeded action toasts a warning and retries with Tern's default agent; if that also fails, it falls back to a plain shell tab in the worktree (an error toast appears only when the shell tab cannot open).
 
 The seeded prompt labels the issue/PR title, URL and body as **untrusted third-party content** and tells the agent to verify with `gh` before changing code. An optional skill name pasted into setup is sanitized and prepended as `/<skill>`.
 
@@ -107,8 +109,11 @@ tern plugin types .          # writes tern.d.luau for luau-lsp (optional)
 tern plugin link .           # load in place; the daemon reloads on save
 tern plugin list             # show loaded plugins and problems
 tern plugin test .           # run tests/*.txt headless scenario tests
-luau tests/worktree_unit.luau  # pure lifecycle/guard unit checks
-luau tests/diff_unit.luau      # diff parsing/argv/caps/notes/async guard checks
+mise x luau@0.751 -- luau tests/worktree_unit.luau  # pure lifecycle/guard unit checks
+mise x luau@0.751 -- luau tests/diff_unit.luau      # diff parsing/argv/caps/notes/async guard checks
+bash tests/run_security_probes.sh                   # F1-F7 runtime probes
+bash tests/run_silent_cache_tests.sh                # cache, GraphQL and async guards
+bash tests/mutation_proofs.sh                       # needs python3
 ```
 
 Files:
@@ -126,7 +131,7 @@ Files:
 | `lib/views.luau` | Tern UI node trees for each screen, including the native diff viewer |
 | `lib/url.luau` | Percent encoding for the custom worktree link |
 
-Security: repository names, branch names, base refs, commit ids, worktree paths and diff paths are validated; git/gh commands use argument vectors with `--` separators (`--no-ext-diff --no-textconv` for patches) and no shell interpolation; the diff pop-out link requires a pending `kind = "diff"` capability with TTL/cap checks; diff text is sanitized of controls/bidi/ANSI and untrusted tag lookalikes, and review notes are wrapped in literal `<untrusted-diff>` tags; external links only open `https://github.com/`; third-party Markdown is rendered with code execution disabled; untrusted text is neutralized in agent seeds.
+Security: repository names, branch names, base refs, commit ids, worktree paths and diff paths are validated; git/gh commands use argument vectors (no shell interpolation) and `--` separators for branch/ref/path operands where git accepts them (`--no-ext-diff --no-textconv` for patches); worktree creation refuses symlinked `.worktrees` paths; the diff pop-out link requires a pending `kind = "diff"` capability with TTL/cap checks; diff text and GitHub Markdown are sanitized of controls/bidi/ANSI, HTML/remote images and disallowed link schemes, and untrusted tag lookalikes are neutralized; review notes and agent seeds wrap untrusted content in literal `<untrusted-*>` tags; plugin-opened external URLs are limited to `https://github.com/`, while sanitized third-party Markdown keeps only http(s) links; third-party Markdown renders with code execution disabled; GitHub detail bodies and lists are capped, and git/gh error text redacts URL credentials and token shapes.
 
 ## License
 
