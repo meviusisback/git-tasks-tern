@@ -394,6 +394,65 @@ do
 	eq("F2 window agent prompt text", win.agent_starts[1] and win.agent_starts[1].prompt, "do the task")
 	check("F2 window consumes prompt entry", win.kv.pendingOpen == nil)
 
+	-- Diff pop-out link: capability-checked pending entry (`kind = "diff"`).
+	local path_diff = "/tmp/worktrees/diff"
+	reset_win()
+	add_win_meta(path_diff)
+	win.kv.pendingOpen = { [path_diff] = { prompt = "", kind = "diff", at = os.time() } }
+	local diff_decision = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode(path_diff) }, win_cx)
+	check("F2 window diff route returns block decision", type(diff_decision) == "table" and diff_decision.block == "git-tasks.diff", tostring(diff_decision and diff_decision.block))
+	check("F2 window diff route passes path arg", type(diff_decision) == "table" and type(diff_decision.args) == "table" and diff_decision.args[1] == path_diff)
+	check("F2 window diff route consumes pending entry", win.kv.pendingOpen == nil)
+	eq("F2 window diff route opens no agent tab", #win.opened, 0)
+
+	-- crafted diff link without pending -> refused, handled
+	reset_win()
+	add_win_meta(path_diff)
+	local d_unq = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode(path_diff) }, win_cx)
+	check("F2 window diff unqueued refused", type(d_unq) == "table" and d_unq.handled == true and d_unq.block == nil)
+	eq("F2 window diff unqueued toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link is not pending")
+
+	-- open payload cannot be used as a diff capability and is not consumed
+	reset_win()
+	add_win_meta(path_diff)
+	win.kv.pendingOpen = { [path_diff] = { prompt = "", at = os.time() } }
+	local d_wrong = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode(path_diff) }, win_cx)
+	check("F2 window diff rejects open-kind payload", type(d_wrong) == "table" and d_wrong.handled == true and d_wrong.block == nil)
+	eq("F2 window diff wrong-kind toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link is not pending")
+	check("F2 window diff wrong-kind keeps open entry", win.kv.pendingOpen and win.kv.pendingOpen[path_diff] ~= nil)
+
+	-- diff payload cannot be used as an open capability and is not consumed
+	reset_win()
+	add_win_meta(path_diff)
+	win.kv.pendingOpen = { [path_diff] = { prompt = "", kind = "diff", at = os.time() } }
+	win.handler({ url = "tern-git-tasks://open?path=" .. url.encode(path_diff) }, win_cx)
+	eq("F2 window open rejects diff-kind payload", #win.opened, 0)
+	eq("F2 window open no agent on diff payload", #win.agent_starts, 0)
+	eq("F2 window open wrong-kind toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link is not pending")
+	check("F2 window open wrong-kind keeps diff entry", win.kv.pendingOpen and win.kv.pendingOpen[path_diff] ~= nil)
+
+	-- expired diff payload is refused and removed
+	reset_win()
+	add_win_meta(path_diff)
+	win.kv.pendingOpen = { [path_diff] = { prompt = "", kind = "diff", at = os.time() - util.PENDING_OPEN_TTL - 5 } }
+	local d_exp = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode(path_diff) }, win_cx)
+	check("F2 window diff expired refused", type(d_exp) == "table" and d_exp.handled == true and d_exp.block == nil)
+	eq("F2 window diff expired toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link has expired")
+	check("F2 window diff expired removed", win.kv.pendingOpen == nil)
+
+	-- diff link unknown worktree metadata fails closed (PR #1 capability check kept)
+	reset_win()
+	win.kv.pendingOpen = { [path_diff] = { prompt = "", kind = "diff", at = os.time() } }
+	local d_unknown = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode(path_diff) }, win_cx)
+	check("F2 window diff unknown meta refused", type(d_unknown) == "table" and d_unknown.handled == true and d_unknown.block == nil)
+	eq("F2 window diff unknown meta toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link points to an unknown worktree path")
+
+	-- diff link unsafe traversal is refused before pending checks
+	reset_win()
+	local d_unsafe = win.handler({ url = "tern-git-tasks://diff?path=" .. url.encode("/tmp/worktrees/../evil") }, win_cx)
+	check("F2 window diff unsafe refused", type(d_unsafe) == "table" and d_unsafe.handled == true and d_unsafe.block == nil)
+	eq("F2 window diff unsafe toast", win.toasts[1] and win.toasts[1].title, "Git Tasks link has an unsafe worktree path")
+
 	-- Load host.luau with a fake Tern host API.
 	local host_rt = {
 		kv = {},
@@ -441,8 +500,12 @@ do
 			},
 			on = function() end,
 			block = {
-				define = function(_, def)
-					host_rt.def = def
+				define = function(id, def)
+					host_rt.defs = host_rt.defs or {}
+					host_rt.defs[id] = def
+					if id == "tasks" then
+						host_rt.def = def
+					end
 				end,
 			},
 			pane = {
@@ -602,6 +665,102 @@ do
 	check("F6 mkdir failure stops before clone", not clone_started)
 	has("F6 mkdir failure reported", tostring(host_state.setupError or ""), "Could not create clone folder")
 	eq("F6 mkdir failure clears busy", host_state.setupBusy, false)
+
+	-- PR 2 diff guard: diffGen generation abort + alive(state) fail-closed.
+	do
+		local diff_path = "/tmp/repo/.worktrees/w1"
+		host_rt.panes = { { pane = 77 } }
+		host_rt.toasts = {}
+		host_rt.opened = {}
+		host_rt.exists = function(path)
+			return path == diff_path or path == "/tmp/repo"
+		end
+		host_rt.kv = {
+			worktreeMeta = {
+				[diff_path] = {
+					repo = "owner/repo",
+					repoRoot = "/tmp/repo",
+					displayName = "Diff worktree",
+					nameSource = "auto",
+					provisionalBranch = true,
+					createdAt = 1,
+				},
+			},
+		}
+		tern.sha256 = function(_s) return string.rep("a", 64) end
+		local calls: { { argv: { string }, cb: (any) -> () } } = {}
+		host_rt.process_handler = function(argv, _opts, cb)
+			table.insert(calls, { argv = argv, cb = cb })
+		end
+		host_state.retired = false
+		host_state.mode = "list"
+		host_state.focus = nil
+		host_state.items = {
+			{ kind = "worktree", repo = "owner/repo", repoRoot = "/tmp/repo", path = diff_path, branch = "wt/w1", title = "wt/w1", number = 0, state = "OPEN" },
+		}
+		host_state.filter = { state = "open", kind = "all", sort = "updated", group = false }
+		local token = util.item_token(host_state.items[1])
+		host_rt.def.event(host_state, { ev = "action", act = "wt.diff:" .. token }, host_cx)
+		eq("diff mode opens inline", host_state.mode, "diff")
+		check("diff phase 1 starts", #calls >= 1 and host_state.diffPhase == "phase1")
+		local gen1 = host_state.diffGen
+		-- The Phase 1 numstat callback is the third pending process.
+		local old_cb = calls[3] and calls[3].cb
+		-- Refresh bumps diffGen; fire old callback and assert it is ignored.
+		host_rt.def.key(host_state, { name = "r", ctrl = false, alt = false, shift = false, meta = false }, host_cx)
+		check("diff refresh bumps generation", host_state.diffGen > gen1)
+		local calls_after_refresh = #calls
+		host_state.diffFiles = {}
+		host_state.diffError = nil
+		host_state.diffPhase = "phase1"
+		if old_cb then
+			old_cb({ status = 0, stdout = "1\t0\tstale.txt\0", stderr = "", timed_out = false })
+		end
+		if not old_cb then
+			check("diff phase1 numstat callback captured", false)
+		end
+		eq("stale diff callback does not add files", #host_state.diffFiles, 0)
+		eq("stale diff callback does not launch work", #calls, calls_after_refresh)
+		eq("stale diff callback keeps phase", host_state.diffPhase, "phase1")
+		-- Alive fail-closed: pane gone rejects current generation callback and retires.
+		local dead_cb = calls[#calls] and calls[#calls].cb
+		host_rt.panes = {}
+		if dead_cb then
+			dead_cb({ status = 0, stdout = "1\t0\tdead.txt\0", stderr = "", timed_out = false })
+		end
+		eq("dead pane diff callback does not add files", #host_state.diffFiles, 0)
+		eq("dead pane diff retires block", host_state.retired, true)
+		-- Popout queues a diff capability and opens the diff link.
+		host_rt.panes = { { pane = 77 } }
+		host_state.retired = false
+		host_rt.kv.pendingOpen = nil
+		host_state.mode = "diff"
+		host_state.diffBlock = false
+		host_state.diffPath = diff_path
+		host_state.diffBranch = "wt/w1"
+		host_rt.def.event(host_state, { ev = "action", act = "diff.popout" }, host_cx)
+		local q = host_rt.kv.pendingOpen and host_rt.kv.pendingOpen[diff_path]
+		check("diff popout queue kind diff", type(q) == "table" and q.kind == "diff", tostring(q and q.kind))
+		check("diff popout link opened", type(host_rt.opened[1]) == "string" and string.find(host_rt.opened[1], "tern-git-tasks://diff?path=", 1, true) ~= nil)
+
+		-- F4: unregistered-but-existing path must fail closed on refresh/scope load.
+		local unreg = "/tmp/repo/.worktrees/unregistered"
+		host_rt.exists = function(path)
+			return path == diff_path or path == "/tmp/repo" or path == unreg
+		end
+		calls = {}
+		host_state.diffPath = unreg
+		host_state.diffFiles = {}
+		host_state.diffError = nil
+		host_rt.def.key(host_state, { name = "r", ctrl = false, alt = false, shift = false, meta = false }, host_cx)
+		eq("unregistered diff refresh phase error", host_state.diffPhase, "error")
+		has("unregistered diff refresh error", tostring(host_state.diffError or ""), "not registered")
+		eq("unregistered diff refresh launches no git", #calls, 0)
+		if host_rt.defs and host_rt.defs.diff then
+			local bad_diff = host_rt.defs.diff.init(host_cx, { unreg }, nil)
+			has("unregistered diff block init error", tostring(bad_diff.diffError or ""), "not registered")
+		end
+	end
 end
 
 -- ---------------------------------------------------------------------------

@@ -12,3 +12,9 @@ id = "tasks"
 title = "Git Tasks"
 icon = "list"
 palette = false
+
+[[blocks]]
+id = "diff"
+title = "Diff"
+icon = "diff"
+palette = false
