@@ -231,8 +231,12 @@ local function make_env()
 		},
 		on = function() end,
 		block = {
-			define = function(_, def: any)
-				env.def = def
+			define = function(id: any, def: any)
+				env.blocks = env.blocks or {}
+				env.blocks[id] = def
+				if id == "tasks" then
+					env.def = def
+				end
 			end,
 		},
 		pane = {
