@@ -1182,6 +1182,18 @@ function views.settings(state: any, _cx: BlockCx): BlockView
 	}
 end
 
+function views.new_worktree_entries(state: any): { any }
+	local out: { any } = {}
+	local q = string.lower(util.trim(state.nwRepoQuery or ""))
+	for _, e in (state.nwEntries or {}) do
+		local repo = worktree.safe_text(e.repo, 200)
+		if q == "" or string.find(string.lower(repo), q, 1, true) ~= nil then
+			table.insert(out, e)
+		end
+	end
+	return out
+end
+
 local function picker_row(state: any, r: any): Node
 	local repo = worktree.safe_text(r.repo, 200)
 	local selected = false
@@ -1430,7 +1442,8 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 	end
 	local repo_options: { any } = {}
 	local selected_entry: any = nil
-	for _, e in entries do
+	local visible_entries = views.new_worktree_entries(state)
+	for _, e in visible_entries do
 		local safe_repo = worktree.safe_text(e.repo, 200)
 		local detail = if e.root and not e.missing then worktree.safe_text(e.root, 500) else "not cloned locally"
 		table.insert(repo_options, {
@@ -1438,8 +1451,11 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 			label = if e.missing then safe_repo .. " (not cloned)" else safe_repo,
 			detail = detail,
 		})
+	end
+	for _, e in entries do
 		if e.repo == state.nwRepo then
 			selected_entry = e
+			break
 		end
 	end
 	table.insert(main_children, with_key(ui.text({ ui.span("Repository", "muted strong") }), "lbl_nwRepo"))
@@ -1447,9 +1463,14 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 		variant = "field",
 		size = "sm",
 		aria = "Repository",
+		search = true,
+		open = state.nwRepoOpen == true,
+		active = state.nwRepoActive,
+		query = state.nwRepoQuery or "",
+		total = #entries,
 		value = state.nwRepo,
 		options = repo_options,
-		placeholder = "Choose a repository",
+		placeholder = "Find a repository…",
 		disabled = state.nwCloning or state.nwBusy,
 	}), "nwRepo"))
 
@@ -1532,10 +1553,13 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 		button("Back", "newWorktree.back", { size = "sm", icon = "arrow-left", disabled = state.nwBusy or state.nwCloning }),
 	}))
 
+	local hint = if state.nwRepoOpen
+		then "Type to filter  ↑↓ move  Enter select  Esc close"
+		else "Tab note field  / find repository  type to search  Esc back"
 	return {
 		main = ui.col(main_children),
 		dock = ui.col({
-			ui.text({ ui.span("Tab next field  Enter primary action  Esc back", "dim") }),
+			ui.text({ ui.span(hint, "dim") }),
 		}),
 	}
 end

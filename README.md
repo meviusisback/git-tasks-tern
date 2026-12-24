@@ -12,7 +12,7 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **Orca-style detail.** Open any card for meta, body, labels, assignees, reviewers, checks, merge state and comments rendered as Markdown (code blocks never offer Run for third-party text).
 - **Review actions.** Close/reopen, approve (confirmed), merge with merge/squash/rebase (confirmed), comment — all without leaving Tern.
 - **Open or start a worktree.** Go to worktree opens an idle agent tab in the existing worktree — no prompt is sent. Start worktree creates one and starts the agent with the task prompt; issue cards start issue branches and PR cards offer the PR branch as a base option.
-- **Standalone `+ New worktree` flow.** The list toolbar (GUI and TUI) opens a repo/base selector for local clones, marks repos that need **Clone first**, takes an optional starting note, and creates an immutable `.worktrees/<short-id>` worktree on a provisional `wt/...` branch with **Create & open** or **Create only**.
+- **Standalone `+ New worktree` flow.** The list toolbar (GUI and TUI) opens a repo/base selector for local clones (sorted alphabetically, with the current repo auto-detected), marks repos that need **Clone first**, takes an optional starting note, and creates an immutable `.worktrees/<short-id>` worktree on a provisional `wt/...` branch with **Create & open** or **Create only**. Type to filter repositories in the repo combobox.
 - **PR review on demand.** Open PRs get a separate PR review button (`p`) that reuses or creates the worktree and starts a read-only review prompt (diff against base, findings with file:line, no edits or GitHub submissions).
 - **Missing clone?** Clone the repository with `gh repo clone` into one of your clone folders and keep going — or point at an existing local clone path.
 - **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
@@ -64,7 +64,7 @@ If `gh` is in a non-standard location, set `GIT_TASKS_GH=/path/to/gh` in Tern's 
 | Diff | `Esc`/`b` back (inline), `r` refresh, `t` file tree, `u` unified, `s` split, `w` wrap, `h` hide whitespace; line click copies `path:line`, Shift-click queues an `<untrusted-diff>` review note; header has scope/commit/base, Expand/Collapse all, File tree, Pop out |
 | Comment editor | type, `Enter` newline, `Ctrl+Enter` post, `Esc` leave |
 | Worktree setup | `Tab` next field, `Enter` primary action, `Esc` back |
-| New worktree | `Tab` note field, buttons for `Create & open`, `Create only`, `Clone first`; `Esc` back |
+| New worktree | type or `/` to filter repositories, `↑`/`↓` + `Enter` pick repo, `Tab` note field, buttons for `Create & open`, `Create only`, `Clone first`; `Esc` back/close search |
 | Rename worktree | `Tab` name field, `Enter` save, `Reset to auto`, `Esc` cancel |
 | Cleanup | buttons for `Delete worktree` / `Force delete (discard local changes)` / `Cancel`; `Esc` cancel |
 | Settings | `e` repositories, `r` clone folders, `p` pick from GitHub, `Ctrl+S` save, `Tab` fields, `Esc` leave field/back |

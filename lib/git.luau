@@ -91,6 +91,39 @@ done
 	end)
 end
 
+-- Detects the repository at `dir`: its worktree's `origin` remote, or the
+-- checkout folder name when there is no parseable remote. Calls `cb(nil)`
+-- outside a git checkout. The directory is passed as an argument, never a shell.
+function git.detect_repo(dir: string, cb: (string?) -> ()): ()
+	if type(dir) ~= "string" or dir == "" or string.find(dir, "%c") then
+		cb(nil)
+		return
+	end
+	run({ "git", "-C", dir, "rev-parse", "--show-toplevel" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil)
+			return
+		end
+		local root = util.trim(split_lines(result.stdout or "")[1] or "")
+		if root == "" or string.find(root, "%c") then
+			cb(nil)
+			return
+		end
+		run({ "git", "-C", root, "config", "--get", "remote.origin.url" }, 10000, function(remote_result: any)
+			local remote = ""
+			if not remote_result.spawn_error and not remote_result.timed_out and remote_result.status == 0 then
+				remote = util.trim(split_lines(remote_result.stdout or "")[1] or "")
+			end
+			local repo = util.remote_to_repo(remote) or util.basename(root)
+			if repo == "" or string.find(repo, "%c") then
+				cb(nil)
+				return
+			end
+			cb(repo)
+		end)
+	end)
+end
+
 function git.list_worktrees(repo_root: string, cb: ({ { path: string, branch: string } }, string?) -> ()): ()
 	run({ "git", "-C", repo_root, "worktree", "list", "--porcelain" }, 20000, function(result: any)
 		if result.spawn_error or result.timed_out or result.status ~= 0 then

@@ -70,6 +70,7 @@ local function retire(state: State)
 	state.setupGen += 1
 	state.pickerGen += 1
 	state.nwScanGen += 1
+	state.nwDetectGen += 1
 	state.nwBaseGen += 1
 	state.wtCreateGen += 1
 	state.wtMetaGen += 1
@@ -1801,6 +1802,14 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 				table.insert(entries, { repo = c.repo, root = c.path, missing = false })
 			end
 		end
+		table.sort(entries, function(a: any, b: any): boolean
+			local la = string.lower(tostring(a.repo or ""))
+			local lb = string.lower(tostring(b.repo or ""))
+			if la ~= lb then
+				return la < lb
+			end
+			return tostring(a.repo or "") < tostring(b.repo or "")
+		end)
 		state.nwEntries = entries
 		local selected = ""
 		local wanted = util.trim(preselect_repo or "")
@@ -1828,6 +1837,18 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 			end
 		end
 		if selected == "" then
+			local detected = util.trim(state.nwDetectedRepo or "")
+			if detected ~= "" then
+				local wanted_lower = string.lower(detected)
+				for _, e in entries do
+					if string.lower(tostring(e.repo or "")) == wanted_lower then
+						selected = e.repo
+						break
+					end
+				end
+			end
+		end
+		if selected == "" then
 			local local_repos = {}
 			for _, e in entries do
 				if e.root and not e.missing then
@@ -1843,6 +1864,7 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 			end
 		end
 		state.nwRepo = selected
+		state.nwRepoActive = selected
 		local entry: any = nil
 		for _, e in entries do
 			if e.repo == selected then
@@ -1871,21 +1893,46 @@ local function open_new_worktree(state: State)
 	state.nwBaseError = nil
 	state.nwBusy = false
 	state.nwCloning = false
+	state.nwLoading = true
 	state.nwEntries = {}
 	state.nwRepo = ""
+	state.nwRepoOpen = false
+	state.nwRepoQuery = ""
+	state.nwRepoActive = nil
+	state.nwDetectedRepo = nil
 	state.nwBaseRefs = {}
 	state.nwBase = ""
 	state.nwBaseLoading = false
 	state.focus = nil
 	state.wtCreateGen += 1
+	state.nwDetectGen += 1
+	local detect_gen = state.nwDetectGen
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
-	scan_new_worktree_repos(state, nil)
+	local cwd = cx.cwd
+	local function start_scan()
+		if not alive(state) or state.mode ~= "newWorktree" or state.nwDetectGen ~= detect_gen then
+			return
+		end
+		scan_new_worktree_repos(state, nil)
+	end
+	if type(cwd) == "string" and cwd ~= "" then
+		git.detect_repo(cwd, function(repo: string?)
+			if not alive(state) or state.mode ~= "newWorktree" or state.nwDetectGen ~= detect_gen then
+				return
+			end
+			state.nwDetectedRepo = repo
+			start_scan()
+		end)
+	else
+		scan_new_worktree_repos(state, nil)
+	end
 end
 
 local function new_worktree_back(state: State)
 	local cx = state.cx
 	state.nwScanGen += 1
+	state.nwDetectGen += 1
 	state.nwBaseGen += 1
 	state.wtCreateGen += 1
 	state.mode = "list"
@@ -1894,14 +1941,105 @@ local function new_worktree_back(state: State)
 	state.nwLoading = false
 	state.nwError = nil
 	state.nwBaseError = nil
+	state.nwRepoOpen = false
+	state.nwRepoQuery = ""
+	state.nwRepoActive = nil
+	state.nwDetectedRepo = nil
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
 end
 
+local function new_worktree_filtered_repos(state: State): { string }
+	local out: { string } = {}
+	for _, e in views.new_worktree_entries(state) do
+		table.insert(out, tostring(e.repo))
+	end
+	return out
+end
+
+local function new_worktree_sync_active(state: State)
+	local repos = new_worktree_filtered_repos(state)
+	if #repos == 0 then
+		state.nwRepoActive = nil
+		return
+	end
+	for _, repo in repos do
+		if repo == state.nwRepoActive then
+			return
+		end
+	end
+	for _, repo in repos do
+		if repo == state.nwRepo then
+			state.nwRepoActive = repo
+			return
+		end
+	end
+	state.nwRepoActive = repos[1]
+end
+
+local function new_worktree_query_changed(state: State)
+	local repos = new_worktree_filtered_repos(state)
+	state.nwRepoActive = if repos[1] then repos[1] else nil
+end
+
+local function new_worktree_open_repo(state: State, initial_query: string?)
+	local cx = state.cx
+	if state.nwCloning or state.nwBusy then
+		return
+	end
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	state.nwRepoOpen = true
+	state.nwRepoQuery = initial_query or ""
+	if (state.nwRepoQuery or "") == "" then
+		state.nwRepoActive = state.nwRepo
+	else
+		state.nwRepoActive = nil
+	end
+	new_worktree_sync_active(state)
+	cx:render()
+end
+
+local function new_worktree_close_repo(state: State)
+	state.nwRepoOpen = false
+	state.nwRepoQuery = ""
+	state.nwRepoActive = state.nwRepo
+	state.cx:render()
+end
+
+local function new_worktree_move_active(state: State, delta: number): boolean
+	local repos = new_worktree_filtered_repos(state)
+	if #repos == 0 then
+		state.nwRepoActive = nil
+		return false
+	end
+	local idx = 0
+	for i, repo in repos do
+		if repo == state.nwRepoActive then
+			idx = i
+			break
+		end
+	end
+	if idx == 0 then
+		idx = if delta > 0 then 0 else 1
+	end
+	local target = math.clamp(idx + delta, 1, #repos)
+	state.nwRepoActive = repos[target]
+	return true
+end
+
 local function new_worktree_select_repo(state: State, repo: string)
+	local same = repo == state.nwRepo
 	state.nwRepo = repo
+	state.nwRepoOpen = false
+	state.nwRepoQuery = ""
+	state.nwRepoActive = repo
 	state.nwError = nil
+	if same then
+		state.cx:render()
+		return
+	end
 	local entry: any = nil
 	for _, e in (state.nwEntries or {}) do
 		if e.repo == repo then
@@ -3650,11 +3788,63 @@ end
 
 local function handle_new_worktree_key(state: State, key: Key, cx: BlockCx): boolean
 	local k = key.name
+	if state.nwRepoOpen then
+		if k == "escape" then
+			new_worktree_close_repo(state)
+		elseif k == "up" then
+			new_worktree_move_active(state, -1)
+			cx:render()
+		elseif k == "down" then
+			new_worktree_move_active(state, 1)
+			cx:render()
+		elseif k == "enter" then
+			if state.nwRepoActive then
+				new_worktree_select_repo(state, state.nwRepoActive)
+			else
+				new_worktree_close_repo(state)
+			end
+		elseif k == "backspace" then
+			state.nwRepoQuery = remove_last_char(state.nwRepoQuery or "")
+			new_worktree_query_changed(state)
+			cx:render()
+		else
+			local typed = key.text
+			if (k == "space" or k == "paste") and (typed == nil or typed == "") then
+				typed = " "
+			end
+			if typed and typed ~= "" and not key.ctrl and not key.meta and not key.alt then
+				typed = string.gsub(typed, "[\r\n]+", " ")
+				local q = (state.nwRepoQuery or "") .. typed
+				if #q > 120 then
+					q = string.sub(q, 1, 120)
+				end
+				state.nwRepoQuery = q
+				new_worktree_query_changed(state)
+				cx:render()
+			end
+		end
+		return true
+	end
 	if k == "escape" then
 		new_worktree_back(state)
 		return true
 	elseif k == "tab" then
 		focus_field(state, cx, "newWorktreeNote")
+		return true
+	elseif k == "enter" or k == "space" or k == "down" then
+		new_worktree_open_repo(state, "")
+		return true
+	elseif k == "/" then
+		new_worktree_open_repo(state, "")
+		return true
+	end
+	local typed = key.text
+	if k == "paste" and (typed == nil or typed == "") then
+		typed = nil
+	end
+	if typed and typed ~= "" and not key.ctrl and not key.meta and not key.alt then
+		typed = string.gsub(typed, "[\r\n]+", " ")
+		new_worktree_open_repo(state, string.sub(typed, 1, 120))
 		return true
 	end
 	return false
@@ -4022,6 +4212,16 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "toggle" and ev.id == "main.nwRepo" then
+		if type(ev.open) == "boolean" then
+			if ev.open then
+				new_worktree_open_repo(state, "")
+			elseif state.nwRepoOpen then
+				new_worktree_close_repo(state)
+			end
+		end
+		return
+	end
 	if ev.ev == "change" and ev.id == "main.nwBase" then
 		if type(ev.value) == "string" then
 			state.nwBase = ev.value
@@ -4210,10 +4410,15 @@ local def: BlockDef<State> = {
 			query = "",
 			focus = nil,
 			nwScanGen = 0,
+			nwDetectGen = 0,
 			nwBaseGen = 0,
 			nwLoading = false,
 			nwEntries = {},
 			nwRepo = "",
+			nwRepoOpen = false,
+			nwRepoQuery = "",
+			nwRepoActive = nil,
+			nwDetectedRepo = nil,
 			nwBaseRefs = {},
 			nwBase = "",
 			nwBaseLoading = false,
