@@ -74,9 +74,43 @@ local function update(ui, model)
 				ui.attr(close_btn, "aria-disabled", "false")
 			end
 			ui.text("chev" .. tostring(i), if is_group then (if collapsed then "▸" else "▾") else "")
+			if is_group then
+				local label = tostring(item.title or "")
+				local initial = string.upper(string.sub(label, 1, 1))
+				if initial == "" then
+					initial = "?"
+				end
+				ui.classes("dot" .. tostring(i), "ts-avatar")
+				ui.text("dot" .. tostring(i), initial)
+			else
+				ui.classes("dot" .. tostring(i), "ts-dot")
+				ui.text("dot" .. tostring(i), "")
+			end
 			ui.text("title" .. tostring(i), tostring(item.title or "Thread"))
 			ui.text("meta" .. tostring(i), tostring(item.meta or ""))
 			ui.text("tail" .. tostring(i), tostring(item.tail or ""))
+			local pr_badge = "prBadge" .. tostring(i)
+			local pr_num = tonumber(item.prNumber)
+			if pr_num and pr_num > 0 and not is_group then
+				local pstate = string.upper(tostring(item.prState or ""))
+				local badge_cls = "ts-pr-badge"
+				if pstate == "OPEN" then
+					badge_cls ..= " is-open"
+				elseif pstate == "MERGED" then
+					badge_cls ..= " is-merged"
+				elseif pstate == "CLOSED" then
+					badge_cls ..= " is-closed"
+				else
+					badge_cls ..= " is-unknown"
+				end
+				ui.classes(pr_badge, badge_cls)
+				ui.text(pr_badge, "#" .. tostring(pr_num))
+				ui.attr(pr_badge, "title", "PR #" .. tostring(pr_num) .. (if pstate ~= "" then " · " .. pstate else ""))
+			else
+				ui.classes(pr_badge, "ts-pr-badge ts-hidden")
+				ui.text(pr_badge, "")
+				ui.unset(pr_badge, "title")
+			end
 			if item.dirty == true and not is_group then
 				ui.classes("dirty" .. tostring(i), "ts-dirty")
 				ui.attr("dirty" .. tostring(i), "title", "Uncommitted changes")
@@ -89,6 +123,11 @@ local function update(ui, model)
 			ui.classes(row, "ts-item ts-hidden")
 			ui.classes(settle_btn, "ts-act ts-act-settle ts-hidden")
 			ui.classes(close_btn, "ts-act ts-act-close ts-hidden")
+			ui.classes("dot" .. tostring(i), "ts-dot")
+			ui.text("dot" .. tostring(i), "")
+			ui.classes("prBadge" .. tostring(i), "ts-pr-badge ts-hidden")
+			ui.text("prBadge" .. tostring(i), "")
+			ui.unset("prBadge" .. tostring(i), "title")
 			ui.classes("dirty" .. tostring(i), "ts-dirty ts-hidden")
 			ui.unset("dirty" .. tostring(i), "title")
 			ui.attr(settle_btn, "disabled", "disabled")
@@ -200,6 +239,8 @@ return {
 			ui.classes("title" .. tostring(i), "ts-title")
 			ui.el("meta" .. tostring(i), "body" .. tostring(i), "span")
 			ui.classes("meta" .. tostring(i), "ts-meta")
+			ui.el("prBadge" .. tostring(i), row, "span")
+			ui.classes("prBadge" .. tostring(i), "ts-pr-badge ts-hidden")
 			ui.el("dirty" .. tostring(i), row, "span")
 			ui.classes("dirty" .. tostring(i), "ts-dirty ts-hidden")
 			ui.attr("dirty" .. tostring(i), "aria-label", "Uncommitted changes")

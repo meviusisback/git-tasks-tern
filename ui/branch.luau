@@ -61,6 +61,11 @@ local function update(ui, m)
 	local repo = tostring(model.repo or "")
 	ui.text("repo", if repo ~= "" then repo else "git checkout")
 	ui.attr("repo", "title", repo)
+	local repo_initial = string.upper(string.sub(repo ~= "" and repo or "G", 1, 1))
+	if repo_initial == "" then
+		repo_initial = "G"
+	end
+	ui.text("repoIcon", repo_initial)
 
 	local branch = tostring(model.branch or "")
 	ui.text("branch", if branch ~= "" then branch else "detached")
@@ -87,15 +92,41 @@ local function update(ui, m)
 	end
 
 	local has_diff = model.hasDiff == true
-	hidden(ui, "diffRow", "bp-row bp-diff-row", not has_diff)
-	if has_diff then
-		ui.text("diffAdds", "+" .. tostring(model.adds or 0))
-		ui.text("diffDels", "-" .. tostring(model.dels or 0))
-		local base = tostring(model.base or "")
-		ui.text("diffBase", if base ~= "" then "vs " .. base else "")
+	local adds = math.max(0, tonumber(model.adds) or 0)
+	local dels = math.max(0, tonumber(model.dels) or 0)
+	local changes = math.max(0, tonumber(model.changes) or 0)
+	local ext_changes = math.max(0, tonumber(model.untracked) or 0)
+	local base = tostring(model.base or "")
+	local show_stats = adds > 0 or dels > 0
+	local diff_parts: { string } = {}
+	local file_count = math.max(changes, ext_changes)
+	if file_count > 0 then
+		table.insert(diff_parts, tostring(file_count) .. (if file_count == 1 then " file" else " files"))
 	end
+	if base ~= "" then
+		table.insert(diff_parts, "vs " .. base)
+	end
+	local diff_meta = table.concat(diff_parts, " · ")
 
 	local pr = if type(model.pr) == "table" then model.pr else nil
+	-- The diff summary lives in the PR box when a PR is shown; otherwise it
+	-- stays in the branch summary. Never render both at once.
+	hidden(ui, "diffRow", "bp-row bp-diff-row", not has_diff or pr ~= nil)
+	if has_diff and pr == nil then
+		if show_stats then
+			hidden(ui, "diffAdds", "bp-adds", false)
+			hidden(ui, "diffDels", "bp-dels", false)
+			ui.text("diffAdds", "+" .. tostring(adds))
+			ui.text("diffDels", "-" .. tostring(dels))
+		else
+			hidden(ui, "diffAdds", "bp-adds", true)
+			hidden(ui, "diffDels", "bp-dels", true)
+			ui.text("diffAdds", "")
+			ui.text("diffDels", "")
+		end
+		ui.text("diffBase", diff_meta)
+	end
+
 	hidden(ui, "prBox", "bp-pr", pr == nil)
 	if pr ~= nil then
 		local number = tostring(pr.number or "")
@@ -143,6 +174,22 @@ local function update(ui, m)
 		else
 			ui.text("review", "")
 			hidden(ui, "review", "bp-pr-meta", true)
+		end
+
+		hidden(ui, "prDiff", "bp-pr-diff-row", not has_diff)
+		if has_diff then
+			if show_stats then
+				hidden(ui, "prDiffAdds", "bp-adds", false)
+				hidden(ui, "prDiffDels", "bp-dels", false)
+				ui.text("prDiffAdds", "+" .. tostring(adds))
+				ui.text("prDiffDels", "-" .. tostring(dels))
+			else
+				hidden(ui, "prDiffAdds", "bp-adds", true)
+				hidden(ui, "prDiffDels", "bp-dels", true)
+				ui.text("prDiffAdds", "")
+				ui.text("prDiffDels", "")
+			end
+			ui.text("prDiffMeta", diff_meta)
 		end
 	end
 
@@ -248,6 +295,8 @@ return {
 		ui.attr("head", "type", "button")
 		ui.attr("head", "aria-expanded", "true")
 		ui.bind("head", "click")
+		ui.el("repoIcon", "head", "span")
+		ui.classes("repoIcon", "bp-avatar")
 		ui.el("headText", "head", "div")
 		ui.classes("headText", "bp-head-text")
 		ui.el("repo", "headText", "span")
@@ -315,6 +364,14 @@ return {
 		ui.classes("checks", "bp-pr-meta")
 		ui.el("review", "prMeta", "span")
 		ui.classes("review", "bp-pr-meta")
+		ui.el("prDiff", "prBox", "div")
+		ui.classes("prDiff", "bp-pr-diff-row")
+		ui.el("prDiffAdds", "prDiff", "span")
+		ui.classes("prDiffAdds", "bp-adds")
+		ui.el("prDiffDels", "prDiff", "span")
+		ui.classes("prDiffDels", "bp-dels")
+		ui.el("prDiffMeta", "prDiff", "span")
+		ui.classes("prDiffMeta", "bp-diff-base")
 
 		ui.el("checking", "body", "div")
 		ui.classes("checking", "bp-meta bp-checking")
@@ -345,7 +402,7 @@ return {
 					pending_settle = true
 					ui.confirm("primary", {
 						title = "Settle this thread?",
-						message = "Closes idle panes and deletes the clean worktree. Local changes, unpushed commits, or active work keep the worktree.",
+						message = "Closes idle panes and archives the thread. Clean worktrees are cleaned up after a few days. Local changes, unpushed commits, or active work keep the worktree.",
 						confirm = "Settle",
 						cancel = "Cancel",
 						destructive = true,

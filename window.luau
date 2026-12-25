@@ -1822,7 +1822,7 @@ local function panel_build_model(): any
 	if sync == "" then
 		sync = if not has_upstream then "not pushed" else "in sync"
 	end
-	local has_diff = base ~= "" and (adds > 0 or dels > 0 or base_ahead > 0)
+	local has_diff = base ~= "" and (adds > 0 or dels > 0 or base_ahead > 0 or changes > 0 or untracked > 0)
 
 	local pr_out: any = nil
 	if type(pr) == "table" then
@@ -1872,6 +1872,8 @@ local function panel_build_model(): any
 		hasDiff = has_diff,
 		adds = adds,
 		dels = dels,
+		changes = changes,
+		untracked = untracked,
 		pr = pr_out,
 		prLoading = p.pr_loading == true,
 		prError = if type(p.pr_err) == "string" and p.pr_err ~= "" then panel_text(p.pr_err, 240) else "",
@@ -2758,10 +2760,6 @@ local function build_thread_model(cx: any): any
 				title = "Thread"
 			end
 			local parts: { string } = {}
-			if type(meta) == "table" and meta.prNumber then
-				local pr_state = string.lower(tostring(meta.prState or ""))
-				table.insert(parts, "PR #" .. tostring(meta.prNumber) .. (if pr_state ~= "" then " " .. pr_state else ""))
-			end
 			if tab.id == active_tab and branch_panel.state and type(branch_panel.state.branch) == "string"
 				and branch_panel.state.branch ~= "" then
 				table.insert(parts, worktree.safe_text(branch_panel.state.branch, 60))

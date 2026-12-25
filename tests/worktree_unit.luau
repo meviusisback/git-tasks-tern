@@ -1344,6 +1344,52 @@ test("panel_primary_upstream_divergence", function()
 	eq(flow_steps(d), "commit")
 end)
 
+test("panel_primary_base_branch_never_offers_pr", function()
+	local main_dirty = panel_state({ branch = "main", dirty = true, changes = 4, base_ahead = 0 })
+	eq(git.is_base_branch(main_dirty), true)
+	local a = git.panel_primary(main_dirty, nil, { canPr = true })
+	eq(a.kind, "flow")
+	eq(a.label, "Commit & push")
+	eq(flow_steps(a), "commit,push")
+	local main_unpushed = panel_state({ branch = "main", upstream = "origin/main", ahead = 2, base_ahead = 2 })
+	local b = git.panel_primary(main_unpushed, nil, { canPr = true })
+	eq(b.kind, "flow")
+	eq(b.label, "Push")
+	eq(flow_steps(b), "push")
+	local main_clean = panel_state({ branch = "main", upstream = "origin/main", ahead = 0, base_ahead = 0 })
+	local c = git.panel_primary(main_clean, nil, { canPr = true })
+	eq(c.kind, "unavailable")
+	assert(string.find(tostring(c.hint), "push changes directly", 1, true) ~= nil, tostring(c.hint))
+	local main_pr = git.panel_primary(main_clean, {
+		number = 12,
+		url = "https://github.com/a/b/pull/12",
+		state = "OPEN",
+	}, { canPr = true })
+	eq(main_pr.kind, "unavailable", "base branch ignores PRs")
+	assert(flow_steps(main_pr) == "")
+	local feature = panel_state({ branch = "feat/x", dirty = true })
+	eq(git.is_base_branch(feature), false)
+	eq(git.panel_primary(feature, nil, { canPr = true }).label, "Commit, push & PR")
+end)
+
+test("panel_actions_base_branch_has_no_pr_entries", function()
+	local function ids(actions: any): string
+		local out = {}
+		for _, a in actions do
+			table.insert(out, tostring(a.id))
+		end
+		return table.concat(out, ",")
+	end
+	local main_dirty = panel_state({ branch = "main", dirty = true })
+	eq(ids(git.panel_actions(main_dirty, nil, { canPr = true })), "commit,commit-push,open-folder,refresh")
+	local main_unpushed = panel_state({ branch = "main", upstream = "origin/main", ahead = 1, base_ahead = 1 })
+	eq(ids(git.panel_actions(main_unpushed, nil, { canPr = true })), "push,open-folder,refresh")
+	local main_pushed = panel_state({ branch = "main", upstream = "origin/main", ahead = 0, base_ahead = 3 })
+	eq(ids(git.panel_actions(main_pushed, nil, { canPr = true })), "open-folder,refresh")
+	local open = { number = 12, url = "https://github.com/a/b/pull/12", title = "Old", state = "OPEN" }
+	eq(ids(git.panel_actions(main_pushed, open, { canPr = true })), "open-folder,refresh", "base branch hides merge/open PR actions")
+end)
+
 test("panel_primary_unavailable_states", function()
 	local detached = git.panel_primary(panel_state({ branch = "" }), nil, { canPr = true })
 	eq(detached.kind, "unavailable")

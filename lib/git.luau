@@ -1202,8 +1202,9 @@ function git.flow_for_state(state: any, opts: any?): any
 	if not state.branch or state.branch == "" then
 		return { kind = "unavailable", label = "Unavailable", hint = "Detached HEAD", steps = {} }
 	end
-	local pr = o.pr
-	local can_pr = o.canPr ~= false
+	local on_base = git.is_base_branch(state)
+	local pr = if on_base then nil else o.pr
+	local can_pr = o.canPr ~= false and not on_base
 	local dirty = state.dirty == true
 	local upstream = tostring(state.upstream or "")
 	local has_upstream = upstream ~= ""
@@ -1259,7 +1260,9 @@ function git.flow_for_state(state: any, opts: any?): any
 		return { kind = "push-pr", label = "Push & create PR", steps = { "push", "pr" } }
 	end
 	if not can_pr then
-		return { kind = "unavailable", label = "Up to date", hint = "No GitHub PR available", steps = {} }
+		local hint = if on_base then "On " .. tostring(state.branch or "") .. "; push changes directly"
+			else "No GitHub PR available"
+		return { kind = "unavailable", label = "Up to date", hint = hint, steps = {} }
 	end
 	if not new_commits then
 		local hint = if base_label ~= "" then "No commits ahead of " .. base_label .. " for a pull request"
@@ -1336,6 +1339,10 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 				base_full = ""
 			end
 			local base = string.gsub(base_full, "^origin/", "")
+			if base ~= "" and base == tostring(state and state.branch or "") then
+				fail("cannot create a pull request from the base branch " .. base .. "; push directly instead")
+				return
+			end
 			local function create_pr(body: string)
 				local args = {
 					"pr", "create", "--repo", repo, "--head", branch,
@@ -1443,6 +1450,18 @@ local function panel_pr_base(pr: any, state: any): string
 	return base
 end
 
+-- True when the checkout is on its own base branch (e.g. `main` with base
+-- `origin/main`). Pull requests cannot be opened from base into itself;
+-- changes on that branch always go straight to the remote branch.
+function git.is_base_branch(state: any): boolean
+	if type(state) ~= "table" then
+		return false
+	end
+	local branch = tostring(state.branch or "")
+	local base = string.gsub(tostring(state.base or ""), "^origin/", "")
+	return branch ~= "" and base ~= "" and branch == base
+end
+
 -- The single next action a branch panel offers for the current checkout and
 -- PR state. Pure: callers render it and validate the returned steps.
 function git.panel_primary(state: any, pr: any, opts: any?): any
@@ -1455,6 +1474,9 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 	end
 	if type(st.branch) ~= "string" or st.branch == "" then
 		return { kind = "unavailable", label = "Unavailable", hint = "Detached HEAD", steps = {} }
+	end
+	if git.is_base_branch(st) then
+		pr = nil
 	end
 	local flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
 	if type(pr) == "table" then
@@ -1527,10 +1549,11 @@ end
 -- The secondary actions valid in the current state, in menu order.
 function git.panel_actions(state: any, pr: any, opts: any?): { any }
 	local o = opts or {}
-	local can_pr = o.canPr ~= false
-	local out: { any } = {}
 	local st = state
-	local has_pr = type(pr) == "table"
+	local on_base = git.is_base_branch(st)
+	local can_pr = o.canPr ~= false and not on_base
+	local out: { any } = {}
+	local has_pr = type(pr) == "table" and not on_base
 	local pnum = panel_pr_number(pr)
 	local pstate = panel_pr_state(pr)
 	local pr_open = has_pr and pnum ~= nil and pstate == "OPEN"
