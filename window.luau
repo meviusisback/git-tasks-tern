@@ -2675,10 +2675,13 @@ local function thread_event(ev: any, cx: any): ()
 			end
 		elseif item.kind == "thread" then
 			local pane = tonumber(item.pane)
-			if pane and cx and type(cx.layout) == "table" and type(cx.layout.focus) == "function" then
+			if pane and cx and cx.layout ~= nil and type(cx.layout.focus) == "function" then
 				pcall(function()
 					cx.layout:focus(pane)
 				end)
+				if type(schedule_thread_refresh) == "function" then
+					schedule_thread_refresh()
+				end
 			end
 		end
 		return
