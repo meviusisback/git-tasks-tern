@@ -1,0 +1,63 @@
+/* Optically center button content, keycaps, and status chips in plugin views. */
+[data-surface^='plugin.git-tasks.'] .sf-button {
+	align-items: center;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button > .sf-btn-ic,
+[data-surface^='plugin.git-tasks.'] .sf-button > .ico {
+	align-self: center;
+	margin-top: 0;
+	margin-bottom: 0;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button > .sf-btn-label {
+	margin: 0;
+	padding: 0;
+	line-height: 1;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button > .sf-kbd {
+	align-items: center;
+	align-self: center;
+	height: auto;
+	line-height: 1;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button > .sf-kbd .kbd {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	box-sizing: border-box;
+	height: 16px;
+	min-width: 16px;
+	padding: 0 4px;
+	border-radius: 4px;
+	background: var(--fill-3);
+	box-shadow: inset 0 0 0 1px var(--l2);
+	color: inherit;
+	font: 600 11px/1 var(--sans);
+	letter-spacing: 0;
+	opacity: 0.75;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button[data-variant='primary'] > .sf-kbd .kbd {
+	background: rgba(255, 255, 255, 0.18);
+	box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+	color: #fff;
+	opacity: 0.9;
+}
+
+[data-surface^='plugin.git-tasks.'] .sf-button[data-variant='quiet'] > .sf-kbd .kbd {
+	background: transparent;
+	box-shadow: inset 0 0 0 1px var(--l2);
+}
+
+/* Tern badges use line-height 1 in an 18px pill; a small bottom inset keeps
+   the visible ink (including descenders like p) centered in the pill. */
+[data-surface^='plugin.git-tasks.'] .sf-badge {
+	box-sizing: border-box;
+	align-items: center;
+	line-height: 1;
+	padding-top: 0;
+	padding-bottom: 1.5px;
+}

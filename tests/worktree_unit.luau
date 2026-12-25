@@ -1245,17 +1245,32 @@ end)
 
 -- Settled threads / archive ---------------------------------------------------
 
-local function with_settle_stores(meta_store: { [string]: any }, fn: (any) -> ())
+local function with_settle_stores(meta_store: { [string]: any }, fn: (any, any) -> ())
 	local archive: { [string]: any } = {}
+	local cleanup: { [string]: number } = {}
 	local saved = {
 		read_meta_map = worktree.read_meta_map,
+		write_meta_map = worktree.write_meta_map,
 		update_meta = worktree.update_meta,
 		remove_meta = worktree.remove_meta,
 		read_settled_map = worktree.read_settled_map,
 		write_settled_map = worktree.write_settled_map,
+		read_cleanup_requests = worktree.read_cleanup_requests,
+		write_cleanup_requests = worktree.write_cleanup_requests,
 	}
 	worktree.read_meta_map = function()
 		return copy_table(meta_store)
+	end
+	worktree.write_meta_map = function(map: any)
+		for key in pairs(meta_store) do
+			meta_store[key] = nil
+		end
+		if type(map) == "table" then
+			for key, value in map do
+				meta_store[key] = value
+			end
+		end
+		return true
 	end
 	worktree.update_meta = function(p: any, guard: (() -> boolean)?, apply: (any) -> any)
 		local key = worktree.canonical_path(p)
@@ -1302,12 +1317,29 @@ local function with_settle_stores(meta_store: { [string]: any }, fn: (any) -> ()
 		end
 		return true
 	end
-	local ok, err = pcall(fn, archive)
+	worktree.read_cleanup_requests = function()
+		return copy_table(cleanup)
+	end
+	worktree.write_cleanup_requests = function(map: any)
+		for key in pairs(cleanup) do
+			cleanup[key] = nil
+		end
+		if type(map) == "table" then
+			for key, value in map do
+				cleanup[key] = value
+			end
+		end
+		return true
+	end
+	local ok, err = pcall(fn, archive, cleanup)
 	worktree.read_meta_map = saved.read_meta_map
+	worktree.write_meta_map = saved.write_meta_map
 	worktree.update_meta = saved.update_meta
 	worktree.remove_meta = saved.remove_meta
 	worktree.read_settled_map = saved.read_settled_map
 	worktree.write_settled_map = saved.write_settled_map
+	worktree.read_cleanup_requests = saved.read_cleanup_requests
+	worktree.write_cleanup_requests = saved.write_cleanup_requests
 	if not ok then
 		error(err, 0)
 	end
@@ -1369,6 +1401,7 @@ test("agent_provider_catalog_and_command_resolution", function()
 		"agy-sandboxed",
 		"opencode-sandboxed",
 		"hermes-sandboxed",
+		"copilot-sandboxed",
 		"codex",
 		"claude",
 		"omp",
@@ -1388,6 +1421,8 @@ test("agent_provider_catalog_and_command_resolution", function()
 	eq(providers.command_for("omp-sandboxed"), "omp-sandboxed")
 	eq(providers.command_for("codex-sandboxed"), "codex --sandbox workspace-write")
 	eq(providers.command_for("claude-restricted"), "claude --restricted")
+	eq(providers.command_for("copilot"), "copilot")
+	eq(providers.command_for("copilot-sandboxed"), "copilot --sandbox")
 	eq(providers.resolve_command("codex", "omp-sandboxed"), "codex")
 	eq(providers.resolve_command("default", "omp-sandboxed"), "omp-sandboxed")
 	eq(providers.resolve_command("bogus", "omp"), "omp")
@@ -1405,6 +1440,30 @@ test("agent_provider_catalog_and_command_resolution", function()
 		assert(providers.is_id(option.value))
 		assert(type(option.detail) == "string" and option.detail ~= "")
 	end
+	for _, base in providers.BASES do
+		assert(providers.is_base_id(base.id), "missing base " .. base.id)
+		local plain = providers.combine(base.id, false)
+		eq(plain, base.id)
+		if base.id ~= providers.DEFAULT_ID then
+			local sandboxed = providers.combine(base.id, true)
+			assert(sandboxed ~= base.id, "missing sandboxed mode for " .. base.id)
+			assert(providers.is_id(sandboxed), "invalid sandboxed id for " .. base.id)
+			eq(providers.command_for(plain) ~= nil, true, "missing plain command for " .. base.id)
+			eq(providers.command_for(sandboxed) ~= nil, true, "missing sandboxed command for " .. base.id)
+			local got_base, is_sandboxed = providers.split(plain)
+			eq(got_base, base.id)
+			eq(is_sandboxed, false)
+			local sb, ss = providers.split(sandboxed)
+			eq(sb, base.id)
+			eq(ss, true)
+		end
+	end
+	local base_options = providers.provider_options()
+	eq(#base_options, #providers.BASES)
+	for _, option in base_options do
+		assert(providers.is_base_id(option.value))
+	end
+	eq(#providers.mode_options(), 2)
 end)
 
 test("worktree_meta_agent_provider_validates", function()
@@ -1552,6 +1611,41 @@ test("settle_thread_marks_archives_and_reports_safe_keep_or_delete", function()
 		eq(entries[1].worktreeDeleted, true)
 		eq(entries[1].branchDeleted, true)
 	end)
+	-- Live pane: settled/archived with a clear note; no git deletion runs.
+	local live_meta = {
+		[path] = valid_meta({
+			prNumber = 12,
+			prUrl = "https://github.com/a/b/pull/12",
+			prState = "MERGED",
+		}),
+	}
+	with_settle_stores(live_meta, function(_archive: any)
+		local stubs, calls = delete_stubs({ dirty = {}, unpushed = 0 })
+		local runner = fake_resolve_runner({
+			["/tmp/root/.worktrees/w1"] = "/tmp/root/.worktrees/w1",
+			["/tmp/root/.worktrees/w1/sub"] = "/tmp/root/.worktrees/w1/sub",
+		})
+		local result, err
+		with_git_stubs(stubs, function()
+			worktree.settle_thread(path, {
+				branch = "wt/w1",
+				resolve_runner = runner,
+				get_panes = function()
+					return {
+						{ pane = "t1", cwd = "/tmp/root/.worktrees/w1/sub" },
+					}
+				end,
+			}, function(r: any, e: any)
+				result, err = r, e
+			end)
+		end)
+		assert(err == nil and result ~= nil, tostring(err))
+		eq(result.settled, true)
+		eq(result.deleted, false)
+		assert(string.find(tostring(result.note), "live pane", 1, true) ~= nil, tostring(result.note))
+		eq(calls.remove, 0, "no git worktree removal while a pane is live")
+		eq(worktree.read_settled_entries()[1].worktreeDeleted, false)
+	end)
 	-- Dirty worktree: settled/archived, worktree kept, no forced deletion.
 	local dirty_meta = {
 		[path] = valid_meta({
@@ -1576,6 +1670,104 @@ test("settle_thread_marks_archives_and_reports_safe_keep_or_delete", function()
 		local entries = worktree.read_settled_entries()
 		eq(entries[1].worktreeDeleted, false)
 		assert(string.find(entries[1].note, "Force delete", 1, true) ~= nil)
+	end)
+end)
+
+test("apply_pr_sync_unsettles_reused_or_reopened_threads", function()
+	local path = "/tmp/root/.worktrees/w1"
+	local meta_store = {
+		[path] = valid_meta({
+			prNumber = 9,
+			prUrl = "https://github.com/a/b/pull/9",
+			prState = "MERGED",
+			settledAt = 100,
+			settledReason = "pr-merged",
+			displayName = "#9 old title",
+		}),
+	}
+	with_settle_stores(meta_store, function(archive: any, cleanup: any)
+		local rec = worktree.settled_record(path, meta_store[path], { branch = "wt/w1" })
+		assert(worktree.upsert_settled(rec) ~= nil)
+		worktree.request_cleanup(path, 50)
+		eq(archive[path] ~= nil, true)
+		eq(cleanup[path], 50)
+		-- Reusing the settled worktree for a new PR removes the old archive
+		-- and pending cleanup, and clears the settled marker.
+		local updated, err = worktree.apply_pr_sync(path, {
+			number = 10,
+			url = "https://github.com/a/b/pull/10",
+			state = "OPEN",
+			title = "new title",
+		})
+		assert(updated ~= nil and err == nil, tostring(err))
+		eq(updated.prNumber, 10)
+		eq(updated.prState, "OPEN")
+		eq(updated.settledAt, nil)
+		eq(updated.settledReason, nil)
+		eq(archive[path], nil, "old archive removed")
+		eq(cleanup[path], nil, "old cleanup request cleared")
+		-- Re-opening the same PR also clears settlement.
+		meta_store[path].settledAt = 200
+		meta_store[path].settledReason = "pr-merged"
+		local reopened = worktree.apply_pr_sync(path, {
+			number = 10,
+			url = "https://github.com/a/b/pull/10",
+			state = "OPEN",
+			title = "new title",
+		})
+		assert(reopened ~= nil and reopened.settledAt == nil, "reopened PR unsettles")
+		-- Re-syncing the same merged PR keeps settlement.
+		meta_store[path].settledAt = 300
+		meta_store[path].settledReason = "pr-merged"
+		local same = worktree.apply_pr_sync(path, {
+			number = 10,
+			url = "https://github.com/a/b/pull/10",
+			state = "MERGED",
+			title = "new title",
+		})
+		assert(same ~= nil and same.settledAt == 300, "same merged PR stays settled")
+	end)
+end)
+
+test("reconcile_settled_archive_refreshes_retries_and_removes", function()
+	local path = "/tmp/root/.worktrees/w1"
+	local meta_store = {
+		[path] = valid_meta({
+			prNumber = 10,
+			prUrl = "https://github.com/a/b/pull/10",
+			prState = "MERGED",
+			settledAt = 300,
+			settledReason = "pr-merged",
+			displayName = "#10 new title",
+		}),
+	}
+	with_settle_stores(meta_store, function(archive: any, cleanup: any)
+		local old_meta = valid_meta({
+			prNumber = 9,
+			prUrl = "https://github.com/a/b/pull/9",
+			prState = "MERGED",
+			settledAt = 100,
+			settledReason = "pr-merged",
+			displayName = "#9 old title",
+		})
+		local old_rec = worktree.settled_record(path, old_meta, {
+			note = "refusing to delete worktree: 1 live pane(s) use it; close them first",
+		})
+		assert(worktree.upsert_settled(old_rec) ~= nil)
+		worktree.reconcile_settled_archive()
+		local entries = worktree.read_settled_entries()
+		eq(#entries, 1)
+		eq(entries[1].prNumber, 10)
+		eq(entries[1].displayName, "#10 new title")
+		assert(string.find(entries[1].note, "live pane", 1, true) ~= nil)
+		assert(cleanup[path] ~= nil, "live-pane record queues cleanup retry")
+		-- Once the thread is no longer settled, reconcile drops its archive.
+		archive[path].worktreeDeleted = false
+		meta_store[path].settledAt = nil
+		meta_store[path].settledReason = nil
+		worktree.reconcile_settled_archive()
+		eq(#worktree.read_settled_entries(), 0)
+		eq(archive[path], nil)
 	end)
 end)
 
