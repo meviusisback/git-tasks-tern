@@ -12,6 +12,19 @@ local providers = require("./lib/providers")
 
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
+local SETTLED_MOUNT_ID = "settled"
+local SETTLED_UI_ENTRY = "settled"
+local SETTLED_MAX_ROWS = 20
+local settled_panel = {
+	mounted = false,
+	unloaded = false,
+	collapsed = true,
+	records = {},
+	model_sig = "",
+}
+local settled_refresh: any = nil
+local ensure_git_tasks_all_tabs: any = nil
+local ensure_git_tasks_in_tab: any = nil
 
 local meta_cache: { [string]: any } = {}
 local auto_tab_names: { [number]: string } = {}
@@ -122,6 +135,9 @@ local function schedule_meta_poll()
 		if cx and settle_scan then
 			settle_scan(cx, {})
 		end
+		if type(settled_refresh) == "function" then
+			settled_refresh()
+		end
 		schedule_meta_poll()
 	end)
 end
@@ -148,14 +164,20 @@ end)
 tern.on("window_start", function(cx: WindowCx)
 	refresh_window_titles(cx)
 	schedule_meta_poll()
+	if type(ensure_git_tasks_all_tabs) == "function" then
+		ensure_git_tasks_all_tabs(cx)
+	end
 end)
 
 tern.on("agent_finished", function(_ev: any, cx: WindowCx)
 	refresh_window_titles(cx)
 end)
 
-tern.on("tab_created", function(_ev: any, cx: WindowCx)
+tern.on("tab_created", function(ev: any, cx: WindowCx)
 	refresh_window_titles(cx)
+	if type(ensure_git_tasks_in_tab) == "function" then
+		ensure_git_tasks_in_tab(cx, if type(ev) == "table" then ev.tab else nil)
+	end
 end)
 
 tern.on("cwd", function(_ev: any, cx: WindowCx)
@@ -203,17 +225,190 @@ local function configured_agent_command(cx: WindowCx): string?
 end
 
 local function open_tasks(cx: WindowCx)
-	-- One Tasks block per window is enough: each open block polls GitHub.
+	-- Prefer a Tasks block in the current tab; otherwise focus any Tasks block.
+	local focused = cx.session:focused()
+	local preferred: number? = nil
+	local any_pane: number? = nil
 	for _, pane in cx.session:panes() do
 		if pane.kind == "plugin" and string.sub(pane.title, 1, #"Git Tasks") == "Git Tasks" then
-			cx.layout:focus(pane.pane)
-			return
+			any_pane = any_pane or pane.pane
+			if focused ~= nil and cx.session:tab_of(focused) == pane.tab then
+				preferred = pane.pane
+				break
+			end
 		end
+	end
+	local target = preferred or any_pane
+	if target then
+		cx.layout:focus(target)
+		return
 	end
 	if cx:new_block(KIND, nil, "beside") == nil then
 		cx:toast("error", "Git Tasks is not loaded on this host", "Install the plugin where your panes run.")
 	end
 end
+
+local PERSIST_TABS_KEY = "persistGitTasksAcrossTabs"
+
+local function persist_tabs_enabled(): boolean
+	local ok, value = pcall(function()
+		return tern.kv.get(PERSIST_TABS_KEY)
+	end)
+	return not (ok and value == false)
+end
+
+local function pane_is_git_tasks(cx: WindowCx, pane_id: any): boolean
+	local ok, pane = pcall(function()
+		return cx.session:pane(pane_id)
+	end)
+	if not ok or type(pane) ~= "table" or pane.kind ~= "plugin" then
+		return false
+	end
+	local kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind
+	if type(kind) == "string" and kind == KIND then
+		return true
+	end
+	local title = tostring(pane.title or "")
+	return string.sub(title, 1, #"Git Tasks") == "Git Tasks"
+end
+
+local function tab_has_git_tasks(cx: WindowCx, tab_id: number): boolean
+	local ok, layout = pcall(function()
+		return cx.session:layout(tab_id)
+	end)
+	if not ok or type(layout) ~= "table" then
+		return false
+	end
+	local function walk(node: any): boolean
+		if type(node) ~= "table" then
+			return false
+		end
+		if node.pane ~= nil and pane_is_git_tasks(cx, node.pane) then
+			return true
+		end
+		if walk(node[1]) then
+			return true
+		end
+		return walk(node[2])
+	end
+	if walk(layout.root) then
+		return true
+	end
+	if type(layout.floats) == "table" then
+		for _, float in layout.floats do
+			if type(float) == "table" and float.pane ~= nil and pane_is_git_tasks(cx, float.pane) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function split_tasks_into_tab(cx: WindowCx, tab: any): boolean
+	if type(tab) ~= "table" or type(tab.id) ~= "number" then
+		return false
+	end
+	local target = tonumber(tab.pane)
+	if not target then
+		local ok, layout = pcall(function()
+			return cx.session:layout(tab.id)
+		end)
+		if ok and type(layout) == "table" then
+			target = tonumber(layout.focus)
+		end
+	end
+	if not target then
+		return false
+	end
+	local ok, created = pcall(function()
+		return cx.layout:split(target, "right", { block = KIND })
+	end)
+	return ok and created ~= nil
+end
+
+local function active_tab_id(cx: WindowCx): number?
+	local ok, focused = pcall(function()
+		return cx.session:focused()
+	end)
+	if not ok or type(focused) ~= "number" then
+		return nil
+	end
+	local ok_tab, tab_id = pcall(function()
+		return cx.session:tab_of(focused)
+	end)
+	if ok_tab and type(tab_id) == "number" then
+		return tab_id
+	end
+	return nil
+end
+
+local function ensure_active_tab(cx: WindowCx): ()
+	if not persist_tabs_enabled() then
+		return
+	end
+	local active = active_tab_id(cx)
+	if active == nil then
+		return
+	end
+	local ok, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok or type(tabs) ~= "table" then
+		return
+	end
+	for _, tab in tabs do
+		if type(tab) == "table" and tab.id == active then
+			if tab_has_git_tasks(cx, tab.id) then
+				return
+			end
+			local original = cx.session:focused()
+			if split_tasks_into_tab(cx, tab) and type(original) == "number" then
+				pcall(function()
+					cx.layout:focus(original)
+				end)
+			end
+			return
+		end
+	end
+end
+
+ensure_git_tasks_in_tab = function(cx: WindowCx, tab_id: any): ()
+	if cx == nil or type(tab_id) ~= "number" or not persist_tabs_enabled() then
+		return
+	end
+	if active_tab_id(cx) ~= tab_id then
+		return
+	end
+	ensure_active_tab(cx)
+end
+
+ensure_git_tasks_all_tabs = function(cx: WindowCx, force: boolean?): ()
+	if cx == nil or (force ~= true and not persist_tabs_enabled()) then
+		return
+	end
+	ensure_active_tab(cx)
+end
+
+tern.on("focus", function(_ev: any, cx: WindowCx)
+	if type(ensure_git_tasks_all_tabs) == "function" then
+		ensure_git_tasks_all_tabs(cx)
+	end
+end)
+
+tern.command({
+	id = "pinTabs",
+	title = "Pin Git Tasks in all tabs",
+	icon = "list",
+	run = function(cx: WindowCx)
+		local enabled = persist_tabs_enabled()
+		pcall(function()
+			tern.kv.set(PERSIST_TABS_KEY, not enabled)
+		end)
+		if not enabled then
+			ensure_git_tasks_all_tabs(cx, true)
+		end
+	end,
+})
 
 tern.command({
 	id = "open",
@@ -223,6 +418,12 @@ tern.command({
 })
 
 tern.bind("alt+shift+cmd+g", "plugin.git-tasks.open")
+
+tern.timer(500, function(cx: WindowCx?)
+	if cx and type(ensure_git_tasks_all_tabs) == "function" then
+		ensure_git_tasks_all_tabs(cx)
+	end
+end)
 
 tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	local target = link.url
@@ -717,9 +918,8 @@ settle_scan = function(cx: any, opts: any): ()
 				if (settle_runtime.tried[path] ~= sig or retry)
 					and not settle_runtime.inflight[path]
 					and not panel_busy_here then
-					settle_runtime.tried[path] = sig
-					local display = worktree.safe_text(meta.displayName or "", 60)
-					settle_one(cx, path, { auto = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+						settle_runtime.tried[path] = sig
+						settle_one(cx, path, { auto = true, reason = reason }, function(result: any, err: string?, live_cx: any)
 						if branch_panel.unloaded then
 							return
 						end
@@ -730,29 +930,11 @@ settle_scan = function(cx: any, opts: any): ()
 							settle_runtime.active_blocked[path] = result.deleted ~= true
 								and result.queued ~= true
 								and string.find(note, "live pane", 1, true) ~= nil
-							if o.quiet ~= true and live_cx then
-								pcall(function()
-									if result.queued == true then
-										live_cx:toast("success", "Thread settled", if display ~= "" then display .. " · worktree cleanup queued" else "worktree cleanup queued")
-									elseif result.deleted == true then
-										live_cx:toast("success", "Thread settled", if display ~= "" then display .. " · worktree deleted" else "worktree deleted")
-									else
-										live_cx:toast("info", "Thread settled; worktree kept", if note ~= "" then note else display)
-									end
-								end)
-							end
-							if branch_panel.context ~= nil and branch_panel.context.path == path then
-								if result.queued == true then
-									panel_set_notice("ok", "Thread settled; worktree cleanup queued")
-								elseif result.deleted == true then
-									panel_set_notice("ok", "Thread settled; worktree deleted")
-								else
-									panel_set_notice("warn", "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else ""))
-								end
-								panel_publish()
-							end
 							if live_cx and load_meta_cache() then
 								sync_open_tabs(live_cx)
+							end
+							if type(settled_refresh) == "function" then
+								settled_refresh()
 							end
 							tern.timer(0, function(cx2: any)
 								if cx2 then
@@ -823,6 +1005,9 @@ local function panel_run_settle(cx: any): ()
 		end
 		load_meta_cache()
 		panel_publish()
+		if type(settled_refresh) == "function" then
+			settled_refresh()
+		end
 		tern.timer(0, function(cx2: any)
 			if cx2 then
 				panel_refresh(cx2, { force_pr = false })
@@ -1668,6 +1853,91 @@ local function panel_available(): boolean
 		and type(tern.process.run) == "function"
 end
 
+local function settled_model_row(rec: any): any
+	local title = worktree.safe_text(rec.displayName or "", 80)
+	if title == "" then
+		title = worktree.safe_text(rec.repo or "Settled thread", 80)
+	end
+	local parts: { string } = {}
+	if type(rec.repo) == "string" and rec.repo ~= "" then
+		table.insert(parts, worktree.safe_text(rec.repo, 80))
+	end
+	if rec.prNumber then
+		local state = string.lower(tostring(rec.prState or ""))
+		table.insert(parts, "PR #" .. tostring(rec.prNumber) .. (if state ~= "" then " " .. state else ""))
+	elseif rec.settledReason == "manual" then
+		table.insert(parts, "settled")
+	end
+	if rec.worktreeDeleted == true then
+		table.insert(parts, "worktree deleted")
+	else
+		local note = worktree.safe_text(rec.note or "", 120)
+		table.insert(parts, if note ~= "" then note else "worktree kept")
+	end
+	return {
+		title = title,
+		meta = table.concat(parts, " · "),
+		open = util.external_url_ok(rec.prUrl) == true,
+	}
+end
+
+settled_refresh = function(): ()
+	if settled_panel.unloaded or not settled_panel.mounted then
+		return
+	end
+	local entries = worktree.read_settled_entries()
+	settled_panel.records = entries
+	local records: { any } = {}
+	local shown = 0
+	for i, rec in entries do
+		if i <= SETTLED_MAX_ROWS then
+			shown += 1
+			table.insert(records, settled_model_row(rec))
+		end
+	end
+	local model = {
+		collapsed = settled_panel.collapsed == true,
+		count = #entries,
+		records = records,
+		more = math.max(0, #entries - shown),
+	}
+	local ok, sig = pcall(tern.json.encode, model)
+	local key = if ok and type(sig) == "string" then sig else ""
+	if key ~= "" and key == settled_panel.model_sig then
+		return
+	end
+	settled_panel.model_sig = key
+	tern.ui.update(SETTLED_MOUNT_ID, model)
+end
+
+local function settled_event(ev: any, cx: any): ()
+	if settled_panel.unloaded or type(ev) ~= "table" then
+		return
+	end
+	if tostring(ev.ev or "") ~= "action" or tostring(ev.key or "") ~= "panel" then
+		return
+	end
+	local value = tostring(ev.value or "")
+	if value == "toggle" then
+		settled_panel.collapsed = not settled_panel.collapsed
+		pcall(function()
+			tern.kv.set("settledPanelCollapsed", settled_panel.collapsed == true)
+		end)
+		settled_panel.model_sig = ""
+		settled_refresh()
+		return
+	end
+	local prefix = "openPr:"
+	if string.sub(value, 1, #prefix) == prefix then
+		local index = tonumber(string.sub(value, #prefix + 1))
+		local rec = if index and index >= 1 and index == math.floor(index) then settled_panel.records[index] else nil
+		local target = util.external_url(if type(rec) == "table" then rec.prUrl else nil)
+		if target and cx and type(cx.open) == "function" then
+			cx:open(target)
+		end
+	end
+end
+
 if panel_available() then
 	local ok_collapsed, saved_collapsed = pcall(function()
 		return tern.kv.get("branchPanelCollapsed")
@@ -1687,10 +1957,31 @@ if panel_available() then
 			end
 		end,
 	})
+	local ok_settled_collapsed, saved_settled_collapsed = pcall(function()
+		return tern.kv.get("settledPanelCollapsed")
+	end)
+	settled_panel.collapsed = if ok_settled_collapsed and type(saved_settled_collapsed) == "boolean"
+		then saved_settled_collapsed
+		else true
+	settled_panel.mounted = true
+	tern.ui.mount(SETTLED_MOUNT_ID, {
+		ui = SETTLED_UI_ENTRY,
+		slot = "sidebar.panel",
+		model = { collapsed = settled_panel.collapsed, count = 0, records = {}, more = 0 },
+		event = function(ev: any, cx: any)
+			settled_event(ev, cx)
+		end,
+		closed = function(reason: string, _err: string?, _cx: any)
+			if reason == "failed" or reason == "detached" then
+				settled_panel.mounted = false
+			end
+		end,
+	})
 	tern.timer(0, function(cx: any)
 		if branch_panel.unloaded then
 			return
 		end
+		settled_refresh()
 		if cx then
 			panel_refresh(cx, { force_pr = false })
 		else
@@ -1703,39 +1994,47 @@ if panel_available() then
 	end)
 	tern.on("focus", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("cwd", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 	end)
 	tern.on("pane_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 	end)
 	tern.on("pane_closed", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("tab_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 	end)
 	tern.on("agent_finished", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("window_start", function(cx: any)
 		panel_refresh(cx, { force_pr = false })
+		settled_refresh()
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
+		settled_panel.unloaded = true
 		if branch_panel.poll_timer then
 			branch_panel.poll_timer:cancel()
 			branch_panel.poll_timer = nil

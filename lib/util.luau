@@ -1607,6 +1607,16 @@ function util.filter_items(items: { any }, filter: { state: string, kind: string
 	return out
 end
 
+function util.active_items(items: { any }): { any }
+	local out: { any } = {}
+	for _, item in items do
+		if not (type(item) == "table" and item.kind == "worktree" and item.settledAt ~= nil) then
+			table.insert(out, item)
+		end
+	end
+	return out
+end
+
 function util.sort_items(items: { any }, mode: string): { any }
 	local arr = table.clone(items)
 	if mode == "repo" then

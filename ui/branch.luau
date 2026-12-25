@@ -71,9 +71,6 @@ local function update(ui, m)
 	elseif sync ~= "" then
 		head_meta = sync
 	end
-	if model.settled == true then
-		head_meta = if head_meta ~= "" then "settled · " .. head_meta else "settled"
-	end
 	ui.text("headMeta", head_meta)
 
 	ui.text("status", summary)

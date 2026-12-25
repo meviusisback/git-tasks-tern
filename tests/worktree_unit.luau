@@ -2,6 +2,7 @@
 -- Run: luau tests/worktree_unit.luau [--program-args <name-filter>]
 
 local worktree = require("../lib/worktree")
+local util = require("../lib/util")
 local git = require("../lib/git")
 local gh = require("../lib/gh")
 local providers = require("../lib/providers")
@@ -1821,6 +1822,39 @@ test("cleanup_requests_validate_queue_prune_and_clear", function()
 	worktree.write_cleanup_requests = saved.write_cleanup_requests
 	if not ok then
 		error(err, 0)
+	end
+end)
+
+test("active_items_hide_settled_worktrees", function()
+	local items = {
+		{
+			kind = "pr",
+			repo = "acme/demo",
+			number = 1,
+			state = "OPEN",
+			title = "Active PR",
+			updatedAt = "2026-12-25T10:00:00Z",
+		},
+		{
+			kind = "worktree",
+			repo = "acme/demo",
+			path = "/tmp/demo/.worktrees/active",
+			displayName = "Active worktree",
+			updatedAt = "2026-12-25T11:00:00Z",
+		},
+		{
+			kind = "worktree",
+			repo = "acme/demo",
+			path = "/tmp/demo/.worktrees/settled",
+			displayName = "Settled worktree",
+			settledAt = 1798000000,
+			updatedAt = "2026-12-25T12:00:00Z",
+		},
+	}
+	local visible = util.active_items(items)
+	eq(#visible, 2)
+	for _, item in visible do
+		assert(item.displayName ~= "Settled worktree", "settled worktree must be hidden")
 	end
 end)
 

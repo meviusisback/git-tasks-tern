@@ -461,9 +461,8 @@ local function adopt_worktree_items(items: any)
 	end
 end
 
-local function reload_settled(state: State)
+local function reconcile_settled()
 	worktree.reconcile_settled_archive()
-	state.settledThreads = worktree.read_settled_entries()
 end
 
 local function sync_attached_meta(state: State, path: string, meta: any)
@@ -901,7 +900,7 @@ local arm_poll: (State, number) -> ()
 -- Starts or refreshes the list for the current filter.
 local function refresh_list(state: State, silent: boolean)
 	local cx = state.cx
-	reload_settled(state)
+	reconcile_settled()
 	state.listGen += 1
 	local gen = state.listGen
 	local repos_key = util.repos_signature(state.repos)
@@ -3287,7 +3286,7 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 			branchDeleted = type(info) == "table" and info.branch_deleted == true,
 			note = if warning then warning else "",
 		})
-		reload_settled(state)
+		reconcile_settled()
 		state.mode = state.cleanupReturnMode or "list"
 		state.cleanupPath = nil
 		state.cleanupItem = nil
@@ -3969,16 +3968,6 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
-	elseif string.sub(act, 1, 15) == "settled.openPr:" then
-		local idx = tonumber(string.sub(act, 16))
-		local list = if type(state.settledThreads) == "table" then state.settledThreads else {}
-		local rec = if idx and idx >= 1 and idx == math.floor(idx) then list[idx] else nil
-		local target = util.external_url(if type(rec) == "table" then rec.prUrl else nil)
-		if target then
-			cx:open(target)
-		else
-			cx:toast("error", "No archived PR URL available.")
-		end
 	elseif string.sub(act, 1, 8) == "wt.diff:" then
 		local it = find_item_by_token(state, string.sub(act, 9))
 		if it and it.kind == "worktree" then
@@ -4552,7 +4541,6 @@ local def: BlockDef<State> = {
 			cleanupActiveTitles = {},
 			cleanupDeleteBranch = false,
 			cleanupForceBranchDelete = false,
-			settledThreads = {},
 			detailItem = nil,
 			detail = nil,
 			detailLoading = false,
@@ -4606,7 +4594,7 @@ local def: BlockDef<State> = {
 		running[cx.pane] = state
 		local allowed_repos = allowed_repo_set(state.repos)
 		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
-		reload_settled(state)
+		reconcile_settled()
 		local bucket = current_bucket(state)
 		local cached = find_cached_bucket(state, bucket)
 		if cached then
