@@ -1177,18 +1177,36 @@ test("panel_primary_closed_and_merged_pr", function()
 	local dirty = panel_state({ dirty = true, changes = 3 })
 	local c = git.panel_primary(dirty, merged, { canPr = true })
 	eq(c.kind, "flow")
-	eq(c.label, "Commit & push")
-	eq(flow_steps(c), "commit,push")
+	eq(c.label, "Commit, push & PR")
+	eq(flow_steps(c), "commit,push,pr")
+
+	local dirty_no_pr = git.panel_primary(dirty, merged, { canPr = false })
+	eq(dirty_no_pr.kind, "flow")
+	eq(dirty_no_pr.label, "Commit & push")
+	eq(flow_steps(dirty_no_pr), "commit,push")
 
 	local ahead = panel_state({ ahead = 2 })
 	local d = git.panel_primary(ahead, merged, { canPr = true })
 	eq(d.kind, "flow")
-	eq(d.label, "Push")
-	eq(flow_steps(d), "push")
+	eq(d.label, "Push & create PR")
+	eq(flow_steps(d), "push,pr")
+	local d_no_pr = git.panel_primary(ahead, merged, { canPr = false })
+	eq(d_no_pr.kind, "flow")
+	eq(d_no_pr.label, "Push")
+	eq(flow_steps(d_no_pr), "push")
+
+	local pushed_new = panel_state({ base_ahead = 3 })
+	local e = git.panel_primary(pushed_new, merged, { canPr = true })
+	eq(e.kind, "flow")
+	eq(e.label, "Create PR")
+	eq(flow_steps(e), "pr")
+	local pushed_new_closed = git.panel_primary(pushed_new, closed, { canPr = true })
+	eq(pushed_new_closed.kind, "flow")
+	eq(pushed_new_closed.label, "Create PR")
 
 	local dirty_closed = git.panel_primary(dirty, closed, { canPr = true })
 	eq(dirty_closed.kind, "flow")
-	eq(dirty_closed.label, "Commit & push")
+	eq(dirty_closed.label, "Commit, push & PR")
 end)
 
 test("panel_primary_unavailable_states", function()
@@ -1236,13 +1254,22 @@ test("panel_actions_by_state", function()
 		isDraft = true,
 	}, { canPr = true })
 	eq(string.find(ids(draft_actions), "merge", 1, true) == nil, true, "draft has no merge action")
-	local merged_actions = git.panel_actions(panel_state(), {
+	local merged = {
 		number = 9,
 		url = "https://github.com/a/b/pull/9",
 		title = "Done",
 		state = "MERGED",
-	}, { canPr = true })
+	}
+	local merged_actions = git.panel_actions(panel_state(), merged, { canPr = true })
 	eq(string.find(ids(merged_actions), "merge", 1, true) == nil, true, "merged has no merge action")
+	eq(string.find(ids(merged_actions), "open-pr", 1, true) ~= nil, true, "merged can open old PR")
+	eq(ids(merged_actions), "open-pr,open-folder,refresh")
+	local merged_dirty = git.panel_actions(panel_state({ dirty = true }), merged, { canPr = true })
+	eq(string.find(ids(merged_dirty), "commit,commit-push,commit-push-pr", 1, true) ~= nil, true, "merged dirty can start new PR")
+	local merged_pushed = git.panel_actions(panel_state({ base_ahead = 3 }), merged, { canPr = true })
+	eq(string.find(ids(merged_pushed), "pr", 1, true) ~= nil, true, "commits after merged PR offer Create PR")
+	local open_dirty = git.panel_actions(panel_state({ dirty = true }), open, { canPr = true })
+	eq(string.find(ids(open_dirty), "commit-push-pr", 1, true) == nil, true, "open PR does not offer another PR")
 	eq(string.find(ids(merged_actions), "open-pr", 1, true) ~= nil, true, "merged can open PR")
 	eq(string.find(ids(merged_actions), "open-folder,refresh", 1, true) ~= nil, true, "always actions")
 end)

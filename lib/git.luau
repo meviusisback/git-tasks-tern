@@ -1064,12 +1064,21 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 			return { kind = "unavailable", label = "Pull request", hint = "Invalid pull request data", steps = {} }
 		end
 		if pstate == "MERGED" or pstate == "CLOSED" then
-			-- A merged/closed PR still leaves local work: uncommitted changes or
-			-- unpushed commits are the next action, not viewing the old PR.
-			local with_pr = git.flow_for_state(st, { pr = pr, canPr = can_pr })
-			if with_pr.kind == "commit-push" or with_pr.kind == "commit-push-pr"
-				or with_pr.kind == "push" or with_pr.kind == "push-pr" then
-				return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
+			-- A merged/closed PR is historical. Local work (dirty changes,
+			-- unpushed commits, or commits ahead of the base) starts a new PR
+			-- flow before the old PR becomes the only action.
+			local dirty = st.dirty == true
+			local ahead = tonumber(st.ahead) or 0
+			local unpushed = st.upstream == "" or ahead > 0
+			local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
+			local new_flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
+			if dirty or unpushed then
+				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
+			end
+			if base_ahead > 0 then
+				if can_pr then
+					return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
+				end
 			end
 			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
 			return { kind = "open-pr", label = label, url = pr.url or "", prNumber = pnum, steps = {} }
@@ -1127,17 +1136,23 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 		local dirty = st.dirty == true
 		local ahead = tonumber(st.ahead) or 0
 		local unpushed = st.upstream == "" or ahead > 0
+		local pr_done = has_pr and (pstate == "MERGED" or pstate == "CLOSED")
+		local can_new_pr = can_pr and (not has_pr or pr_done)
+		local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
 		local merge_blocked = pr_open and (pr.isDraft == true
 			or string.upper(tostring(pr.mergeable or "")) == "CONFLICTING")
 		if dirty then
 			table.insert(out, { id = "commit", label = "Commit changes" })
 			table.insert(out, { id = "commit-push", label = "Commit & push" })
+			if can_new_pr then
+				table.insert(out, { id = "commit-push-pr", label = "Commit, push & PR" })
+			end
 		elseif unpushed then
 			table.insert(out, { id = "push", label = "Push" })
-			if not has_pr and can_pr then
+			if can_new_pr then
 				table.insert(out, { id = "push-pr", label = "Push & create PR" })
 			end
-		elseif not has_pr and can_pr then
+		elseif can_new_pr and (not has_pr or base_ahead > 0) then
 			table.insert(out, { id = "pr", label = "Create PR" })
 		end
 		if pr_open and not merge_blocked and not dirty and not unpushed then
