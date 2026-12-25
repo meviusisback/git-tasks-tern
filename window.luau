@@ -124,6 +124,48 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 	end
 end
 
+local function adjust_tasks_cols(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, attempt: number): ()
+	if attempt >= 3 then
+		return
+	end
+	read_block_dims(cx, { [pane] = true }, function(dims: any, live_cx: WindowCx)
+		if unloaded then
+			return
+		end
+		local ok_pane, info = pcall(function()
+			return live_cx.session:pane(pane)
+		end)
+		if not ok_pane or type(info) ~= "table" or info.tab ~= tab_id then
+			return
+		end
+		local dim = dims[pane]
+		if not dim then
+			return
+		end
+		local delta = TASKS_TARGET_COLS - dim.cols
+		if delta == 0 then
+			return
+		end
+		if delta > 4 then
+			delta = 4
+		elseif delta < -4 then
+			delta = -4
+		end
+		local direction = if tasks_second then "left" else "right"
+		local ok_resize, moved = pcall(function()
+			return live_cx.layout:resize(pane, direction, delta)
+		end)
+		if not ok_resize or not moved then
+			return
+		end
+		tern.timer(80, function(next_cx: WindowCx?)
+			if next_cx and not unloaded then
+				adjust_tasks_cols(next_cx, tab_id, pane, tasks_second, attempt + 1)
+			end
+		end)
+	end)
+end
+
 local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, ratio: number, focus: boolean?): number?
 	local ok, created = pcall(function()
 		return cx:new_block(KIND, nil, "beside", {
@@ -138,6 +180,11 @@ local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, 
 	end
 	auto_tasks_panes[created] = tab_id
 	tasks_width_share[created] = ratio
+	tern.timer(120, function(late_cx: WindowCx?)
+		if late_cx and not unloaded then
+			adjust_tasks_cols(late_cx, tab_id, created, true, 0)
+		end
+	end)
 	return created
 end
 
@@ -529,6 +576,7 @@ local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number, settled: bo
 			pcall(function()
 				cx.layout:set_ratio(tab_id, info.split, first_ratio)
 			end)
+			adjust_tasks_cols(cx, tab_id, info.tasks, info.tasks_second, 0)
 		end
 		return
 	end
@@ -556,6 +604,7 @@ local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number, settled: bo
 		pcall(function()
 			live_cx.layout:set_ratio(tab_id, info.split, first_ratio)
 		end)
+		adjust_tasks_cols(live_cx, tab_id, info.tasks, info.tasks_second, 0)
 	end)
 end
 
