@@ -35,6 +35,7 @@ local auto_tasks_panes: { [number]: number } = {}
 local dismissed_tabs: { [number]: boolean } = {}
 local tasks_width_share: { [number]: number } = {}
 local last_focused_pane: number? = nil
+local last_active_tab: number? = nil
 
 local function active_tab_id(cx: WindowCx): number?
 	local ok, focused = pcall(function()
@@ -467,7 +468,7 @@ local function tab_has_git_tasks(cx: WindowCx, tab_id: number): boolean
 	return false
 end
 
-local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number): ()
+local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number, settled: boolean?): ()
 	local ok, layout = pcall(function()
 		return cx.session:layout(tab_id)
 	end)
@@ -523,8 +524,17 @@ local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number): ()
 		end
 		return
 	end
+	if settled ~= true then
+		tern.timer(120, function(late_cx: WindowCx?)
+			if not late_cx or unloaded or active_tab_id(late_cx) ~= tab_id then
+				return
+			end
+			enforce_tasks_pane_size(late_cx, tab_id, true)
+		end)
+		return
+	end
 	read_block_dims(cx, { [info.tasks] = true, [info.sibling] = true }, function(dims: any, live_cx: WindowCx)
-		if unloaded then
+		if unloaded or active_tab_id(live_cx) ~= tab_id then
 			return
 		end
 		local task_dim = dims[info.tasks]
@@ -691,6 +701,15 @@ end)
 
 tern.on("focus", function(ev: any, cx: WindowCx)
 	local pane = if type(ev) == "table" then ev.pane else nil
+	local active_now = active_tab_id(cx)
+	if active_now ~= nil then
+		if last_active_tab ~= nil and last_active_tab ~= active_now then
+			for tasks_pane in tasks_width_share do
+				tasks_width_share[tasks_pane] = nil
+			end
+		end
+		last_active_tab = active_now
+	end
 	local previous = last_focused_pane
 	if type(previous) == "number" and auto_tasks_panes[previous] then
 		local tab = auto_tasks_panes[previous]
