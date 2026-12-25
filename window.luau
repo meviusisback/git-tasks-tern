@@ -16,13 +16,6 @@ local THREAD_MOUNT_ID = "threads"
 local THREAD_UI_ENTRY = "sidebar"
 local THREAD_MAX_ITEMS = 64
 local THREAD_MAX_SETTLED = 20
-local PR_MOUNT_ID = "pr"
-local PR_UI_ENTRY = "pr"
-local pr_panel = {
-	mounted = false,
-	unloaded = false,
-	model_sig = "",
-}
 local thread_panel = {
 	mounted = false,
 	unloaded = false,
@@ -1877,20 +1870,6 @@ panel_publish = function(): ()
 		return
 	end
 	local model = panel_build_model()
-	if pr_panel.mounted and not pr_panel.unloaded then
-		local pr_model = {
-			active = model.active == true,
-			pr = model.pr,
-			prLoading = model.prLoading == true,
-			prError = if type(model.prError) == "string" then model.prError else "",
-		}
-		local ok_pr, pr_sig = pcall(tern.json.encode, pr_model)
-		local pr_key = if ok_pr and type(pr_sig) == "string" then pr_sig else ""
-		if pr_key == "" or pr_key ~= pr_panel.model_sig then
-			pr_panel.model_sig = pr_key
-			tern.ui.update(PR_MOUNT_ID, pr_model)
-		end
-	end
 	local ok, sig = pcall(tern.json.encode, model)
 	local key = if ok and type(sig) == "string" then sig else ""
 	if key ~= "" and key == branch_panel.model_sig then
@@ -2922,20 +2901,6 @@ if panel_available() then
 		return tern.kv.get("branchPanelCollapsed")
 	end)
 	branch_panel.collapsed = ok_collapsed and saved_collapsed == true
-	branch_panel.mounted = true
-	tern.ui.mount(PANEL_MOUNT_ID, {
-		ui = PANEL_UI_ENTRY,
-		slot = "sidebar.panel",
-		model = { active = false, collapsed = branch_panel.collapsed },
-		event = function(ev: any, cx: any)
-			panel_event(ev, cx)
-		end,
-		closed = function(reason: string, _err: string?, _cx: any)
-			if reason == "failed" or reason == "detached" then
-				branch_panel.mounted = false
-			end
-		end,
-	})
 	local ok_settled_collapsed, saved_settled_collapsed = pcall(function()
 		return tern.kv.get("settledPanelCollapsed")
 	end)
@@ -2976,19 +2941,17 @@ if panel_available() then
 			end
 		end,
 	})
-	pr_panel.mounted = true
-	tern.ui.mount(PR_MOUNT_ID, {
-		ui = PR_UI_ENTRY,
+	branch_panel.mounted = true
+	tern.ui.mount(PANEL_MOUNT_ID, {
+		ui = PANEL_UI_ENTRY,
 		slot = "sidebar.panel",
-		model = {
-			active = false,
-			pr = nil,
-			prLoading = false,
-			prError = "",
-		},
+		model = { active = false, collapsed = branch_panel.collapsed },
+		event = function(ev: any, cx: any)
+			panel_event(ev, cx)
+		end,
 		closed = function(reason: string, _err: string?, _cx: any)
 			if reason == "failed" or reason == "detached" then
-				pr_panel.mounted = false
+				branch_panel.mounted = false
 			end
 		end,
 	})
@@ -3058,7 +3021,6 @@ if panel_available() then
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
 		thread_panel.unloaded = true
-		pr_panel.unloaded = true
 		if branch_panel.poll_timer then
 			branch_panel.poll_timer:cancel()
 			branch_panel.poll_timer = nil
