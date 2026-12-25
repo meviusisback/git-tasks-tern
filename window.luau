@@ -73,7 +73,8 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 		return
 	end
 	local ok = pcall(function()
-		tern.process.run({ "tern", "inspect", "--json" }, { timeout_ms = 300 }, function(result: any, fresh_cx: WindowCx?)
+		local window_key = cx:window_key()
+		tern.process.run({ "tern", "inspect", "--window", window_key, "--json" }, { timeout_ms = 300 }, function(result: any, fresh_cx: WindowCx?)
 			local dims: { [number]: { cols: number, rows: number } } = {}
 			if type(result) == "table" and not result.timed_out and not result.spawn_error
 				and (tonumber(result.status) or 1) == 0 then
