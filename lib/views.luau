@@ -140,6 +140,9 @@ local function row_node(item: any, grouped: bool?): Node
 	local label: { any } = {}
 	if item.kind == "worktree" then
 		table.insert(label, ui.span("worktree  ", "muted"))
+		if item.settledAt ~= nil then
+			table.insert(label, ui.span("settled ", "info"))
+		end
 		table.insert(label, ui.span(worktree_name(item), "strong"))
 	else
 		local cs = util.check_summary(item)
@@ -402,6 +405,9 @@ local function gui_card(item: any, selected: boolean, cols: number): Node
 	-- uncluttered when none of them apply.
 	local badges: { Node } = {}
 	if is_wt then
+		if item.settledAt ~= nil then
+			table.insert(badges, ui.badge("settled", "info"))
+		end
 		local branch = worktree.safe_text(item.branch, 200)
 		if branch ~= "" and branch ~= worktree_name(item) then
 			table.insert(badges, ui.badge(branch, "neutral"))
@@ -559,6 +565,78 @@ local function worktree_action_bar(item: any): Node?
 	}), "wtactions")
 end
 
+local function settled_section(state: any): Node?
+	if state.filter.kind ~= "all" and state.filter.kind ~= "worktree" then
+		return nil
+	end
+	local list = if type(state.settledThreads) == "table" then state.settledThreads else {}
+	if #list == 0 then
+		return nil
+	end
+	local q = string.lower(util.trim(tostring(state.query or "")))
+	local rows: { Node } = {}
+	local matched = 0
+	local shown = 0
+	for i, rec in list do
+		if type(rec) == "table" then
+			local name = worktree.safe_text(rec.displayName or "", 80)
+			local repo = worktree.safe_text(rec.repo or "", 200)
+			local branch = worktree.safe_text(rec.branch or "", 200)
+			local pr_bits: { string } = {}
+			if rec.prNumber then
+				table.insert(pr_bits, "PR #" .. tostring(rec.prNumber))
+			end
+			if rec.prState then
+				table.insert(pr_bits, string.lower(tostring(rec.prState)))
+			end
+			local hay = string.lower(name .. " " .. repo .. " " .. branch .. " " .. table.concat(pr_bits, " "))
+			if q == "" or string.find(hay, q, 1, true) ~= nil then
+				matched += 1
+				if shown < 20 then
+					shown += 1
+					local title = if name ~= "" then name else "Settled thread"
+					local tail: { string } = {}
+					if repo ~= "" then
+						table.insert(tail, repo)
+					end
+					if branch ~= "" then
+						table.insert(tail, branch)
+					end
+					if #pr_bits > 0 then
+						table.insert(tail, table.concat(pr_bits, " "))
+					end
+					table.insert(tail, if rec.worktreeDeleted == true then "worktree deleted" else "worktree kept")
+					if type(rec.note) == "string" and rec.note ~= "" then
+						table.insert(tail, worktree.safe_text(rec.note, 120))
+					end
+					local detail = ui.text({
+						ui.span(title, "strong"),
+						ui.span("  " .. table.concat(tail, " · "), "muted"),
+					})
+					if type(rec.prUrl) == "string" and util.external_url_ok(rec.prUrl) then
+						table.insert(rows, ui.node("row", { key = "s" .. tostring(i), gap = "sm", align = "center", wrap = true }, {
+							detail,
+							button("Open PR", "settled.openPr:" .. tostring(i), { size = "sm" }),
+						}))
+					else
+						table.insert(rows, with_key(detail, "s" .. tostring(i)))
+					end
+				end
+			end
+		end
+	end
+	if matched == 0 then
+		return nil
+	end
+	if matched > shown then
+		table.insert(rows, ui.text({ ui.span("… " .. tostring(matched - shown) .. " more archived threads", "muted") }))
+	end
+	return with_key(ui.card({
+		ui.span("Settled", "strong"),
+		ui.span("  " .. tostring(matched) .. (if matched == 1 then " thread" else " threads"), "muted"),
+	}, rows, { icon = "branch" }), "settled")
+end
+
 function views.list(state: any, cx: BlockCx): BlockView
 	if #state.repos == 0 then
 		local children: { Node } = {
@@ -686,6 +764,10 @@ function views.list(state: any, cx: BlockCx): BlockView
 		else
 			table.insert(main_children, gui_feed(state, cx.cols))
 		end
+		local settled = settled_section(state)
+		if settled then
+			table.insert(main_children, settled)
+		end
 		return {
 			main = ui.col(main_children),
 			dock = list_dock(state),
@@ -764,6 +846,10 @@ function views.list(state: any, cx: BlockCx): BlockView
 				max = { lines = lines },
 			}, rows)
 			table.insert(main_children, list_node)
+			local settled = settled_section(state)
+			if settled then
+				table.insert(main_children, settled)
+			end
 		end
 	end
 

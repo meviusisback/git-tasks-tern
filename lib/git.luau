@@ -476,6 +476,38 @@ function git.toplevel(path: string, cb: (string?, string?) -> ()): ()
 	end)
 end
 
+-- Resolves the main repository root for a linked worktree from its common
+-- git directory (`<main>/.git`), for callers that need the worktree owner.
+function git.common_root(path: string, cb: (string?, string?) -> ()): ()
+	if not path or path == "" or string.sub(path, 1, 1) ~= "/" or string.find(path, "[\r\n%z]") then
+		cb(nil, "invalid worktree path")
+		return
+	end
+	run({ "git", "-C", path, "rev-parse", "--path-format=absolute", "--git-common-dir" }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(nil, err_text(result))
+			return
+		end
+		local common = util.trim(result.stdout)
+		if common == "" or string.sub(common, 1, 1) ~= "/" or string.find(common, "[\0\r\n]") then
+			cb(nil, "unexpected git common dir output")
+			return
+		end
+		local root = string.match(common, "^(.*)/%.git$")
+		if not root or root == "" then
+			cb(nil, "unexpected git common dir output")
+			return
+		end
+		for part in string.gmatch(root, "[^/]+") do
+			if part == ".." or part == "." then
+				cb(nil, "unexpected git common dir output")
+				return
+			end
+		end
+		cb(root, nil)
+	end)
+end
+
 -- Resolves a local branch tip commit hash.
 function git.branch_tip(repo_root: string, branch: string, cb: (string?, string?) -> ()): ()
 	if not repo_root or repo_root == "" or not util.branch_ok(branch) then

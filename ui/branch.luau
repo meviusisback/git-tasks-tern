@@ -4,6 +4,9 @@
 
 local current = nil
 local pending_merge = nil
+local pending_settle = false
+local last_merge_prompt = nil
+local open_merge_menu = nil
 
 local function hidden(ui, key, base, hide)
 	if hide then
@@ -44,6 +47,7 @@ local function update(ui, m)
 		end
 	end
 	ui.attr("root", "data-pr-state", pr_attr)
+	ui.attr("root", "data-settled", if model.settled == true then "true" else "false")
 	if not active then
 		return
 	end
@@ -66,6 +70,9 @@ local function update(ui, m)
 		head_meta ..= " · " .. sync
 	elseif sync ~= "" then
 		head_meta = sync
+	end
+	if model.settled == true then
+		head_meta = if head_meta ~= "" then "settled · " .. head_meta else "settled"
 	end
 	ui.text("headMeta", head_meta)
 
@@ -190,9 +197,18 @@ local function update(ui, m)
 		ui.unset("menuBtn", "disabled")
 		ui.attr("menuBtn", "aria-disabled", "false")
 	end
+	local prompt_id = tonumber(model.mergePromptId)
+	if prompt_id and prompt_id > 0 and prompt_id ~= last_merge_prompt
+		and type(model.pr) == "table" and tostring(model.pr.state or "") == "OPEN"
+		and model.busy ~= true then
+		last_merge_prompt = prompt_id
+		if type(open_merge_menu) == "function" then
+			open_merge_menu(ui)
+		end
+	end
 end
 
-local function open_merge_menu(ui)
+open_merge_menu = function(ui)
 	ui.menu("primary", {
 		{ id = "merge", label = "Create a merge commit" },
 		{ id = "squash", label = "Squash and merge" },
@@ -320,8 +336,20 @@ return {
 				end
 				if id == "merge" then
 					if type(model.pr) == "table" and tostring(model.pr.state) == "OPEN" then
+						pending_settle = false
 						open_merge_menu(ui)
 					end
+				elseif id == "settle" then
+					pending_merge = nil
+					pending_settle = true
+					ui.confirm("primary", {
+						title = "Settle this thread?",
+						message = "Closes idle panes and deletes the clean worktree. Local changes, unpushed commits, or active work keep the worktree.",
+						confirm = "Settle",
+						cancel = "Cancel",
+						destructive = true,
+						default = "cancel",
+					})
 				else
 					ui.send("panel", "action", id)
 				end
@@ -355,6 +383,13 @@ return {
 			return
 		elseif ev.ev == "confirm" then
 			if ev.key == "primary" then
+				if pending_settle then
+					pending_settle = false
+					if ev.value == "confirm" and model.busy ~= true then
+						ui.send("panel", "action", "settle")
+					end
+					return
+				end
 				local method = pending_merge
 				pending_merge = nil
 				if ev.value == "confirm" and method ~= nil and model.busy ~= true then
