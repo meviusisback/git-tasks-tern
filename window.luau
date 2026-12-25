@@ -227,8 +227,7 @@ local function sync_open_tabs(cx: WindowCx)
 				local name = worktree.safe_text(meta.displayName, 80)
 				if name ~= "" then
 					local tab_name = if type(tab.name) == "string" then tab.name else ""
-					local auto = auto_tab_names[tab.id]
-					if tab_name == "" or tab_name == auto or tab_name == name then
+					if tab_name ~= name then
 						local applied = pcall(function()
 							cx.layout:name_tab(tab.id, name)
 						end)
@@ -283,11 +282,6 @@ tern.chrome.tab_title(function(tab: TabInfo): string?
 	end
 	local name = worktree.safe_text(meta.displayName, 80)
 	if name == "" then
-		return nil
-	end
-	local tab_name = if type(tab.name) == "string" then tab.name else ""
-	local auto = auto_tab_names[tab.id]
-	if tab_name ~= "" and auto ~= tab_name and tab_name ~= name then
 		return nil
 	end
 	return name
@@ -2463,9 +2457,12 @@ local function build_thread_model(cx: any): any
 			local meta_name = if type(meta) == "table" and type(meta.displayName) == "string"
 				then worktree.safe_text(meta.displayName, 80)
 				else ""
-			local title = tab_name
+			-- Worktree metadata is the source of tab/thread names, matching
+			-- Tern's old tab_title behavior; fall back to the Tern tab name
+			-- only for tabs outside managed worktrees.
+			local title = meta_name
 			if title == "" then
-				title = meta_name
+				title = tab_name
 			end
 			if title == "" then
 				title = worktree.safe_text(tab.title or "Thread", 80)
@@ -2768,12 +2765,26 @@ local function thread_unsettle(cx: any, index: number): ()
 		end)
 	end
 	if not reopened and cx.layout ~= nil and type(cx.layout.new_tab) == "function" then
-		local ok_new, created = pcall(function()
+		local ok_new, created, new_err = pcall(function()
 			return cx.layout:new_tab({ cwd = path })
 		end)
 		reopened = ok_new and created ~= nil
+		if reopened and type(created) == "number" then
+			local restored = worktree.safe_text(
+				if type(meta) == "table" and meta.displayName ~= "" then meta.displayName else rec.displayName or "",
+				80
+			)
+			if restored ~= "" and type(cx.layout.name_tab) == "function" then
+				local named = pcall(function()
+					cx.layout:name_tab(created, restored)
+				end)
+				if named then
+					auto_tab_names[created] = restored
+				end
+			end
+		end
 		if not reopened then
-			thread_toast(cx, "error", "Could not reopen thread", tostring(created))
+			thread_toast(cx, "error", "Could not reopen thread", tostring(new_err or created))
 		end
 	end
 	if reopened and type(sync_after_open) == "function" then
