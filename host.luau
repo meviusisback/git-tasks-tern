@@ -10,9 +10,11 @@ local git = require("./lib/git")
 local worktree = require("./lib/worktree")
 local views = require("./lib/views")
 local diff = require("./lib/diff")
+local providers = require("./lib/providers")
 
 type State = { [string]: any }
 
+local NW_PROVIDER_KEY = "newWorktreeProvider"
 local POLL_MS = 5 * 60 * 1000
 local RATE_LIMIT_RETRY_MS = 15 * 60 * 1000
 local RATE_LIMIT_MIN_MS = 60 * 1000
@@ -1374,6 +1376,7 @@ local function queue_pending_entry(path: string, payload: { [string]: any })
 	else
 		payload.prompt = ""
 	end
+	payload.provider = providers.normalize_id(payload.provider)
 	local now = os.time()
 	local queued = util.pending_open_prune(pending, now)
 	if #queued >= util.PENDING_OPEN_MAX then
@@ -1391,11 +1394,16 @@ end
 
 local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?)
 	local cx = state.cx
+	local meta = worktree.get_meta(path)
+	local provider = if type(meta) == "table" and providers.is_worktree_provider(meta.agentProvider)
+		then meta.agentProvider
+		else providers.DEFAULT_ID
 	queue_pending_entry(path, {
 		prompt = seed or "",
 		repo = item and item.repo or "",
 		number = item and item.number or 0,
 		branch = branch or "",
+		provider = provider,
 	})
 	cx:open("tern-git-tasks://open?path=" .. url.encode(path))
 	cx:toast("success", "Opening worktree", path)
@@ -1919,6 +1927,7 @@ local function open_new_worktree(state: State)
 	state.mode = "newWorktree"
 	state.returnMode = "list"
 	state.nwNote = ""
+	state.nwProvider = providers.normalize_id(tern.kv.get(NW_PROVIDER_KEY))
 	state.nwError = nil
 	state.nwBaseError = nil
 	state.nwBusy = false
@@ -1978,6 +1987,16 @@ local function new_worktree_back(state: State)
 	state.focus = nil
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
+end
+
+local function new_worktree_select_provider(state: State, provider_id: string)
+	if not providers.is_id(provider_id) then
+		return
+	end
+	state.nwProvider = provider_id
+	state.nwError = nil
+	tern.kv.set(NW_PROVIDER_KEY, if provider_id == providers.DEFAULT_ID then nil else provider_id)
+	state.cx:render()
 end
 
 local function new_worktree_filtered_repos(state: State): { string }
@@ -2193,6 +2212,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 		return
 	end
 	local note = util.trim(state.nwNote or "")
+	local provider = providers.normalize_id(state.nwProvider)
 	state.nwBusy = true
 	state.nwError = nil
 	state.wtCreateGen += 1
@@ -2235,6 +2255,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 				nameSource = "auto",
 				provisionalBranch = true,
 				createdAt = os.time(),
+				agentProvider = if provider ~= providers.DEFAULT_ID then provider else nil,
 			})
 			local map = worktree.read_meta_map()
 			map[key] = meta
@@ -4276,6 +4297,12 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "change" and ev.id == "main.nwProvider" then
+		if type(ev.value) == "string" then
+			new_worktree_select_provider(state, ev.value)
+		end
+		return
+	end
 	if ev.ev == "change" and ev.id == "main.cleanupDeleteBranch" then
 		if type(ev.value) == "boolean" then
 			state.cleanupDeleteBranch = ev.value
@@ -4471,6 +4498,7 @@ local def: BlockDef<State> = {
 			nwBaseLoading = false,
 			nwBaseError = nil,
 			nwNote = "",
+			nwProvider = providers.DEFAULT_ID,
 			nwBusy = false,
 			nwCloning = false,
 			nwError = nil,

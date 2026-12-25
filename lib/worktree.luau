@@ -5,6 +5,7 @@
 local util = require("./util")
 local git = require("./git")
 local gh = require("./gh")
+local providers = require("./providers")
 
 local worktree = {}
 
@@ -812,7 +813,7 @@ end
 local META_KEYS = {
 	"repo", "repoRoot", "displayName", "nameSource", "provisionalBranch",
 	"prNumber", "prUrl", "prState", "cleanupDismissedKey", "settledAt",
-	"settledReason", "createdAt",
+	"settledReason", "createdAt", "agentProvider",
 }
 
 local function finite_number(v: any): number?
@@ -932,6 +933,12 @@ function worktree.normalize_meta(raw: any): any
 		end
 		meta.cleanupDismissedKey = raw.cleanupDismissedKey
 	end
+	if raw.agentProvider ~= nil then
+		if not providers.is_worktree_provider(raw.agentProvider) then
+			return nil
+		end
+		meta.agentProvider = raw.agentProvider
+	end
 	if (raw.settledAt ~= nil) ~= (raw.settledReason ~= nil) then
 		return nil
 	end
@@ -969,6 +976,9 @@ function worktree.new_meta(opts: any): any
 	end
 	if valid_dismiss_key(o.cleanupDismissedKey) then
 		meta.cleanupDismissedKey = o.cleanupDismissedKey
+	end
+	if providers.is_worktree_provider(o.agentProvider) then
+		meta.agentProvider = o.agentProvider
 	end
 	if o.settledAt ~= nil and worktree.parse_settle_reason(o.settledReason) ~= nil then
 		meta.settledAt = o.settledAt
