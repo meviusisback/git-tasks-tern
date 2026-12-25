@@ -18,6 +18,7 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 - **Worktree browser.** Switch the kind filter to **Worktrees** to list local worktrees under your clone folders.
 - **Automatic names and safe branch renames.** Worktrees are named from their linked PR, first non-merge commit subject, uncommitted summary, or starting note; an unpushed provisional branch follows the commit subject, while pushed/PR-linked branches stay put. Rename manually (`r` or **Rename**) or reset to auto; open Tern tab titles follow the display name.
 - **PR cleanup prompts.** Open PRs show a non-blocking cleanup banner; merged/closed PRs show a prominent prompt in the list and detail view. Cleanup pre-flights dirty files, unpushed commits and open panes, defaults branch deletion on for merged PRs, guards the exact secondary worktree, and requires **Force delete** when local changes would be discarded.
+- **Branch panel beside the agent.** A persistent sidebar card follows the focused pane's checkout and shows its repository, branch, clean/dirty state, ahead/behind, diff vs base and GitHub PR state (draft, checks, review, mergeability). Its single primary button advances the branch lifecycle — `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, `Merge PR #N into <base>`, or `View PR` — while the `⋯` menu offers explicit valid actions plus **Open checkout folder** and **Refresh**. Merging picks a method (merge commit, squash, or rebase) from a native menu and asks for confirmation. The panel is mounted through Tern's `sidebar.panel` window slot (visible with the sidebar, e.g. Vertical tabs + Rail layout), works for any focused Git checkout, and remembers its collapsed state.
 - **Checkout actions.** Once a worktree exists, see branch/upstream/ahead/behind/changes vs base and run the adaptive git flow: `Commit, push & PR`, `Commit & push`, `Push`, `Push & create PR`, `Create PR`, or `View PR`, plus open the checkout folder or the PR.
 - **T3-style diff viewer.** Press `d` or **View diff** on any worktree card/detail to open the native Tern diff mode: a single compact toolbar (Uncommitted/Branch/Commits scopes, contextual commit or base picker, aggregate `+adds -dels` and file count, icon toggles for Unified/Split, Wrap, Hide whitespace (`-w`), Hide tests, Expand/Collapse all, a persisted file tree off by default, and Pop out), flat collapsible per-file sections with native `diff`, and status badges. Patches load in two phases with 200 KB / 3,000-line caps and at most 15 auto-expanded files; collapsed, binary and large files have click-to-load placeholders. Click a diff line to copy `path:line`, or Shift-click to queue a review note wrapped in `<untrusted-diff>`. **Pop out** opens a dedicated side-by-side `Diff` block (`git-tasks.diff`) through a capability-checked worktree link.
 - **CI and review at a glance.** Check dots on cards (green passing, red failing, yellow running) and review decision labels.
@@ -26,7 +27,7 @@ The loop is the same everywhere: **read** the queue, **decide** what matters, **
 
 ## Requirements
 
-- Tern with the plugin SDK (built and tested against Tern `1.0.4`).
+- Tern with the plugin SDK and `sidebar.panel` window mount support (built and tested against Tern `1.0.4`).
 - [`gh`](https://cli.github.com/) authenticated on the machine that runs your panes (`gh auth login`), or a `GH_TOKEN` in its environment.
 - `git` and `sh` on the same machine for clone scanning and worktrees.
 
@@ -122,14 +123,16 @@ Files:
 | --- | --- |
 | `plugin.toml` | Manifest: `git-tasks` plugin, `tasks` and `diff` blocks, host + window halves |
 | `host.luau` | Block state, list/detail/setup/settings/picker flows, actions, keys/events, widget |
-| `window.luau` | Open/focus command, key bind, `tern-git-tasks://` link routing to agent tabs |
+| `window.luau` | Open/focus command, key bind, `tern-git-tasks://` link routing to agent tabs, focused-pane branch panel controller |
 | `lib/util.luau` | Pure helpers: validation, parsing, filtering/sorting, seed messages, dates |
-| `lib/gh.luau` | `gh` process runner, JSON normalization, list/detail/actions |
-| `lib/git.luau` | Clone scanning, worktrees, checkout state, commit/push/PR flows |
+| `lib/gh.luau` | `gh` process runner, JSON normalization, list/detail/actions, branch PR summary |
+| `lib/git.luau` | Clone scanning, worktrees, checkout state, panel primary/actions model, commit/push/PR flows |
 | `lib/worktree.luau` | Worktree metadata, deterministic naming, branch-rename guard, PR lifecycle prompts, cleanup pre-flight and deletion guard |
 | `lib/diff.luau` | Diff parsing, argv validation, patch caps, flattened tree, untrusted review notes and guarded async loaders |
 | `lib/views.luau` | Tern UI node trees for each screen, including the native diff viewer |
 | `lib/url.luau` | Percent encoding for the custom worktree link |
+| `ui/branch.luau` | Restricted sidebar UI bundle for the branch panel: model rendering, primary action, `⋯` menu and merge confirmation |
+| `ui/branch.css` | Scoped branch panel styles using Tern theme tokens |
 
 Security: repository names, branch names, base refs, commit ids, worktree paths and diff paths are validated; git/gh commands use argument vectors (no shell interpolation) and `--` separators for branch/ref/path operands where git accepts them (`--no-ext-diff --no-textconv` for patches); worktree creation refuses symlinked `.worktrees` paths; the diff pop-out link requires a pending `kind = "diff"` capability with TTL/cap checks; diff text and GitHub Markdown are sanitized of controls/bidi/ANSI, HTML/remote images and disallowed link schemes, and untrusted tag lookalikes are neutralized; review notes and agent seeds wrap untrusted content in literal `<untrusted-*>` tags; plugin-opened external URLs are limited to `https://github.com/`, while sanitized third-party Markdown keeps only http(s) links; third-party Markdown renders with code execution disabled; GitHub detail bodies and lists are capped, and git/gh error text redacts URL credentials and token shapes.
 

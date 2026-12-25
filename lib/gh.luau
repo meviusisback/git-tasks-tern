@@ -828,6 +828,25 @@ function gh.comment(item: any, body: string, cb: (string?) -> ()): ()
 	gh.action(item, { entity, "comment", tostring(item.number), "--repo", item.repo, "--body", text }, cb)
 end
 
+local function latest_pr_row(data: any): any
+	if type(data) ~= "table" then
+		return nil
+	end
+	local best: any = nil
+	local best_key = ""
+	for _, row in data do
+		if type(row) == "table" and type(row.number) == "number" then
+			local updated = tostring(row.updatedAt or row.createdAt or "")
+			local key = string.format("%s:%012d", updated, tonumber(row.number) or 0)
+			if best == nil or key > best_key then
+				best = row
+				best_key = key
+			end
+		end
+	end
+	return best
+end
+
 function gh.pr_for_branch(repo: string, branch: string, cb: (any) -> ()): ()
 	if not util.repo_ok(repo) or not util.branch_ok(branch) then
 		cb(nil)
@@ -843,18 +862,7 @@ function gh.pr_for_branch(repo: string, branch: string, cb: (any) -> ()): ()
 				cb(nil)
 				return
 			end
-			local best: any = nil
-			local best_key = ""
-			for _, row in data do
-				if type(row) == "table" and type(row.number) == "number" then
-					local updated = tostring(row.updatedAt or row.createdAt or "")
-					local key = string.format("%s:%012d", updated, tonumber(row.number) or 0)
-					if best == nil or key > best_key then
-						best = row
-						best_key = key
-					end
-				end
-			end
+			local best = latest_pr_row(data)
 			if best then
 				cb({
 					number = best.number,
@@ -865,6 +873,53 @@ function gh.pr_for_branch(repo: string, branch: string, cb: (any) -> ()): ()
 			else
 				cb(nil)
 			end
+		end)
+	end)
+end
+
+-- Branch PR with the fields the branch panel shows. Unlike pr_for_branch,
+-- reports gh failures as the second callback argument.
+function gh.pr_summary_for_branch(repo: string, branch: string, cb: (any, string?) -> ()): ()
+	if not util.repo_ok(repo) or not util.branch_ok(branch) then
+		cb(nil, "invalid repository or branch")
+		return
+	end
+	gh.run({
+		"pr", "list", "--repo", repo, "--head", branch,
+		"--state", "all", "--limit", "10",
+		"--json", "number,url,title,state,isDraft,baseRefName,headRefName,mergeable,reviewDecision,statusCheckRollup,updatedAt,createdAt",
+	}, nil, function(result: any)
+		gh_json(result, function(data: any, err: string?)
+			if err then
+				cb(nil, err)
+				return
+			end
+			local best = latest_pr_row(data)
+			if not best then
+				cb(nil, nil)
+				return
+			end
+			local number = tonumber(best.number)
+			if not number or number <= 0 or number > 1000000000 or number ~= math.floor(number) then
+				cb(nil, "unexpected pull request number")
+				return
+			end
+			local checks = normalize_checks(best.statusCheckRollup)
+			cb({
+				number = number,
+				url = safe_str(best.url, 500),
+				title = safe_str(best.title, 300),
+				state = string.upper(safe_str(best.state or "OPEN", 20)),
+				isDraft = best.isDraft == true,
+				baseRefName = safe_str(best.baseRefName, 200),
+				headRefName = safe_str(best.headRefName, 200),
+				mergeable = string.upper(safe_str(best.mergeable, 20)),
+				reviewDecision = string.upper(safe_str(best.reviewDecision, 40)),
+				statusCheckRollup = checks,
+				checks = checks,
+				updatedAt = safe_str(best.updatedAt, 40),
+				createdAt = safe_str(best.createdAt, 40),
+			}, nil)
 		end)
 	end)
 end

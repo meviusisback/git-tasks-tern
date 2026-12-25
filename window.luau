@@ -6,6 +6,8 @@
 local url = require("./lib/url")
 local util = require("./lib/util")
 local worktree = require("./lib/worktree")
+local git = require("./lib/git")
+local gh = require("./lib/gh")
 
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
@@ -394,3 +396,958 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 	return { handled = true }
 end)
+
+-- ---------------------------------------------------------------------------
+-- Contextual branch panel (sidebar.panel window mount). It follows the
+-- focused pane's checkout and offers the next git/PR step for an open agent.
+-- ---------------------------------------------------------------------------
+
+local PANEL_MOUNT_ID = "branch"
+local PANEL_UI_ENTRY = "branch"
+local PANEL_POLL_MS = 5000
+local PANEL_PR_TTL = 60
+local PANEL_NOTICE_MS = 10000
+
+local branch_panel: any = {
+	mounted = false,
+	unloaded = false,
+	collapsed = false,
+	context = nil,
+	state = nil,
+	pr = nil,
+	pr_err = nil,
+	pr_key = "",
+	pr_loading = false,
+	pr_cache = {},
+	pr_gen = 0,
+	busy = false,
+	busy_label = "",
+	notice = nil,
+	notice_gen = 0,
+	notice_timer = nil,
+	gen = 0,
+	refreshing = false,
+	pending = false,
+	force_pr = false,
+	poll_timer = nil,
+	model_sig = "",
+}
+
+local panel_refresh: any = nil
+local panel_finish_refresh: any = nil
+local panel_publish: any = nil
+
+local function panel_text(value: any, max_len: number): string
+	return worktree.safe_text(tostring(value or ""), max_len)
+end
+
+local function panel_pr_title(value: any): string
+	return util.neutralize_untrusted(tostring(value or ""), 120)
+end
+
+local function panel_meta_pr(meta: any): any
+	if type(meta) ~= "table" then
+		return nil
+	end
+	local n = meta.prNumber
+	if type(n) ~= "number" or n ~= n or n <= 0 or n > 1000000000 or n ~= math.floor(n) then
+		return nil
+	end
+	local state = worktree.parse_pr_state(meta.prState) or ""
+	local url_value = if type(meta.prUrl) == "string" and util.external_url_ok(meta.prUrl) then meta.prUrl else ""
+	local title = ""
+	if type(meta.displayName) == "string" and meta.nameSource == "pr" then
+		title = string.gsub(meta.displayName, "^#%d+%s*", "")
+	end
+	return {
+		number = n,
+		url = url_value,
+		title = title,
+		state = state,
+		isDraft = false,
+		baseRefName = "",
+		headRefName = "",
+		mergeable = "",
+		reviewDecision = "",
+		checks = {},
+	}
+end
+
+local function panel_sync_meta(ctx: any, pr: any): ()
+	if type(ctx) ~= "table" or type(pr) ~= "table" or not ctx.meta then
+		return
+	end
+	if not util.repo_ok(ctx.repo) or type(pr.number) ~= "number" then
+		return
+	end
+	local payload: any = { number = pr.number, state = pr.state, title = pr.title }
+	if type(pr.url) == "string" and util.external_url_ok(pr.url) then
+		payload.url = pr.url
+	end
+	pcall(function()
+		worktree.apply_pr_sync(ctx.path, payload, function(): boolean
+			return not branch_panel.unloaded
+		end)
+	end)
+end
+
+local function panel_clear_notice(): ()
+	branch_panel.notice_gen += 1
+	branch_panel.notice = nil
+	if branch_panel.notice_timer then
+		branch_panel.notice_timer:cancel()
+		branch_panel.notice_timer = nil
+	end
+end
+
+local function panel_set_notice(tone: string, text: string): ()
+	if branch_panel.unloaded or text == "" then
+		return
+	end
+	branch_panel.notice_gen += 1
+	local gen = branch_panel.notice_gen
+	branch_panel.notice = { tone = tone, text = panel_text(text, 240) }
+	if branch_panel.notice_timer then
+		branch_panel.notice_timer:cancel()
+	end
+	branch_panel.notice_timer = tern.timer(PANEL_NOTICE_MS, function(_cx: any)
+		branch_panel.notice_timer = nil
+		if branch_panel.unloaded or branch_panel.notice_gen ~= gen then
+			return
+		end
+		branch_panel.notice = nil
+		if panel_publish then
+			panel_publish()
+		end
+	end)
+end
+
+local function panel_focused_cwd(cx: any): string?
+	local ok, id = pcall(function()
+		return cx.session:focused()
+	end)
+	if not ok or type(id) ~= "number" then
+		return nil
+	end
+	local ok2, pane = pcall(function()
+		return cx.session:pane(id)
+	end)
+	if not ok2 or type(pane) ~= "table" then
+		return nil
+	end
+	local cwd = pane.cwd
+	if type(cwd) ~= "string" or cwd == "" or #cwd > 4096 then
+		return nil
+	end
+	if string.find(cwd, "[%z\1-\31\127]") or worktree.has_dotdot(cwd) then
+		return nil
+	end
+	local clean = worktree.canonical_path(cwd)
+	if clean == "" or not worktree.meta_key_ok(clean) then
+		return nil
+	end
+	return clean
+end
+
+local function panel_context_for(cwd: string, cb: (any) -> ()): ()
+	load_meta_cache()
+	local meta_path, meta = lookup_worktree(cwd)
+	if meta_path and meta then
+		local repo = if type(meta.repo) == "string" then meta.repo else ""
+		cb({
+			cwd = cwd,
+			path = meta_path,
+			repo = repo,
+			can_pr = util.repo_ok(repo),
+			meta = meta,
+		})
+		return
+	end
+	git.toplevel(cwd, function(root: string?, err: string?)
+		if err or not root then
+			cb(nil)
+			return
+		end
+		local key = worktree.canonical_path(root)
+		if key == "" or not worktree.meta_key_ok(key) then
+			cb(nil)
+			return
+		end
+		load_meta_cache()
+		local direct = meta_cache[key]
+		if direct then
+			cb({
+				cwd = cwd,
+				path = key,
+				repo = tostring(direct.repo or ""),
+				can_pr = util.repo_ok(direct.repo),
+				meta = direct,
+			})
+			return
+		end
+		git.detect_repo(key, function(repo: string?)
+			local r = if type(repo) == "string" then repo else ""
+			cb({
+				cwd = cwd,
+				path = key,
+				repo = r,
+				can_pr = util.repo_ok(r),
+				meta = nil,
+			})
+		end)
+	end)
+end
+
+local function panel_build_model(): any
+	local p = branch_panel
+	local collapsed = p.collapsed == true
+	if not p.context or not p.state then
+		return { active = false, collapsed = collapsed }
+	end
+	local st = p.state
+	local ctx = p.context
+	if type(st) ~= "table" or not st.exists or not st.isGit then
+		return { active = false, collapsed = collapsed }
+	end
+	local pr = p.pr
+	local pr_absent = pr == nil
+	local pr_blocked = pr_absent and (p.pr_loading == true or (type(p.pr_err) == "string" and p.pr_err ~= ""))
+	local can_pr = ctx.can_pr == true and not pr_blocked
+	local primary = git.panel_primary(st, pr, { canPr = can_pr })
+	if type(p.pr_err) == "string" and p.pr_err ~= "" and pr_absent and primary.kind == "unavailable" then
+		primary = {
+			kind = "unavailable",
+			label = "GitHub unavailable",
+			hint = panel_text(p.pr_err, 240),
+			steps = {},
+		}
+	end
+	local primary_out: any = {
+		kind = tostring(primary.kind or "unavailable"),
+		label = panel_text(primary.label or "", 80),
+		hint = if type(primary.hint) == "string" then panel_text(primary.hint, 240) else "",
+		steps = if type(primary.steps) == "table" then primary.steps else {},
+		url = primary.url,
+		disabled = primary.disabled == true,
+	}
+	if primary_out.kind == "open-pr" and not util.external_url(primary_out.url) then
+		primary_out.disabled = true
+		primary_out.hint = "No pull request URL"
+	end
+	if p.busy == true then
+		primary_out.disabled = true
+	end
+
+	local actions = git.panel_actions(st, pr, { canPr = can_pr })
+	local actions_out: { any } = {}
+	for _, action in actions do
+		if type(action) == "table" and type(action.id) == "string" then
+			table.insert(actions_out, {
+				id = action.id,
+				label = panel_text(action.label or action.id, 80),
+				disabled = action.disabled == true or p.busy == true,
+			})
+		end
+	end
+
+	local branch = if type(st.branch) == "string" then st.branch else ""
+	local base = panel_text(st.base or "", 60)
+	local adds = math.max(0, tonumber(st.adds) or 0)
+	local dels = math.max(0, tonumber(st.dels) or 0)
+	local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
+	local changes = math.max(0, tonumber(st.changes) or 0)
+	local untracked = math.max(0, tonumber(st.untracked) or 0)
+	local summary: string
+	local summary_tone: string
+	if st.dirty == true then
+		local n = math.max(changes, 1)
+		summary = tostring(n) .. (if n == 1 then " change" else " changes")
+		if untracked > 0 then
+			summary ..= " · " .. tostring(untracked) .. " new"
+		end
+		summary_tone = "warn"
+	else
+		summary = "clean"
+		summary_tone = "ok"
+	end
+	local ahead_show = if base ~= "" then base_ahead else math.max(0, tonumber(st.ahead) or 0)
+	local behind_show = math.max(0, tonumber(st.behind) or 0)
+	local sync_parts: { string } = {}
+	if ahead_show > 0 then
+		table.insert(sync_parts, "↑" .. tostring(ahead_show))
+	end
+	if behind_show > 0 then
+		table.insert(sync_parts, "↓" .. tostring(behind_show))
+	end
+	local sync = table.concat(sync_parts, " ")
+	if sync == "" then
+		sync = if tostring(st.upstream or "") == "" then "not pushed" else "in sync"
+	end
+	local has_diff = base ~= "" and (adds > 0 or dels > 0 or base_ahead > 0)
+
+	local pr_out: any = nil
+	if type(pr) == "table" then
+		local checks = if type(pr.checks) == "table" then pr.checks
+			elseif type(pr.statusCheckRollup) == "table" then pr.statusCheckRollup else {}
+		local cs = util.check_summary({ checks = checks })
+		local checks_tone = if cs.tone == "ok" then "ok"
+			elseif cs.tone == "fail" then "bad"
+			elseif cs.tone == "pending" then "warn" else "muted"
+		local rd = string.upper(tostring(pr.reviewDecision or ""))
+		local review_tone = if rd == "APPROVED" then "ok" elseif rd == "CHANGES_REQUESTED" then "bad" else "muted"
+		pr_out = {
+			number = tonumber(pr.number) or 0,
+			title = panel_pr_title(pr.title),
+			state = string.upper(tostring(pr.state or "")),
+			draft = pr.isDraft == true,
+			baseRefName = panel_text(pr.baseRefName or "", 80),
+			checks = { label = panel_text(cs.label or "", 60), tone = checks_tone },
+			review = panel_text(util.review_label(pr.reviewDecision or ""), 40),
+			reviewTone = review_tone,
+		}
+	end
+	local merge_base = panel_text(primary.mergeBase or (if pr_out then pr_out.baseRefName else "") or base or "", 60)
+	if merge_base == "" then
+		merge_base = "main"
+	end
+	local notice = if type(p.notice) == "table" and tostring(p.notice.text or "") ~= "" then {
+		tone = tostring(p.notice.tone or "muted"),
+		text = panel_text(p.notice.text, 240),
+	} else nil
+
+	return {
+		active = true,
+		collapsed = collapsed,
+		busy = p.busy == true,
+		busyLabel = panel_text(p.busy_label or "Working…", 40),
+		repo = panel_text(ctx.repo or "", 80),
+		branch = panel_text(if branch ~= "" then branch else "detached", 80),
+		detached = branch == "",
+		summary = summary,
+		summaryTone = summary_tone,
+		sync = sync,
+		base = base,
+		hasDiff = has_diff,
+		adds = adds,
+		dels = dels,
+		pr = pr_out,
+		prLoading = p.pr_loading == true,
+		prError = if type(p.pr_err) == "string" and p.pr_err ~= "" then panel_text(p.pr_err, 240) else "",
+		notice = notice,
+		primary = primary_out,
+		mergeBase = merge_base,
+		actions = actions_out,
+	}
+end
+
+panel_publish = function(): ()
+	if branch_panel.unloaded or not branch_panel.mounted then
+		return
+	end
+	local model = panel_build_model()
+	local ok, sig = pcall(tern.json.encode, model)
+	local key = if ok and type(sig) == "string" then sig else ""
+	if key ~= "" and key == branch_panel.model_sig then
+		return
+	end
+	branch_panel.model_sig = key
+	tern.ui.update(PANEL_MOUNT_ID, model)
+end
+
+local function panel_schedule_poll(): ()
+	if branch_panel.unloaded or branch_panel.poll_timer then
+		return
+	end
+	if not branch_panel.context or not branch_panel.state or not branch_panel.state.isGit then
+		return
+	end
+	branch_panel.poll_timer = tern.timer(PANEL_POLL_MS, function(cx: any)
+		branch_panel.poll_timer = nil
+		if branch_panel.unloaded then
+			return
+		end
+		if cx then
+			panel_refresh(cx, { force_pr = false })
+		else
+			panel_schedule_poll()
+		end
+	end)
+end
+
+panel_finish_refresh = function(): ()
+	branch_panel.refreshing = false
+	if branch_panel.unloaded then
+		return
+	end
+	if branch_panel.pending then
+		branch_panel.pending = false
+		tern.timer(0, function(cx: any)
+			if branch_panel.unloaded or not cx then
+				return
+			end
+			panel_refresh(cx, { force_pr = false })
+		end)
+		return
+	end
+	panel_schedule_poll()
+end
+
+local function panel_set_inactive(): ()
+	branch_panel.gen += 1
+	branch_panel.pr_gen += 1
+	branch_panel.context = nil
+	branch_panel.state = nil
+	branch_panel.pr = nil
+	branch_panel.pr_err = nil
+	branch_panel.pr_key = ""
+	branch_panel.pr_loading = false
+	if branch_panel.poll_timer then
+		branch_panel.poll_timer:cancel()
+		branch_panel.poll_timer = nil
+	end
+	panel_publish()
+end
+
+local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
+	git.checkout_state(ctx.path, { repo = ctx.repo }, function(st: any)
+		if branch_panel.unloaded or gen ~= branch_panel.gen then
+			return
+		end
+		if type(st) ~= "table" then
+			st = { exists = false, isGit = false, error = "" }
+		end
+		branch_panel.state = st
+		if not st.exists or not st.isGit then
+			panel_set_inactive()
+			panel_finish_refresh()
+			return
+		end
+		load_meta_cache()
+		ctx.meta = meta_cache[ctx.path] or ctx.meta
+		local branch = if type(st.branch) == "string" then st.branch else ""
+		local pr_key = if util.repo_ok(ctx.repo) and branch ~= "" then ctx.repo .. "\0" .. branch else ""
+		if pr_key == "" then
+			branch_panel.pr_gen += 1
+			branch_panel.pr_key = ""
+			branch_panel.pr = nil
+			branch_panel.pr_err = nil
+			branch_panel.pr_loading = false
+			panel_publish()
+			panel_finish_refresh()
+			return
+		end
+		local meta_pr = panel_meta_pr(ctx.meta)
+		if not force_pr and branch_panel.pr_key == pr_key then
+			panel_publish()
+			panel_finish_refresh()
+			return
+		end
+		local cached = branch_panel.pr_cache[pr_key]
+		local cache_fresh = type(cached) == "table" and type(cached.at) == "number"
+			and (os.time() - cached.at) <= PANEL_PR_TTL
+		if not force_pr and cache_fresh then
+			branch_panel.pr_key = pr_key
+			branch_panel.pr = cached.pr
+			branch_panel.pr_err = cached.err
+			branch_panel.pr_loading = false
+			if cached.pr then
+				panel_sync_meta(ctx, cached.pr)
+			end
+			panel_publish()
+			panel_finish_refresh()
+			return
+		end
+		local keep_pr = branch_panel.pr_key == pr_key and branch_panel.pr ~= nil
+		branch_panel.pr_key = pr_key
+		if not keep_pr then
+			branch_panel.pr = meta_pr
+		end
+		branch_panel.pr_err = nil
+		branch_panel.pr_loading = true
+		branch_panel.pr_gen += 1
+		local pgen = branch_panel.pr_gen
+		panel_publish()
+		panel_finish_refresh()
+		gh.pr_summary_for_branch(ctx.repo, branch, function(pr: any, err: string?)
+			if branch_panel.unloaded or pgen ~= branch_panel.pr_gen then
+				return
+			end
+			if branch_panel.pr_key ~= pr_key then
+				return
+			end
+			branch_panel.pr_loading = false
+			if err then
+				branch_panel.pr_err = panel_text(err, 240)
+				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = branch_panel.pr, err = branch_panel.pr_err }
+			else
+				branch_panel.pr_err = nil
+				branch_panel.pr = pr
+				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = pr, err = nil }
+				if pr then
+					panel_sync_meta(ctx, pr)
+				end
+			end
+			panel_publish()
+		end)
+	end)
+end
+
+panel_refresh = function(cx: any, opts: any): ()
+	if branch_panel.unloaded or not branch_panel.mounted or not cx then
+		return
+	end
+	if type(opts) == "table" and opts.force_pr == true then
+		branch_panel.force_pr = true
+	end
+	branch_panel.pending = true
+	if branch_panel.refreshing then
+		return
+	end
+	branch_panel.refreshing = true
+	branch_panel.pending = false
+	branch_panel.gen += 1
+	local gen = branch_panel.gen
+	local force_pr = branch_panel.force_pr == true
+	branch_panel.force_pr = false
+	local cwd = panel_focused_cwd(cx)
+	if not cwd then
+		panel_set_inactive()
+		panel_finish_refresh()
+		return
+	end
+	if branch_panel.context and branch_panel.context.cwd == cwd then
+		panel_run_checkout(branch_panel.context, gen, force_pr)
+		return
+	end
+	panel_context_for(cwd, function(ctx: any)
+		if branch_panel.unloaded or gen ~= branch_panel.gen then
+			return
+		end
+		if not ctx then
+			panel_set_inactive()
+			panel_finish_refresh()
+			return
+		end
+		branch_panel.context = ctx
+		branch_panel.state = nil
+		branch_panel.pr = nil
+		branch_panel.pr_err = nil
+		branch_panel.pr_loading = false
+		branch_panel.pr_key = ""
+		branch_panel.pr_gen += 1
+		panel_clear_notice()
+		panel_run_checkout(ctx, gen, force_pr)
+	end)
+end
+
+local function panel_same_context(path: string): boolean
+	return not branch_panel.unloaded and branch_panel.context ~= nil and branch_panel.context.path == path
+end
+
+local function panel_has_step(steps: { string }, want: string): boolean
+	for _, step in steps do
+		if step == want then
+			return true
+		end
+	end
+	return false
+end
+
+local function panel_steps_ok(steps: any, ctx: any): { string }?
+	if type(steps) ~= "table" or #steps == 0 or #steps > 4 then
+		return nil
+	end
+	local copy: { string } = {}
+	for i, step in steps do
+		if step == "commit" or step == "push" then
+			copy[i] = step
+		elseif step == "pr" then
+			if ctx == nil or ctx.can_pr ~= true or not util.repo_ok(ctx.repo) or branch_panel.pr ~= nil then
+				return nil
+			end
+			copy[i] = "pr"
+		else
+			return nil
+		end
+	end
+	return copy
+end
+
+local function panel_run_flow(steps: any, ctx: any, st: any): ()
+	if branch_panel.busy or type(ctx) ~= "table" or type(st) ~= "table" then
+		return
+	end
+	local safe_steps = panel_steps_ok(steps, ctx)
+	if not safe_steps then
+		return
+	end
+	if not util.branch_ok(st.branch) or not ctx.path or not worktree.meta_key_ok(ctx.path) then
+		return
+	end
+	local title: string? = nil
+	if type(ctx.meta) == "table" and type(ctx.meta.displayName) == "string" and ctx.meta.displayName ~= "" then
+		local stripped = string.gsub(ctx.meta.displayName, "^#%d+%s+", "")
+		local cleaned = worktree.safe_text(stripped, 72)
+		if cleaned ~= "" then
+			title = cleaned
+		end
+	end
+	local item: any = { kind = "worktree", number = 0, repo = ctx.repo, title = title }
+	local action: any = { steps = safe_steps }
+	local want_pr = false
+	for _, step in safe_steps do
+		if step == "pr" then
+			want_pr = true
+		end
+	end
+	local busy_label = if want_pr then "Creating PR…"
+		elseif safe_steps[#safe_steps] == "push" then "Pushing…"
+		elseif safe_steps[#safe_steps] == "commit" then "Committing…"
+		else "Working…"
+	branch_panel.busy = true
+	branch_panel.busy_label = busy_label
+	panel_clear_notice()
+	panel_publish()
+	local path = ctx.path
+	local branch = tostring(st.branch)
+	local commit_title = git.commit_title(item, branch)
+	git.run_flow(item, path, branch, st, action, function(pr_url: string?, err: string?)
+		if branch_panel.unloaded then
+			return
+		end
+		branch_panel.busy = false
+		branch_panel.busy_label = ""
+		local same = panel_same_context(path)
+		if err then
+			if same then
+				panel_set_notice("bad", tostring(err))
+			end
+		else
+			local same_state = branch_panel.state == st and branch_panel.context ~= nil
+				and branch_panel.context.path == path
+			if same_state then
+				if panel_has_step(safe_steps, "commit") then
+					st.dirty = false
+					st.changes = 0
+					st.untracked = 0
+					if type(st.base) == "string" and st.base ~= "" then
+						st.base_ahead = math.max(0, tonumber(st.base_ahead) or 0) + 1
+					end
+					if type(st.upstream) == "string" and st.upstream ~= "" then
+						st.ahead = math.max(0, tonumber(st.ahead) or 0) + 1
+					end
+				end
+				if panel_has_step(safe_steps, "push") then
+					if type(st.upstream) ~= "string" or st.upstream == "" then
+						st.upstream = "origin/" .. branch
+					end
+					st.ahead = 0
+					st.behind = 0
+				end
+			end
+			local number: number? = nil
+			if pr_url then
+				number = worktree.parse_pr_url(pr_url)
+				if number then
+					local base = string.gsub(tostring(st.base or ""), "^origin/", "")
+					local created: any = {
+						number = number,
+						url = pr_url,
+						title = commit_title,
+						state = "OPEN",
+						isDraft = false,
+						baseRefName = base,
+						headRefName = branch,
+						mergeable = "",
+						reviewDecision = "",
+						checks = {},
+					}
+					local pr_key = if util.repo_ok(ctx.repo) then ctx.repo .. "\0" .. branch else ""
+					if pr_key ~= "" and branch_panel.pr_key == pr_key then
+						branch_panel.pr = created
+						branch_panel.pr_err = nil
+						branch_panel.pr_loading = false
+						branch_panel.pr_cache[pr_key] = { at = os.time(), pr = created, err = nil }
+					end
+					panel_sync_meta(ctx, created)
+				end
+			end
+			if same then
+				if number then
+					panel_set_notice("ok", "Created PR #" .. tostring(number))
+				elseif pr_url then
+					panel_set_notice("ok", "Pull request created")
+				else
+					panel_set_notice("ok", "Checkout updated")
+				end
+			end
+			if want_pr then
+				branch_panel.force_pr = true
+			end
+		end
+		panel_publish()
+		tern.timer(0, function(cx: any)
+			if branch_panel.unloaded or not cx then
+				return
+			end
+			panel_refresh(cx, { force_pr = branch_panel.force_pr == true })
+		end)
+	end)
+end
+
+local function panel_run_merge(method: any): ()
+	if branch_panel.busy or not git.panel_merge_method_ok(method) then
+		return
+	end
+	local ctx = branch_panel.context
+	local st = branch_panel.state
+	local pr = branch_panel.pr
+	if not ctx or type(st) ~= "table" or not st.isGit or type(pr) ~= "table" then
+		return
+	end
+	local number = tonumber(pr.number)
+	if type(number) ~= "number" or number ~= number or number <= 0 or number > 1000000000 or number ~= math.floor(number) then
+		return
+	end
+	if string.upper(tostring(pr.state or "")) ~= "OPEN" then
+		return
+	end
+	if pr.isDraft == true then
+		panel_set_notice("bad", "Draft PR cannot be merged")
+		panel_publish()
+		return
+	end
+	if string.upper(tostring(pr.mergeable or "")) == "CONFLICTING" then
+		panel_set_notice("bad", "Pull request has merge conflicts")
+		panel_publish()
+		return
+	end
+	if not util.repo_ok(ctx.repo) or not worktree.meta_key_ok(ctx.path) then
+		return
+	end
+	local base = tostring(pr.baseRefName or "")
+	if base == "" then
+		base = string.gsub(tostring(st.base or ""), "^origin/", "")
+	end
+	if base == "" then
+		base = "main"
+	end
+	local base_label = panel_text(base, 60)
+	local path = ctx.path
+	local pr_url = if type(pr.url) == "string" and util.external_url_ok(pr.url) then pr.url else ""
+	local pr_title = tostring(pr.title or "")
+	branch_panel.busy = true
+	branch_panel.busy_label = "Merging PR #" .. tostring(number) .. "…"
+	panel_clear_notice()
+	panel_publish()
+	gh.merge_pr({ kind = "pr", repo = ctx.repo, number = number }, method, function(err: string?)
+		if branch_panel.unloaded then
+			return
+		end
+		branch_panel.busy = false
+		branch_panel.busy_label = ""
+		local same = panel_same_context(path)
+		if err then
+			if same then
+				panel_set_notice("bad", tostring(err))
+			end
+		else
+			local current_pr = branch_panel.pr
+			if type(current_pr) == "table" and tonumber(current_pr.number) == number then
+				local merged: any = {}
+				for k, v in current_pr do
+					merged[k] = v
+				end
+				merged.state = "MERGED"
+				branch_panel.pr = merged
+				if branch_panel.pr_key ~= "" then
+					branch_panel.pr_cache[branch_panel.pr_key] = { at = os.time(), pr = merged, err = nil }
+				end
+				panel_sync_meta(ctx, merged)
+			else
+				panel_sync_meta(ctx, {
+					number = number,
+					url = pr_url,
+					title = pr_title,
+					state = "MERGED",
+				})
+			end
+			if same then
+				panel_set_notice("ok", "Merged PR #" .. tostring(number) .. " into " .. base_label .. " (" .. tostring(method) .. ")")
+			end
+			branch_panel.force_pr = true
+		end
+		panel_publish()
+		tern.timer(0, function(cx: any)
+			if branch_panel.unloaded or not cx then
+				return
+			end
+			panel_refresh(cx, { force_pr = true })
+		end)
+	end)
+end
+
+local function panel_open_pr(cx: any): ()
+	local pr = branch_panel.pr
+	local target = util.external_url(type(pr) == "table" and pr.url or nil)
+	if not target then
+		pcall(function()
+			cx:toast("error", "No GitHub PR URL to open.")
+		end)
+		return
+	end
+	cx:open(target)
+end
+
+local function panel_action(id: string, cx: any): ()
+	if branch_panel.unloaded or type(id) ~= "string" or id == "" or #id > 64 then
+		return
+	end
+	if id == "collapse" then
+		branch_panel.collapsed = not branch_panel.collapsed
+		pcall(function()
+			tern.kv.set("branchPanelCollapsed", branch_panel.collapsed == true)
+		end)
+		panel_publish()
+		return
+	end
+	if id == "refresh" then
+		if branch_panel.busy then
+			return
+		end
+		panel_clear_notice()
+		panel_publish()
+		panel_refresh(cx, { force_pr = true })
+		return
+	end
+	if id == "open-folder" then
+		local ctx = branch_panel.context
+		if ctx and worktree.meta_key_ok(ctx.path) then
+			cx:open(ctx.path)
+		end
+		return
+	end
+	if id == "open-pr" then
+		panel_open_pr(cx)
+		return
+	end
+	if branch_panel.busy then
+		return
+	end
+	if string.sub(id, 1, 6) == "merge:" then
+		local method = string.sub(id, 7)
+		if #method > 0 and #method <= 16 and git.panel_merge_method_ok(method) then
+			panel_run_merge(method)
+		end
+		return
+	end
+	local ctx = branch_panel.context
+	local st = branch_panel.state
+	if not ctx or type(st) ~= "table" or not st.isGit then
+		return
+	end
+	if id == "primary" then
+		local model = panel_build_model()
+		local primary = if type(model) == "table" and type(model.primary) == "table" then model.primary else nil
+		if not primary or primary.disabled == true then
+			return
+		end
+		local kind = tostring(primary.kind or "")
+		if kind == "flow" then
+			panel_run_flow(primary.steps, ctx, st)
+		elseif kind == "open-pr" then
+			panel_open_pr(cx)
+		end
+		return
+	end
+	local steps = git.panel_steps_for_action(id)
+	if not steps then
+		return
+	end
+	panel_run_flow(steps, ctx, st)
+end
+
+local function panel_event(ev: any, cx: any): ()
+	if branch_panel.unloaded or type(ev) ~= "table" then
+		return
+	end
+	if tostring(ev.ev or "") ~= "action" or tostring(ev.key or "") ~= "panel" then
+		return
+	end
+	panel_action(tostring(ev.value or ""), cx)
+end
+
+local function panel_available(): boolean
+	return type(tern.ui) == "table"
+		and type(tern.ui.mount) == "function"
+		and type(tern.ui.update) == "function"
+		and type(tern.process) == "table"
+		and type(tern.process.run) == "function"
+end
+
+if panel_available() then
+	local ok_collapsed, saved_collapsed = pcall(function()
+		return tern.kv.get("branchPanelCollapsed")
+	end)
+	branch_panel.collapsed = ok_collapsed and saved_collapsed == true
+	branch_panel.mounted = true
+	tern.ui.mount(PANEL_MOUNT_ID, {
+		ui = PANEL_UI_ENTRY,
+		slot = "sidebar.panel",
+		model = { active = false, collapsed = branch_panel.collapsed },
+		event = function(ev: any, cx: any)
+			panel_event(ev, cx)
+		end,
+		closed = function(reason: string, _err: string?, _cx: any)
+			if reason == "failed" or reason == "detached" then
+				branch_panel.mounted = false
+			end
+		end,
+	})
+	tern.timer(0, function(cx: any)
+		if branch_panel.unloaded then
+			return
+		end
+		if cx then
+			panel_refresh(cx, { force_pr = false })
+		else
+			tern.timer(100, function(cx2: any)
+				if not branch_panel.unloaded and cx2 then
+					panel_refresh(cx2, { force_pr = false })
+				end
+			end)
+		end
+	end)
+	tern.on("focus", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("cwd", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("pane_created", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("pane_closed", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("tab_created", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("agent_finished", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("window_start", function(cx: any)
+		panel_refresh(cx, { force_pr = false })
+	end)
+	tern.on("unload", function(_cx: any)
+		branch_panel.unloaded = true
+		if branch_panel.poll_timer then
+			branch_panel.poll_timer:cancel()
+			branch_panel.poll_timer = nil
+		end
+		if branch_panel.notice_timer then
+			branch_panel.notice_timer:cancel()
+			branch_panel.notice_timer = nil
+		end
+	end)
+end

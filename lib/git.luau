@@ -734,7 +734,7 @@ function git.base_candidates(item: any): { string }
 		add("origin/" .. base)
 		add(base)
 	end
-	for _, c in { "origin/main", "origin/master", "main", "master" } do
+	for _, c in { "origin/main", "origin/master", "main", "master", "origin/HEAD" } do
 		add(c)
 	end
 	return out
@@ -747,10 +747,13 @@ function git.parse_checkout_state(stdout: string?): any
 		isGit = false,
 		branch = "",
 		dirty = false,
+		changes = 0,
+		untracked = 0,
 		upstream = "",
 		ahead = 0,
 		behind = 0,
 		base = "",
+		base_ahead = 0,
 		adds = 0,
 		dels = 0,
 	}
@@ -765,7 +768,8 @@ function git.parse_checkout_state(stdout: string?): any
 				out.dirty = value == "1"
 			elseif key == "branch" or key == "upstream" or key == "base" then
 				out[key] = value
-			elseif key == "ahead" or key == "behind" or key == "adds" or key == "dels" then
+			elseif key == "ahead" or key == "behind" or key == "adds" or key == "dels"
+				or key == "changes" or key == "untracked" or key == "base_ahead" then
 				out[key] = math.max(0, tonumber(value) or 0)
 			end
 		end
@@ -789,6 +793,8 @@ b=$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)
 echo "branch=$b"
 s=$(git -C "$d" status --porcelain 2>/dev/null || true)
 if [ -n "$s" ]; then echo dirty=1; else echo dirty=0; fi
+echo "changes=$(printf '%s\n' "$s" | awk 'NF { n++ } END { print n+0 }')"
+echo "untracked=$(printf '%s\n' "$s" | awk 'substr($0,1,2)=="??" { n++ } END { print n+0 }')"
 u=$(git -C "$d" rev-parse --abbrev-ref --symbolic-full-name "@{upstream}" 2>/dev/null || true)
 echo "upstream=$u"
 if [ -n "$u" ]; then a=$(git -C "$d" rev-list --count "$u..HEAD" 2>/dev/null || echo 0); z=$(git -C "$d" rev-list --count "HEAD..$u" 2>/dev/null || echo 0); else a=$(git -C "$d" rev-list --count HEAD 2>/dev/null || echo 0); z=0; fi
@@ -797,7 +803,14 @@ echo "behind=$z"
 base=""
 for r in "$@"; do if git -C "$d" rev-parse --verify --quiet "$r^{commit}" >/dev/null 2>&1; then base="$r"; break; fi; done
 echo "base=$base"
-if [ -n "$base" ]; then git -C "$d" diff --numstat "$base" -- 2>/dev/null | awk '{a+=$1; r+=$2} END {printf "adds=%d\ndels=%d\n", a+0, r+0}'; else echo adds=0; echo dels=0; fi
+if [ -n "$base" ]; then
+  echo "base_ahead=$(git -C "$d" rev-list --count "$base..HEAD" -- 2>/dev/null || echo 0)"
+  git -C "$d" diff --numstat "$base" -- 2>/dev/null | awk '{a+=$1; r+=$2} END {printf "adds=%d\ndels=%d\n", a+0, r+0}'
+else
+  echo base_ahead=0
+  echo adds=0
+  echo dels=0
+fi
 ]]
 	local argv: { string } = { "sh", "-c", script, "sh", path }
 	for _, ref in git.base_candidates(item) do
@@ -969,6 +982,167 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 		end
 	end
 	next_step()
+end
+
+local function panel_pr_number(pr: any): number?
+	if type(pr) ~= "table" then
+		return nil
+	end
+	local n = pr.number
+	if type(n) ~= "number" or n ~= n or n <= 0 or n > 1000000000 or n ~= math.floor(n) then
+		return nil
+	end
+	return n
+end
+
+local function panel_pr_state(pr: any): string
+	if type(pr) ~= "table" then
+		return ""
+	end
+	return string.upper(tostring(pr.state or ""))
+end
+
+local function panel_pr_base(pr: any, state: any): string
+	local base = util.trim(tostring(if type(pr) == "table" then pr.baseRefName or "" else ""))
+	if base == "" and type(state) == "table" then
+		base = util.trim(tostring(state.base or ""))
+	end
+	base = string.gsub(base, "^origin/", "")
+	return base
+end
+
+-- The single next action a branch panel offers for the current checkout and
+-- PR state. Pure: callers render it and validate the returned steps.
+function git.panel_primary(state: any, pr: any, opts: any?): any
+	local o = opts or {}
+	local can_pr = o.canPr ~= false
+	local st = state
+	if type(st) ~= "table" or not st.exists or not st.isGit or (st.error and st.error ~= "") then
+		local base = git.flow_for_state(st, { pr = nil, canPr = false })
+		return { kind = "unavailable", label = base.label, hint = base.hint, steps = {} }
+	end
+	if type(st.branch) ~= "string" or st.branch == "" then
+		return { kind = "unavailable", label = "Unavailable", hint = "Detached HEAD", steps = {} }
+	end
+	local flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
+	if type(pr) == "table" then
+		local pnum = panel_pr_number(pr)
+		local pstate = panel_pr_state(pr)
+		if not pnum then
+			return { kind = "unavailable", label = "Pull request", hint = "Invalid pull request data", steps = {} }
+		end
+		if pstate == "MERGED" or pstate == "CLOSED" then
+			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
+			return { kind = "open-pr", label = label, url = pr.url or "", prNumber = pnum, steps = {} }
+		end
+		if pstate ~= "OPEN" then
+			return { kind = "open-pr", label = "View PR #" .. pnum, url = pr.url or "", prNumber = pnum, steps = {} }
+		end
+		local with_pr = git.flow_for_state(st, { pr = pr, canPr = can_pr })
+		if with_pr.kind == "commit-push" or with_pr.kind == "commit-push-pr" or with_pr.kind == "push" or with_pr.kind == "push-pr" then
+			return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
+		end
+		if with_pr.kind == "view-pr" then
+			if pr.isDraft == true then
+				return { kind = "unavailable", label = "Draft PR", hint = "Mark ready for review to merge", prNumber = pnum, steps = {} }
+			end
+			if string.upper(tostring(pr.mergeable or "")) == "CONFLICTING" then
+				return { kind = "unavailable", label = "Resolve conflicts", hint = "Pull request has merge conflicts", prNumber = pnum, steps = {} }
+			end
+			local base = panel_pr_base(pr, st)
+			if base == "" then
+				base = "main"
+			end
+			return {
+				kind = "merge",
+				label = "Merge PR #" .. pnum .. " into " .. base,
+				steps = {},
+				prNumber = pnum,
+				mergeBase = base,
+			}
+		end
+		if with_pr.kind == "unavailable" then
+			return { kind = "unavailable", label = with_pr.label, hint = with_pr.hint, prNumber = pnum, steps = {} }
+		end
+		return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
+	end
+	if flow.kind == "unavailable" then
+		return { kind = "unavailable", label = flow.label, hint = flow.hint, steps = {} }
+	end
+	return { kind = "flow", label = flow.label, steps = flow.steps }
+end
+
+-- The secondary actions valid in the current state, in menu order.
+function git.panel_actions(state: any, pr: any, opts: any?): { any }
+	local o = opts or {}
+	local can_pr = o.canPr ~= false
+	local out: { any } = {}
+	local st = state
+	local has_pr = type(pr) == "table"
+	local pnum = panel_pr_number(pr)
+	local pstate = panel_pr_state(pr)
+	local pr_open = has_pr and pnum ~= nil and pstate == "OPEN"
+	local git_ok = type(st) == "table" and st.exists and st.isGit and not (st.error and st.error ~= "")
+		and type(st.branch) == "string" and st.branch ~= ""
+	if git_ok then
+		local dirty = st.dirty == true
+		local ahead = tonumber(st.ahead) or 0
+		local unpushed = st.upstream == "" or ahead > 0
+		local merge_blocked = pr_open and (pr.isDraft == true
+			or string.upper(tostring(pr.mergeable or "")) == "CONFLICTING")
+		if dirty then
+			table.insert(out, { id = "commit", label = "Commit changes" })
+			table.insert(out, { id = "commit-push", label = "Commit & push" })
+		elseif unpushed then
+			table.insert(out, { id = "push", label = "Push" })
+			if not has_pr and can_pr then
+				table.insert(out, { id = "push-pr", label = "Push & create PR" })
+			end
+		elseif not has_pr and can_pr then
+			table.insert(out, { id = "pr", label = "Create PR" })
+		end
+		if pr_open and not merge_blocked and not dirty and not unpushed then
+			local base = panel_pr_base(pr, st)
+			table.insert(out, {
+				id = "merge",
+				label = "Merge PR #" .. pnum .. (if base ~= "" then " into " .. base .. "…" else "…"),
+			})
+		end
+		if has_pr and pnum and type(pr.url) == "string" and util.external_url_ok(pr.url) then
+			table.insert(out, { id = "open-pr", label = "Open PR #" .. pnum })
+		end
+	end
+	table.insert(out, { id = "open-folder", label = "Open checkout folder" })
+	table.insert(out, { id = "refresh", label = "Refresh" })
+	return out
+end
+
+local PANEL_ACTION_STEPS: { [string]: { string } } = {
+	commit = { "commit" },
+	["commit-push"] = { "commit", "push" },
+	push = { "push" },
+	["push-pr"] = { "push", "pr" },
+	pr = { "pr" },
+}
+
+-- Steps for one of the panel's flow menu ids; nil for anything else.
+function git.panel_steps_for_action(id: any): { string }?
+	if type(id) ~= "string" or #id == 0 or #id > 32 then
+		return nil
+	end
+	local steps = PANEL_ACTION_STEPS[id]
+	if not steps then
+		return nil
+	end
+	local copy: { string } = {}
+	for i, step in steps do
+		copy[i] = step
+	end
+	return copy
+end
+
+function git.panel_merge_method_ok(method: any): boolean
+	return method == "merge" or method == "squash" or method == "rebase"
 end
 
 return git

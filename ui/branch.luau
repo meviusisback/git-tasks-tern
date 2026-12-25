@@ -1,0 +1,392 @@
+--!nocheck
+-- Sidebar branch panel UI bundle: renders the host-supplied model and sends
+-- validated panel actions back to the window half. It does no I/O itself.
+
+local current = nil
+local pending_merge = nil
+
+local function hidden(ui, key, base, hide)
+	if hide then
+		ui.classes(key, base .. " bp-hidden")
+	else
+		ui.classes(key, base)
+	end
+end
+
+local function tone_class(tone)
+	local t = tostring(tone or "muted")
+	if t == "ok" or t == "bad" or t == "warn" or t == "accent" then
+		return "tone-" .. t
+	end
+	return "tone-muted"
+end
+
+local function update(ui, m)
+	current = m or {}
+	local model = current
+	local active = model.active == true
+	local busy = model.busy == true
+	local collapsed = model.collapsed == true
+	local root_class = "branch-panel"
+		.. (if active then "" else " bp-inactive")
+		.. (if collapsed then " bp-collapsed" else "")
+		.. (if busy then " bp-busy" else "")
+	ui.classes("root", root_class)
+	ui.attr("root", "aria-busy", if busy then "true" else "false")
+	ui.attr("root", "data-active", if active then "true" else "false")
+	ui.attr("root", "data-busy", if busy then "true" else "false")
+	ui.attr("root", "data-pr-loading", if model.prLoading == true then "true" else "false")
+	local pr_attr = "none"
+	if type(model.pr) == "table" then
+		pr_attr = string.lower(tostring(model.pr.state or ""))
+		if pr_attr == "" then
+			pr_attr = "unknown"
+		end
+	end
+	ui.attr("root", "data-pr-state", pr_attr)
+	if not active then
+		return
+	end
+
+	ui.attr("head", "aria-expanded", if collapsed then "false" else "true")
+	ui.text("chev", if collapsed then "▸" else "▾")
+
+	local repo = tostring(model.repo or "")
+	ui.text("repo", if repo ~= "" then repo else "git checkout")
+	ui.attr("repo", "title", repo)
+
+	local branch = tostring(model.branch or "")
+	ui.text("branch", if branch ~= "" then branch else "detached")
+	ui.attr("branch", "title", branch)
+
+	local summary = tostring(model.summary or "")
+	local sync = tostring(model.sync or "")
+	local head_meta = summary
+	if sync ~= "" and head_meta ~= "" then
+		head_meta ..= " · " .. sync
+	elseif sync ~= "" then
+		head_meta = sync
+	end
+	ui.text("headMeta", head_meta)
+
+	ui.text("status", summary)
+	ui.classes("status", "bp-pill " .. tone_class(model.summaryTone))
+	if sync ~= "" then
+		ui.text("sync", sync)
+		hidden(ui, "sync", "bp-meta", false)
+	else
+		ui.text("sync", "")
+		hidden(ui, "sync", "bp-meta", true)
+	end
+
+	local has_diff = model.hasDiff == true
+	hidden(ui, "diffRow", "bp-row bp-diff-row", not has_diff)
+	if has_diff then
+		ui.text("diffAdds", "+" .. tostring(model.adds or 0))
+		ui.text("diffDels", "-" .. tostring(model.dels or 0))
+		local base = tostring(model.base or "")
+		ui.text("diffBase", if base ~= "" then "vs " .. base else "")
+	end
+
+	local pr = if type(model.pr) == "table" then model.pr else nil
+	hidden(ui, "prBox", "bp-pr", pr == nil)
+	if pr ~= nil then
+		local number = tostring(pr.number or "")
+		ui.text("prBadge", "PR #" .. number)
+		local state = string.lower(tostring(pr.state or ""))
+		if pr.draft == true then
+			state = "draft"
+		end
+		ui.text("prState", state)
+		local state_tone = "accent"
+		if pr.draft == true then
+			state_tone = "warn"
+		elseif state == "merged" then
+			state_tone = "ok"
+		elseif state == "closed" then
+			state_tone = "muted"
+		end
+		ui.classes("prState", "bp-pr-state " .. tone_class(state_tone))
+
+		local title = tostring(pr.title or "")
+		ui.text("prTitle", title)
+		if title ~= "" then
+			ui.attr("prTitle", "title", title)
+		else
+			ui.unset("prTitle", "title")
+		end
+
+		local checks = if type(pr.checks) == "table" then pr.checks else nil
+		local checks_label = if checks then tostring(checks.label or "") else ""
+		local review = tostring(pr.review or "")
+		local has_meta = checks_label ~= "" or review ~= ""
+		hidden(ui, "prMeta", "bp-pr-meta-row", not has_meta)
+		if checks_label ~= "" then
+			ui.text("checks", checks_label)
+			ui.classes("checks", "bp-pr-meta " .. tone_class(checks and checks.tone or "muted"))
+			hidden(ui, "checks", "bp-pr-meta " .. tone_class(checks and checks.tone or "muted"), false)
+		else
+			ui.text("checks", "")
+			hidden(ui, "checks", "bp-pr-meta", true)
+		end
+		if review ~= "" then
+			ui.text("review", review)
+			ui.classes("review", "bp-pr-meta " .. tone_class(pr.reviewTone))
+			hidden(ui, "review", "bp-pr-meta " .. tone_class(pr.reviewTone), false)
+		else
+			ui.text("review", "")
+			hidden(ui, "review", "bp-pr-meta", true)
+		end
+	end
+
+	local checking = model.prLoading == true and pr == nil
+	hidden(ui, "checking", "bp-meta bp-checking", not checking)
+	ui.text("checking", if checking then "Checking GitHub PR…" else "")
+
+	local pr_error = tostring(model.prError or "")
+	hidden(ui, "error", "bp-error", pr_error == "")
+	ui.text("error", pr_error)
+
+	local notice = if type(model.notice) == "table" then model.notice else nil
+	local notice_text = if notice then tostring(notice.text or "") else ""
+	hidden(ui, "notice", "bp-notice " .. tone_class(notice and notice.tone), notice_text == "")
+	ui.text("notice", notice_text)
+
+	local primary = if type(model.primary) == "table" then model.primary else {}
+	local kind = tostring(primary.kind or "")
+	local primary_disabled = busy or primary.disabled == true or kind == "" or kind == "unavailable"
+	local busy_label = tostring(model.busyLabel or "")
+	local primary_label = if busy and busy_label ~= "" then busy_label else tostring(primary.label or "Unavailable")
+	ui.text("primary", primary_label)
+	ui.classes("primary", "bp-primary" .. (if primary_disabled then " bp-disabled" else "") .. (if busy then " bp-busy" else ""))
+	if primary_disabled then
+		ui.attr("primary", "disabled", "disabled")
+		ui.attr("primary", "aria-disabled", "true")
+	else
+		ui.unset("primary", "disabled")
+		ui.attr("primary", "aria-disabled", "false")
+	end
+	local primary_hint = tostring(primary.hint or "")
+	if primary_hint ~= "" then
+		ui.attr("primary", "title", primary_hint)
+	else
+		ui.unset("primary", "title")
+	end
+
+	local hint = primary_hint
+	if hint == "" and notice_text ~= "" then
+		hint = ""
+	end
+	hidden(ui, "hint", "bp-hint", hint == "")
+	ui.text("hint", hint)
+
+	local actions = if type(model.actions) == "table" then model.actions else {}
+	local menu_disabled = busy or #actions == 0
+	ui.classes("menuBtn", "bp-menu-btn" .. (if menu_disabled then " bp-disabled" else ""))
+	if menu_disabled then
+		ui.attr("menuBtn", "disabled", "disabled")
+		ui.attr("menuBtn", "aria-disabled", "true")
+	else
+		ui.unset("menuBtn", "disabled")
+		ui.attr("menuBtn", "aria-disabled", "false")
+	end
+end
+
+local function open_merge_menu(ui)
+	ui.menu("primary", {
+		{ id = "merge", label = "Create a merge commit" },
+		{ id = "squash", label = "Squash and merge" },
+		{ id = "rebase", label = "Rebase and merge" },
+	})
+end
+
+local function open_actions_menu(ui, model)
+	local rows = {}
+	local actions = if type(model.actions) == "table" then model.actions else {}
+	for _, action in actions do
+		if type(action) == "table" then
+			if action.sep == true then
+				table.insert(rows, "-")
+			elseif type(action.id) == "string" and action.id ~= "" and #action.id <= 64 then
+				table.insert(rows, {
+					id = action.id,
+					label = tostring(action.label or action.id),
+					disabled = action.disabled == true or model.busy == true,
+				})
+			end
+		end
+	end
+	if #rows > 0 then
+		ui.menu("menuBtn", rows)
+	end
+end
+
+return {
+	mount = function(ui, model)
+		ui.el("root", "", "section")
+		ui.classes("root", "branch-panel")
+		ui.attr("root", "aria-label", "Branch status")
+
+		ui.el("head", "root", "button")
+		ui.classes("head", "bp-head")
+		ui.attr("head", "type", "button")
+		ui.attr("head", "aria-expanded", "true")
+		ui.bind("head", "click")
+		ui.el("headText", "head", "div")
+		ui.classes("headText", "bp-head-text")
+		ui.el("repo", "headText", "span")
+		ui.classes("repo", "bp-repo")
+		ui.el("branchRow", "headText", "div")
+		ui.classes("branchRow", "bp-branch-row")
+		ui.el("branch", "branchRow", "span")
+		ui.classes("branch", "bp-branch")
+		ui.el("headMeta", "branchRow", "span")
+		ui.classes("headMeta", "bp-head-meta")
+		ui.el("chev", "head", "span")
+		ui.classes("chev", "bp-chev")
+
+		ui.el("body", "root", "div")
+		ui.classes("body", "bp-body")
+
+		ui.el("statusRow", "body", "div")
+		ui.classes("statusRow", "bp-row bp-status-row")
+		ui.el("status", "statusRow", "span")
+		ui.classes("status", "bp-pill tone-muted")
+		ui.el("sync", "statusRow", "span")
+		ui.classes("sync", "bp-meta")
+
+		ui.el("diffRow", "body", "div")
+		ui.classes("diffRow", "bp-row bp-diff-row")
+		ui.el("diffAdds", "diffRow", "span")
+		ui.classes("diffAdds", "bp-adds")
+		ui.el("diffDels", "diffRow", "span")
+		ui.classes("diffDels", "bp-dels")
+		ui.el("diffBase", "diffRow", "span")
+		ui.classes("diffBase", "bp-diff-base")
+
+		ui.el("prBox", "body", "div")
+		ui.classes("prBox", "bp-pr")
+		ui.el("prLine", "prBox", "div")
+		ui.classes("prLine", "bp-pr-line")
+		ui.el("prBadge", "prLine", "span")
+		ui.classes("prBadge", "bp-pr-badge")
+		ui.el("prState", "prLine", "span")
+		ui.classes("prState", "bp-pr-state tone-muted")
+		ui.el("prTitle", "prBox", "div")
+		ui.classes("prTitle", "bp-pr-title")
+		ui.el("prMeta", "prBox", "div")
+		ui.classes("prMeta", "bp-pr-meta-row")
+		ui.el("checks", "prMeta", "span")
+		ui.classes("checks", "bp-pr-meta")
+		ui.el("review", "prMeta", "span")
+		ui.classes("review", "bp-pr-meta")
+
+		ui.el("checking", "body", "div")
+		ui.classes("checking", "bp-meta bp-checking")
+		ui.el("error", "body", "div")
+		ui.classes("error", "bp-error")
+		ui.el("notice", "body", "div")
+		ui.classes("notice", "bp-notice tone-muted")
+
+		ui.el("actions", "body", "div")
+		ui.classes("actions", "bp-actions")
+		ui.el("primary", "actions", "button")
+		ui.classes("primary", "bp-primary")
+		ui.attr("primary", "type", "button")
+		ui.bind("primary", "click")
+		ui.el("menuBtn", "actions", "button")
+		ui.classes("menuBtn", "bp-menu-btn")
+		ui.attr("menuBtn", "type", "button")
+		ui.attr("menuBtn", "aria-label", "Branch actions")
+		ui.attr("menuBtn", "title", "Actions")
+		ui.bind("menuBtn", "click")
+		ui.text("menuBtn", "⋯")
+		ui.el("hint", "body", "div")
+		ui.classes("hint", "bp-hint")
+
+		update(ui, model)
+	end,
+	update = update,
+	event = function(ui, ev)
+		local model = current
+		if not model then
+			return
+		end
+		if ev.ev == "menu" then
+			if ev.key == "menuBtn" then
+				local id = tostring(ev.value or "")
+				if id == "" then
+					return
+				end
+				if id == "merge" then
+					if type(model.pr) == "table" and tostring(model.pr.state) == "OPEN" then
+						open_merge_menu(ui)
+					end
+				else
+					ui.send("panel", "action", id)
+				end
+			elseif ev.key == "primary" then
+				local method = tostring(ev.value or "")
+				if method == "merge" or method == "squash" or method == "rebase" then
+					pending_merge = method
+					local pr = if type(model.pr) == "table" then model.pr else {}
+					local base = tostring(model.mergeBase or "")
+					if base == "" then
+						base = tostring(pr.baseRefName or "")
+					end
+					if base == "" then
+						base = "main"
+					end
+					local label = if method == "squash" then "Squash and merge."
+						elseif method == "rebase" then "Rebase and merge."
+						else "Create a merge commit."
+					ui.confirm("primary", {
+						title = "Merge PR #" .. tostring(pr.number or "") .. " into " .. base .. "?",
+						message = label .. " This merges the pull request on GitHub and cannot be undone.",
+						confirm = "Merge",
+						cancel = "Cancel",
+						destructive = true,
+						default = "cancel",
+					})
+				else
+					pending_merge = nil
+				end
+			end
+			return
+		elseif ev.ev == "confirm" then
+			if ev.key == "primary" then
+				local method = pending_merge
+				pending_merge = nil
+				if ev.value == "confirm" and method ~= nil and model.busy ~= true then
+					ui.send("panel", "action", "merge:" .. method)
+				end
+			end
+			return
+		elseif ev.ev == "click" then
+			if ev.key == "head" then
+				if model.active == true then
+					ui.send("panel", "action", "collapse")
+				end
+			elseif ev.key == "primary" then
+				if model.busy == true then
+					return
+				end
+				local primary = if type(model.primary) == "table" then model.primary else {}
+				local kind = tostring(primary.kind or "")
+				if primary.disabled == true or kind == "" or kind == "unavailable" then
+					return
+				end
+				if kind == "merge" then
+					open_merge_menu(ui)
+				else
+					ui.send("panel", "action", "primary")
+				end
+			elseif ev.key == "menuBtn" then
+				if model.busy == true then
+					return
+				end
+				open_actions_menu(ui, model)
+			end
+		end
+	end,
+}
