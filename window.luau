@@ -1854,12 +1854,16 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 		local cache_fresh = type(cached) == "table" and type(cached.at) == "number"
 			and (os.time() - cached.at) <= PANEL_PR_TTL
 		if not force_pr and cache_fresh then
+			local cached_pr = cached.pr
+			if cached_pr == nil then
+				cached_pr = panel_meta_pr(ctx.meta)
+			end
 			branch_panel.pr_key = pr_key
-			branch_panel.pr = cached.pr
+			branch_panel.pr = cached_pr
 			branch_panel.pr_err = cached.err
 			branch_panel.pr_loading = false
-			if cached.pr then
-				panel_sync_meta(ctx, cached.pr)
+			if cached_pr then
+				panel_sync_meta(ctx, cached_pr)
 			end
 			panel_publish()
 			panel_finish_refresh()
@@ -1889,10 +1893,17 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = branch_panel.pr, err = branch_panel.pr_err }
 			else
 				branch_panel.pr_err = nil
-				branch_panel.pr = pr
-				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = pr, err = nil }
-				if pr then
-					panel_sync_meta(ctx, pr)
+				-- A merged/closed PR can disappear from the branch query while
+				-- worktree metadata still records it. Keep showing that PR at
+				-- the bottom of the card instead of dropping the section.
+				local next_pr = pr
+				if next_pr == nil then
+					next_pr = panel_meta_pr(ctx.meta)
+				end
+				branch_panel.pr = next_pr
+				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = next_pr, err = nil }
+				if next_pr then
+					panel_sync_meta(ctx, next_pr)
 				end
 			end
 			panel_publish()
