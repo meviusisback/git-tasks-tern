@@ -34,6 +34,7 @@ local git_check_gen = 0
 local auto_tasks_panes: { [number]: number } = {}
 local dismissed_tabs: { [number]: boolean } = {}
 local tasks_width_share: { [number]: number } = {}
+local tasks_adjusting: { [number]: boolean } = {}
 local last_focused_pane: number? = nil
 local last_active_tab: number? = nil
 
@@ -58,7 +59,7 @@ local function tasks_share_for_cols(cols: any): number
 	if total == nil or total <= 0 then
 		return TASKS_PANEL_RATIO
 	end
-	local share = TASKS_TARGET_COLS / total
+	local share = (TASKS_TARGET_COLS + 0.5) / total
 	if share < 0.12 then
 		return 0.12
 	elseif share > 0.85 then
@@ -124,26 +125,31 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 	end
 end
 
-local function adjust_tasks_cols(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, attempt: number): ()
-	if attempt >= 3 then
+local function adjust_tasks_cols_loop(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, attempt: number): ()
+	if attempt >= 4 then
+		tasks_adjusting[pane] = nil
 		return
 	end
 	read_block_dims(cx, { [pane] = true }, function(dims: any, live_cx: WindowCx)
 		if unloaded then
+			tasks_adjusting[pane] = nil
 			return
 		end
 		local ok_pane, info = pcall(function()
 			return live_cx.session:pane(pane)
 		end)
 		if not ok_pane or type(info) ~= "table" or info.tab ~= tab_id then
+			tasks_adjusting[pane] = nil
 			return
 		end
 		local dim = dims[pane]
 		if not dim then
+			tasks_adjusting[pane] = nil
 			return
 		end
 		local delta = TASKS_TARGET_COLS - dim.cols
 		if delta == 0 then
+			tasks_adjusting[pane] = nil
 			return
 		end
 		if delta > 4 then
@@ -156,14 +162,25 @@ local function adjust_tasks_cols(cx: WindowCx, tab_id: number, pane: number, tas
 			return live_cx.layout:resize(pane, direction, delta)
 		end)
 		if not ok_resize or not moved then
+			tasks_adjusting[pane] = nil
 			return
 		end
 		tern.timer(80, function(next_cx: WindowCx?)
 			if next_cx and not unloaded then
-				adjust_tasks_cols(next_cx, tab_id, pane, tasks_second, attempt + 1)
+				adjust_tasks_cols_loop(next_cx, tab_id, pane, tasks_second, attempt + 1)
+			else
+				tasks_adjusting[pane] = nil
 			end
 		end)
 	end)
+end
+
+local function adjust_tasks_cols(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, _attempt: number?): ()
+	if tasks_adjusting[pane] then
+		return
+	end
+	tasks_adjusting[pane] = true
+	adjust_tasks_cols_loop(cx, tab_id, pane, tasks_second, 0)
 end
 
 local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, ratio: number, focus: boolean?): number?
@@ -357,6 +374,7 @@ tern.on("pane_closed", function(ev: any)
 		return
 	end
 	tasks_width_share[pane] = nil
+	tasks_adjusting[pane] = nil
 	local tab = auto_tasks_panes[pane]
 	if tab then
 		auto_tasks_panes[pane] = nil
