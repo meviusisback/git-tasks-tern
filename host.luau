@@ -4827,11 +4827,20 @@ local function cleanup_refresh_if_changed(signature: string)
 	end)
 end
 
-local function schedule_cleanup_worker(ms: number)
-	if cleanup_worker_unloaded or cleanup_worker_timer then
+local function schedule_cleanup_worker(ms: number, force: boolean?)
+	if cleanup_worker_unloaded then
 		return
 	end
-	cleanup_worker_timer = tern.timer(ms, function()
+	if cleanup_worker_timer then
+		if force ~= true then
+			return
+		end
+		pcall(function()
+			cleanup_worker_timer:cancel()
+		end)
+		cleanup_worker_timer = nil
+	end
+	local handle = tern.timer(ms, function()
 		cleanup_worker_timer = nil
 		if cleanup_worker_unloaded then
 			return
@@ -4878,8 +4887,20 @@ local function schedule_cleanup_worker(ms: number)
 					.. "|"
 					.. note
 			)
-			schedule_cleanup_worker(if transient then 2000 else 300)
+			schedule_cleanup_worker(if transient then 10000 else 300)
 		end)
 	end)
+	cleanup_worker_timer = handle
 end
+
+local function wake_cleanup_worker()
+	if cleanup_worker_unloaded or cleanup_worker_busy then
+		return
+	end
+	if next(worktree.read_cleanup_requests()) ~= nil then
+		schedule_cleanup_worker(150, true)
+	end
+end
+tern.on("cwd", wake_cleanup_worker)
+tern.on("pane_exited", wake_cleanup_worker)
 schedule_cleanup_worker(1200)
