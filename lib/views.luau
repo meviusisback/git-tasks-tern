@@ -4,6 +4,7 @@ local util = require("./util")
 local git = require("./git")
 local worktree = require("./worktree")
 local difflib = require("./diff")
+local providers = require("./providers")
 
 local ui = tern.ui
 local views = {}
@@ -1623,6 +1624,17 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 		disabled = state.nwBaseLoading or state.nwBusy or missing_local,
 	}), "nwBase"))
 
+	table.insert(main_children, with_key(ui.text({ ui.span("Agent provider", "muted strong") }), "lbl_nwProvider"))
+	table.insert(main_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		aria = "Agent provider",
+		value = providers.normalize_id(state.nwProvider),
+		options = providers.options(),
+		placeholder = "Choose an agent provider",
+		disabled = state.nwCloning or state.nwBusy,
+	}), "nwProvider"))
+
 	table.insert(main_children, with_key(ui.text({ ui.span("Starting label / note (optional)", "muted strong") }), "lbl_nwNote"))
 	table.insert(main_children, ui.node("input", {
 		key = "nwNote",
@@ -1658,7 +1670,7 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 
 	local hint = if state.nwRepoOpen
 		then "Type to filter  ↑↓ move  Enter select  Esc close"
-		else "Tab note field  / find repository  type to search  Esc back"
+		else "Choose provider and base  Tab note field  / find repository  Esc back"
 	return {
 		main = ui.col(main_children),
 		dock = ui.col({

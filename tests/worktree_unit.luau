@@ -4,6 +4,7 @@
 local worktree = require("../lib/worktree")
 local git = require("../lib/git")
 local gh = require("../lib/gh")
+local providers = require("../lib/providers")
 
 local tests = {}
 local function test(name: string, fn: () -> ())
@@ -1356,6 +1357,69 @@ test("normalize_meta_settled_fields_fail_closed", function()
 	bad_type.settledAt = "500"
 	eq(worktree.normalize_meta(bad_type), nil)
 	eq(worktree.cleanup_prompt(settled), nil, "settled clears cleanup prompt")
+end)
+
+test("agent_provider_catalog_and_command_resolution", function()
+	local required = {
+		"default",
+		"codex-sandboxed",
+		"claude-restricted",
+		"omp-sandboxed",
+		"pi-sandboxed",
+		"agy-sandboxed",
+		"opencode-sandboxed",
+		"hermes-sandboxed",
+		"codex",
+		"claude",
+		"omp",
+		"pi",
+		"agy",
+		"opencode",
+		"hermes",
+		"copilot",
+	}
+	for _, id in required do
+		assert(providers.is_id(id), "missing provider " .. id)
+	end
+	eq(providers.normalize_id("omp-sandboxed"), "omp-sandboxed")
+	eq(providers.normalize_id("bogus"), "default")
+	eq(providers.normalize_id(nil), "default")
+	eq(providers.command_for("default"), nil)
+	eq(providers.command_for("omp-sandboxed"), "omp-sandboxed")
+	eq(providers.command_for("codex-sandboxed"), "codex --sandbox workspace-write")
+	eq(providers.command_for("claude-restricted"), "claude --restricted")
+	eq(providers.resolve_command("codex", "omp-sandboxed"), "codex")
+	eq(providers.resolve_command("default", "omp-sandboxed"), "omp-sandboxed")
+	eq(providers.resolve_command("bogus", "omp"), "omp")
+	eq(providers.resolve_command("default", ""), nil)
+	for _, provider in providers.LIST do
+		assert(type(provider.id) == "string" and provider.id ~= "")
+		assert(type(provider.label) == "string" and provider.label ~= "")
+		if provider.command ~= "" then
+			eq(providers.command_for(provider.id), provider.command)
+		end
+	end
+	local options = providers.options()
+	eq(#options, #providers.LIST)
+	for _, option in options do
+		assert(providers.is_id(option.value))
+		assert(type(option.detail) == "string" and option.detail ~= "")
+	end
+end)
+
+test("worktree_meta_agent_provider_validates", function()
+	local norm = worktree.normalize_meta(valid_meta({ agentProvider = "omp-sandboxed" }))
+	assert(norm ~= nil)
+	eq(norm.agentProvider, "omp-sandboxed")
+	eq(worktree.normalize_meta(valid_meta({ agentProvider = "default" })), nil)
+	eq(worktree.normalize_meta(valid_meta({ agentProvider = "evil; rm" })), nil)
+	eq(worktree.normalize_meta(valid_meta({ agentProvider = 123 })), nil)
+	local created = worktree.new_meta(valid_meta({ agentProvider = "codex-sandboxed" }))
+	assert(created ~= nil)
+	eq(created.agentProvider, "codex-sandboxed")
+	local created_default = worktree.new_meta(valid_meta({ agentProvider = "default" }))
+	assert(created_default ~= nil)
+	eq(created_default.agentProvider, nil)
 end)
 
 test("normalize_settled_record_sanitizes_and_validates", function()

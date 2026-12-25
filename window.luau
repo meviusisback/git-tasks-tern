@@ -8,6 +8,7 @@ local util = require("./lib/util")
 local worktree = require("./lib/worktree")
 local git = require("./lib/git")
 local gh = require("./lib/gh")
+local providers = require("./lib/providers")
 
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
@@ -278,6 +279,10 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		cx:toast("error", "Git Tasks link has expired")
 		return { handled = true }
 	end
+	local provider_id = providers.normalize_id(if type(payload) == "table" then payload.provider else nil)
+	local function selected_agent_command(): string?
+		return providers.resolve_command(provider_id, configured_agent_command(cx))
+	end
 	local prompt = ""
 	if type(payload.prompt) == "string" then
 		prompt = util.safe_text(payload.prompt, true)
@@ -334,7 +339,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	-- in the worktree and leave it idle. Only explicit actions (such as PR
 	-- review) queue a first prompt.
 	local function open_idle(): boolean
-		local command = configured_agent_command(cx)
+		local command = selected_agent_command()
 		local ok, pane = pcall(function()
 			if command then
 				return cx.layout:new_tab({ cwd = path, command = command })
@@ -368,7 +373,7 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 
-	local command = configured_agent_command(cx)
+	local command = selected_agent_command()
 	local function start_agent(agent_command: string?)
 		return cx.agents:start({
 			prompt = prompt,

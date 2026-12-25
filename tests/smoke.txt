@@ -4,6 +4,7 @@ plugins run plugin.git-tasks.open
 plugins expect "No repositories selected"
 key n
 plugins expect "New worktree"
+plugins expect "Agent provider"
 plugins expect "Create & open"
 plugins expect "Create only"
 key Tab
