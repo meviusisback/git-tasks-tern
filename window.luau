@@ -16,6 +16,13 @@ local THREAD_MOUNT_ID = "threads"
 local THREAD_UI_ENTRY = "sidebar"
 local THREAD_MAX_ITEMS = 64
 local THREAD_MAX_SETTLED = 20
+local PR_MOUNT_ID = "pr"
+local PR_UI_ENTRY = "pr"
+local pr_panel = {
+	mounted = false,
+	unloaded = false,
+	model_sig = "",
+}
 local thread_panel = {
 	mounted = false,
 	unloaded = false,
@@ -1474,10 +1481,6 @@ local function thread_run_settle(cx: any, path: any): ()
 		thread_toast(cx, "error", "No worktree metadata to settle")
 		return
 	end
-	if meta.settledAt ~= nil then
-		thread_toast(cx, "info", "Thread already settled")
-		return
-	end
 	if matches_branch then
 		branch_panel.busy = true
 		branch_panel.busy_label = "Settling…"
@@ -1874,6 +1877,20 @@ panel_publish = function(): ()
 		return
 	end
 	local model = panel_build_model()
+	if pr_panel.mounted and not pr_panel.unloaded then
+		local pr_model = {
+			active = model.active == true,
+			pr = model.pr,
+			prLoading = model.prLoading == true,
+			prError = if type(model.prError) == "string" then model.prError else "",
+		}
+		local ok_pr, pr_sig = pcall(tern.json.encode, pr_model)
+		local pr_key = if ok_pr and type(pr_sig) == "string" then pr_sig else ""
+		if pr_key == "" or pr_key ~= pr_panel.model_sig then
+			pr_panel.model_sig = pr_key
+			tern.ui.update(PR_MOUNT_ID, pr_model)
+		end
+	end
 	local ok, sig = pcall(tern.json.encode, model)
 	local key = if ok and type(sig) == "string" then sig else ""
 	if key ~= "" and key == branch_panel.model_sig then
@@ -2570,16 +2587,9 @@ local function build_thread_model(cx: any): any
 		if type(tab) == "table" and type(tab.id) == "number" then
 			local cwd = thread_tab_cwd(tab, panes)
 			local entry_path, meta, key = thread_match_project(cwd, entries_sorted)
-			local context = branch_panel.context
-			if key == "" and type(context) == "table" and type(context.repo) == "string" and context.repo ~= "" then
-				local ctx_path = tostring(context.path or "")
-				if tab.id == active_tab
-					or (ctx_path ~= "" and cwd ~= "" and (cwd == ctx_path or string.sub(cwd, 1, #ctx_path + 1) == ctx_path .. "/")) then
-					key = context.repo
-					meta = meta or context.meta
-					entry_path = entry_path or ctx_path
-				end
-			end
+			-- Grouping is based only on the tab's own checkout. The focused
+			-- branch-panel context is deliberately not used here: clicking a
+			-- tab must not reclassify that tab into another project group.
 			if key == "" then
 				key = "~none"
 			end
@@ -2837,10 +2847,16 @@ local function thread_event(ev: any, cx: any): ()
 	local settle_item = thread_action_item(value, "settleThread:")
 	if settle_item then
 		local path = tostring(settle_item.path or "")
+		local meta = nil
 		if path ~= "" and worktree.meta_key_ok(path) then
+			meta = worktree.get_meta(path)
+		end
+		if type(meta) == "table" then
 			thread_run_settle(cx, path)
 		else
-			thread_toast(cx, "error", "No worktree metadata to settle")
+			-- No worktree to clean up: settling dismisses the thread tab.
+			thread_close_tab(cx, settle_item)
+			thread_toast(cx, "success", "Thread settled")
 		end
 		return
 	end
@@ -2960,6 +2976,22 @@ if panel_available() then
 			end
 		end,
 	})
+	pr_panel.mounted = true
+	tern.ui.mount(PR_MOUNT_ID, {
+		ui = PR_UI_ENTRY,
+		slot = "sidebar.panel",
+		model = {
+			active = false,
+			pr = nil,
+			prLoading = false,
+			prError = "",
+		},
+		closed = function(reason: string, _err: string?, _cx: any)
+			if reason == "failed" or reason == "detached" then
+				pr_panel.mounted = false
+			end
+		end,
+	})
 	tern.timer(0, function(cx: any)
 		if branch_panel.unloaded then
 			return
@@ -3026,6 +3058,7 @@ if panel_available() then
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
 		thread_panel.unloaded = true
+		pr_panel.unloaded = true
 		if branch_panel.poll_timer then
 			branch_panel.poll_timer:cancel()
 			branch_panel.poll_timer = nil

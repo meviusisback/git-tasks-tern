@@ -19,8 +19,21 @@
 }
 
 .branch-panel [hidden],
-.branch-panel .bp-hidden {
+.branch-panel .bp-hidden,
+.pr-panel .bp-hidden {
 	display: none !important;
+}
+
+.pr-panel {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	min-width: 0;
+	margin: 0 4px 8px;
+	color: var(--t1);
+	font-family: var(--ui-font, sans-serif);
+	font-size: 12px;
+	line-height: 1.35;
 }
 
 .bp-head {

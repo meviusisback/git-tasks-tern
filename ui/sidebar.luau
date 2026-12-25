@@ -16,7 +16,10 @@ local function update(ui, model)
 	ui.text("activeCount", tostring(active_count))
 	ui.classes("empty", "ts-empty" .. (if #items > 0 then " ts-hidden" else ""))
 	for i = 1, MAX_ITEMS do
-		local key = "item" .. tostring(i)
+		local slot = "item" .. tostring(i)
+		local row = "row" .. tostring(i)
+		local settle_btn = "actSettle" .. tostring(i)
+		local close_btn = "actClose" .. tostring(i)
 		local item = items[i]
 		if type(item) == "table" then
 			local is_group = item.kind == "group"
@@ -26,9 +29,9 @@ local function update(ui, model)
 			info[i] = {
 				kind = if is_group then "group" else "thread",
 				collapsed = collapsed,
-				canSettle = item.canSettle == true,
 				tab = item.tab,
 			}
+			ui.classes(slot, "ts-slot" .. (if active and not is_group then " is-active" else ""))
 			local cls = "ts-item " .. (if is_group then "ts-group" else "ts-thread")
 			if active then
 				cls ..= " is-active"
@@ -39,23 +42,28 @@ local function update(ui, model)
 			if collapsed then
 				cls ..= " is-collapsed"
 			end
-			ui.classes(key, cls)
-			ui.unset(key, "disabled")
-			ui.attr(key, "aria-disabled", "false")
+			ui.classes(row, cls)
+			ui.unset(row, "disabled")
+			ui.attr(row, "aria-disabled", "false")
 			if is_group then
-				ui.attr(key, "aria-expanded", if collapsed then "false" else "true")
+				ui.attr(row, "aria-expanded", if collapsed then "false" else "true")
 			else
-				ui.unset(key, "aria-expanded")
+				ui.unset(row, "aria-expanded")
 			end
+			ui.classes(settle_btn, "ts-act ts-act-settle" .. (if is_group then " ts-hidden" else ""))
+			ui.classes(close_btn, "ts-act ts-act-close" .. (if is_group then " ts-hidden" else ""))
 			ui.text("chev" .. tostring(i), if is_group then (if collapsed then "▸" else "▾") else "")
 			ui.text("title" .. tostring(i), tostring(item.title or "Thread"))
 			ui.text("meta" .. tostring(i), tostring(item.meta or ""))
 			ui.text("tail" .. tostring(i), tostring(item.tail or ""))
 		else
-			ui.classes(key, "ts-item ts-hidden")
-			ui.attr(key, "disabled", "disabled")
-			ui.attr(key, "aria-disabled", "true")
-			ui.unset(key, "aria-expanded")
+			ui.classes(slot, "ts-slot ts-hidden")
+			ui.classes(row, "ts-item ts-hidden")
+			ui.classes(settle_btn, "ts-act ts-act-settle ts-hidden")
+			ui.classes(close_btn, "ts-act ts-act-close ts-hidden")
+			ui.attr(row, "disabled", "disabled")
+			ui.attr(row, "aria-disabled", "true")
+			ui.unset(row, "aria-expanded")
 			ui.text("chev" .. tostring(i), "")
 			ui.text("title" .. tostring(i), "")
 			ui.text("meta" .. tostring(i), "")
@@ -127,24 +135,43 @@ return {
 		ui.el("items", "activeSection", "div")
 		ui.classes("items", "ts-items")
 		for i = 1, MAX_ITEMS do
-			local key = "item" .. tostring(i)
-			ui.el(key, "items", "button")
-			ui.classes(key, "ts-item ts-hidden")
-			ui.attr(key, "type", "button")
-			ui.bind(key, "click")
-			ui.bind(key, "contextmenu")
-			ui.el("chev" .. tostring(i), key, "span")
+			local slot = "item" .. tostring(i)
+			local row = "row" .. tostring(i)
+			local settle_btn = "actSettle" .. tostring(i)
+			local close_btn = "actClose" .. tostring(i)
+			ui.el(slot, "items", "div")
+			ui.classes(slot, "ts-slot ts-hidden")
+			ui.el(row, slot, "button")
+			ui.classes(row, "ts-item ts-hidden")
+			ui.attr(row, "type", "button")
+			ui.bind(row, "click")
+			ui.bind(row, "contextmenu")
+			ui.el("chev" .. tostring(i), row, "span")
 			ui.classes("chev" .. tostring(i), "ts-chev")
-			ui.el("dot" .. tostring(i), key, "span")
+			ui.el("dot" .. tostring(i), row, "span")
 			ui.classes("dot" .. tostring(i), "ts-dot")
-			ui.el("body" .. tostring(i), key, "span")
+			ui.el("body" .. tostring(i), row, "span")
 			ui.classes("body" .. tostring(i), "ts-item-body")
 			ui.el("title" .. tostring(i), "body" .. tostring(i), "span")
 			ui.classes("title" .. tostring(i), "ts-title")
 			ui.el("meta" .. tostring(i), "body" .. tostring(i), "span")
 			ui.classes("meta" .. tostring(i), "ts-meta")
-			ui.el("tail" .. tostring(i), key, "span")
+			ui.el("tail" .. tostring(i), row, "span")
 			ui.classes("tail" .. tostring(i), "ts-tail")
+			ui.el(settle_btn, slot, "button")
+			ui.classes(settle_btn, "ts-act ts-act-settle ts-hidden")
+			ui.attr(settle_btn, "type", "button")
+			ui.attr(settle_btn, "aria-label", "Settle thread")
+			ui.attr(settle_btn, "title", "Settle thread")
+			ui.bind(settle_btn, "click")
+			ui.text(settle_btn, "✓")
+			ui.el(close_btn, slot, "button")
+			ui.classes(close_btn, "ts-act ts-act-close ts-hidden")
+			ui.attr(close_btn, "type", "button")
+			ui.attr(close_btn, "aria-label", "Close tab")
+			ui.attr(close_btn, "title", "Close tab")
+			ui.bind(close_btn, "click")
+			ui.text(close_btn, "×")
 		end
 		ui.el("activeMore", "activeSection", "div")
 		ui.classes("activeMore", "ts-more ts-hidden")
@@ -189,7 +216,7 @@ return {
 		local event_name = tostring(ev.ev or "")
 		local key = tostring(ev.key or "")
 		if event_name == "contextmenu" then
-			local item_index = string.match(key, "^item(%d+)$")
+			local item_index = string.match(key, "^row(%d+)$")
 			if not item_index then
 				return
 			end
@@ -201,12 +228,10 @@ return {
 			local rows = {}
 			local tab_suffix = if info.tab ~= nil then ":" .. tostring(info.tab) else ""
 			if info.kind == "thread" then
-				if info.canSettle == true then
-					table.insert(rows, {
-						id = "settle:" .. tostring(index) .. tab_suffix,
-						label = "Settle thread",
-					})
-				end
+				table.insert(rows, {
+					id = "settle:" .. tostring(index) .. tab_suffix,
+					label = "Settle thread",
+				})
 				table.insert(rows, {
 					id = "close:" .. tostring(index) .. tab_suffix,
 					label = "Close tab",
@@ -249,11 +274,29 @@ return {
 			ui.send("panel", "action", "toggleSettled")
 			return
 		end
-		local item_index = string.match(key, "^item(%d+)$")
-		if item_index then
-			local index = tonumber(item_index)
+		local row_index = string.match(key, "^row(%d+)$")
+		if row_index then
+			local index = tonumber(row_index)
 			if index and index >= 1 and index <= MAX_ITEMS then
 				ui.send("panel", "action", "item:" .. tostring(index))
+			end
+			return
+		end
+		local settle_index = string.match(key, "^actSettle(%d+)$")
+		if settle_index then
+			local index = tonumber(settle_index)
+			local info = if index then item_info[index] else nil
+			if index and type(info) == "table" and info.kind == "thread" then
+				ui.send("panel", "action", "settleThread:" .. tostring(index) .. ":" .. tostring(info.tab or ""))
+			end
+			return
+		end
+		local close_index = string.match(key, "^actClose(%d+)$")
+		if close_index then
+			local index = tonumber(close_index)
+			local info = if index then item_info[index] else nil
+			if index and type(info) == "table" and info.kind == "thread" then
+				ui.send("panel", "action", "closeTab:" .. tostring(index) .. ":" .. tostring(info.tab or ""))
 			end
 			return
 		end

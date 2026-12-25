@@ -92,65 +92,6 @@ local function update(ui, m)
 		ui.text("diffBase", if base ~= "" then "vs " .. base else "")
 	end
 
-	local pr = if type(model.pr) == "table" then model.pr else nil
-	hidden(ui, "prBox", "bp-pr", pr == nil)
-	if pr ~= nil then
-		local number = tostring(pr.number or "")
-		ui.text("prBadge", "PR #" .. number)
-		local state = string.lower(tostring(pr.state or ""))
-		if pr.draft == true then
-			state = "draft"
-		end
-		ui.text("prState", state)
-		local state_tone = "accent"
-		if pr.draft == true then
-			state_tone = "warn"
-		elseif state == "merged" then
-			state_tone = "ok"
-		elseif state == "closed" then
-			state_tone = "muted"
-		end
-		ui.classes("prState", "bp-pr-state " .. tone_class(state_tone))
-
-		local title = tostring(pr.title or "")
-		ui.text("prTitle", title)
-		if title ~= "" then
-			ui.attr("prTitle", "title", title)
-		else
-			ui.unset("prTitle", "title")
-		end
-
-		local checks = if type(pr.checks) == "table" then pr.checks else nil
-		local checks_label = if checks then tostring(checks.label or "") else ""
-		local review = tostring(pr.review or "")
-		local has_meta = checks_label ~= "" or review ~= ""
-		hidden(ui, "prMeta", "bp-pr-meta-row", not has_meta)
-		if checks_label ~= "" then
-			ui.text("checks", checks_label)
-			ui.classes("checks", "bp-pr-meta " .. tone_class(checks and checks.tone or "muted"))
-			hidden(ui, "checks", "bp-pr-meta " .. tone_class(checks and checks.tone or "muted"), false)
-		else
-			ui.text("checks", "")
-			hidden(ui, "checks", "bp-pr-meta", true)
-		end
-		if review ~= "" then
-			ui.text("review", review)
-			ui.classes("review", "bp-pr-meta " .. tone_class(pr.reviewTone))
-			hidden(ui, "review", "bp-pr-meta " .. tone_class(pr.reviewTone), false)
-		else
-			ui.text("review", "")
-			hidden(ui, "review", "bp-pr-meta", true)
-		end
-	end
-
-	local checking = model.prLoading == true and pr == nil
-	hidden(ui, "checking", "bp-meta bp-checking", not checking)
-	ui.text("checking", if checking then "Checking GitHub PR…" else "")
-
-	local pr_error = tostring(model.prError or "")
-	hidden(ui, "error", "bp-error", pr_error == "")
-	ui.text("error", pr_error)
-
 	local notice = if type(model.notice) == "table" then model.notice else nil
 	local notice_text = if notice then tostring(notice.text or "") else ""
 	hidden(ui, "notice", "bp-notice " .. tone_class(notice and notice.tone), notice_text == "")
@@ -295,28 +236,6 @@ return {
 		ui.text("menuBtn", "⋯")
 		ui.el("hint", "body", "div")
 		ui.classes("hint", "bp-hint")
-
-		ui.el("prBox", "body", "div")
-		ui.classes("prBox", "bp-pr")
-		ui.el("prLine", "prBox", "div")
-		ui.classes("prLine", "bp-pr-line")
-		ui.el("prBadge", "prLine", "span")
-		ui.classes("prBadge", "bp-pr-badge")
-		ui.el("prState", "prLine", "span")
-		ui.classes("prState", "bp-pr-state tone-muted")
-		ui.el("prTitle", "prBox", "div")
-		ui.classes("prTitle", "bp-pr-title")
-		ui.el("prMeta", "prBox", "div")
-		ui.classes("prMeta", "bp-pr-meta-row")
-		ui.el("checks", "prMeta", "span")
-		ui.classes("checks", "bp-pr-meta")
-		ui.el("review", "prMeta", "span")
-		ui.classes("review", "bp-pr-meta")
-
-		ui.el("checking", "body", "div")
-		ui.classes("checking", "bp-meta bp-checking")
-		ui.el("error", "body", "div")
-		ui.classes("error", "bp-error")
 
 		update(ui, model)
 	end,
