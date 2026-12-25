@@ -1274,6 +1274,38 @@ test("panel_actions_by_state", function()
 	eq(string.find(ids(merged_actions), "open-folder,refresh", 1, true) ~= nil, true, "always actions")
 end)
 
+test("pr_body_includes_summary_commits_and_changes", function()
+	local body = git.format_pr_body({ kind = "worktree", title = "Fix thing" }, "wt/x", {
+		base = "main",
+		info = {
+			commits = { "Add feature", "Fix bug" },
+			files_changed = 3,
+			additions = 12,
+			deletions = 4,
+			files = {
+				{ path = "a.lua", adds = 10, dels = 2 },
+				{ path = "b.lua", adds = 2, dels = 2 },
+			},
+		},
+	})
+	eq(string.find(body, "## Summary", 1, true) ~= nil, true)
+	eq(string.find(body, "- Add feature", 1, true) ~= nil, true)
+	eq(string.find(body, "- Fix bug", 1, true) ~= nil, true)
+	eq(string.find(body, "## Changes", 1, true) ~= nil, true)
+	eq(string.find(body, "3 files changed (+12 / -4)", 1, true) ~= nil, true)
+	eq(string.find(body, "`a.lua` (+10 / -2)", 1, true) ~= nil, true)
+	eq(string.find(body, "more file", 1, true) ~= nil, true)
+	eq(string.find(body, "Branch: wt/x", 1, true) ~= nil, true)
+	local fallback = git.format_pr_body({ kind = "worktree", title = "Only title" }, "wt/y", { base = "main" })
+	eq(string.find(fallback, "- Only title", 1, true) ~= nil, true)
+	eq(fallback ~= "Branch: wt/y", true)
+	local issue = git.format_pr_body({ kind = "issue", number = 7, title = "Bug" }, "fix/bug", {
+		base = "main",
+		info = { commits = { "Fix bug" } },
+	})
+	eq(string.find(issue, "Closes #7", 1, true) ~= nil, true)
+end)
+
 test("panel_action_ids_and_merge_methods_validated", function()
 	eq(table.concat(git.panel_steps_for_action("commit") or {}, ","), "commit")
 	eq(table.concat(git.panel_steps_for_action("commit-push-pr") or {}, ","), "commit,push,pr")

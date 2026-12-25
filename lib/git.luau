@@ -902,6 +902,155 @@ function git.pr_body(item: any, branch: string?): string
 	return "Branch: " .. (if clean ~= "" then clean else "work")
 end
 
+-- Collects bounded PR description source data from git. Always calls cb.
+function git.collect_pr_info(path: string, base: string?, cb: (any) -> ()): ()
+	local info: any = {
+		commits = {},
+		files = {},
+		additions = 0,
+		deletions = 0,
+		files_changed = 0,
+	}
+	if type(path) ~= "string" or path == "" or string.find(path, "[\r\n]") then
+		cb(info)
+		return
+	end
+	local clean_base = util.trim(tostring(base or ""))
+	local has_base = clean_base ~= "" and util.base_ref_ok(clean_base)
+	local function finish()
+		cb(info)
+	end
+	local function read_files()
+		if not has_base then
+			finish()
+			return
+		end
+		run({ "git", "-C", path, "diff", "--numstat", clean_base .. "...HEAD", "--" }, 15000, function(result: any)
+			if type(result) == "table" and not result.spawn_error and not result.timed_out
+				and (tonumber(result.status) or 1) == 0 then
+				for line in string.gmatch(tostring(result.stdout or ""), "[^\r\n]+") do
+					local a, d, file_path = string.match(line, "^([^\t]+)\t([^\t]+)\t(.+)$")
+					if file_path then
+						local adds = tonumber(a)
+						local dels = tonumber(d)
+						info.files_changed += 1
+						if adds then
+							info.additions += adds
+						end
+						if dels then
+							info.deletions += dels
+						end
+						if #info.files < 20 then
+							table.insert(info.files, {
+								path = util.safe_text(file_path, 120),
+								adds = adds,
+								dels = dels,
+							})
+						end
+					end
+				end
+			end
+			finish()
+		end)
+	end
+	if not has_base then
+		finish()
+		return
+	end
+	run({ "git", "-C", path, "log", "--no-merges", "--format=%s", "-n", "12", clean_base .. "..HEAD", "--" }, 15000, function(result: any)
+		if type(result) == "table" and not result.spawn_error and not result.timed_out
+			and (tonumber(result.status) or 1) == 0 then
+			for line in string.gmatch(tostring(result.stdout or ""), "[^\r\n]+") do
+				local subject = util.trim(line)
+				if subject ~= "" and #info.commits < 12 then
+					table.insert(info.commits, util.safe_text(subject, 120))
+				end
+			end
+		end
+		read_files()
+	end)
+end
+
+-- Builds the markdown body used when creating a pull request.
+function git.format_pr_body(item: any, branch: string?, opts: any?): string
+	local o = opts or {}
+	local info = if type(o.info) == "table" then o.info else {}
+	local lines: { string } = {}
+	local summary: { string } = {}
+	if item and item.kind == "issue" and type(item.number) == "number" then
+		table.insert(summary, "- Closes #" .. tostring(item.number))
+	elseif item and item.kind == "pr" and type(item.number) == "number" then
+		table.insert(summary, "- Follow-up to #" .. tostring(item.number))
+	end
+	if type(info.commits) == "table" then
+		for _, commit in info.commits do
+			local subject = util.safe_text(util.trim(tostring(commit or "")), 120)
+			if subject ~= "" and #summary < 20 then
+				table.insert(summary, "- " .. subject)
+			end
+		end
+	end
+	if #summary == 0 then
+		local title = util.safe_text(util.trim(tostring(if type(item) == "table" then item.title or "" else "")), 120)
+		if title ~= "" then
+			table.insert(summary, "- " .. title)
+		else
+			local b = util.safe_text(util.trim(tostring(branch or "")), 120)
+			table.insert(summary, "- Update " .. (if b ~= "" then b else "worktree"))
+		end
+	end
+	table.insert(lines, "## Summary")
+	for _, line in summary do
+		table.insert(lines, line)
+	end
+	local changed = math.max(0, tonumber(info.files_changed) or 0)
+	if changed > 0 then
+		local adds = math.max(0, tonumber(info.additions) or 0)
+		local dels = math.max(0, tonumber(info.deletions) or 0)
+		table.insert(lines, "")
+		table.insert(lines, "## Changes")
+		local total = tostring(changed) .. " file" .. (if changed == 1 then "" else "s") .. " changed"
+		if adds > 0 or dels > 0 then
+			total ..= " (+" .. tostring(adds) .. " / -" .. tostring(dels) .. ")"
+		end
+		table.insert(lines, "- " .. total)
+		local files = if type(info.files) == "table" then info.files else {}
+		for _, file in files do
+			if type(file) == "table" then
+				local file_path = util.safe_text(tostring(file.path or ""), 120)
+				file_path = string.gsub(file_path, "`", "'")
+				if file_path ~= "" then
+					local adds_one = tonumber(file.adds)
+					local dels_one = tonumber(file.dels)
+					local suffix = ""
+					if adds_one and dels_one then
+						suffix = " (+" .. tostring(adds_one) .. " / -" .. tostring(dels_one) .. ")"
+					elseif file.adds == nil and file.dels == nil then
+						suffix = " (binary)"
+					end
+					table.insert(lines, "- `" .. file_path .. "`" .. suffix)
+				end
+			end
+		end
+		if changed > #files then
+			local remaining = changed - #files
+			table.insert(lines, "- … and " .. tostring(remaining) .. " more file" .. (if remaining == 1 then "" else "s"))
+		end
+	end
+	local clean_branch = util.safe_text(util.trim(tostring(branch or "")), 120)
+	local clean_base = util.safe_text(util.trim(tostring(o.base or "")), 60)
+	if clean_base == "" then
+		clean_base = "main"
+	end
+	table.insert(lines, "")
+	table.insert(lines, "Branch: " .. (if clean_branch ~= "" then clean_branch else "work") .. " → " .. clean_base)
+	local body = table.concat(lines, "\n")
+	if #body > 12000 then
+		body = string.sub(body, 1, 12000) .. "\n…"
+	end
+	return body
+end
+
 function git.flow_for_state(state: any, opts: any?): any
 	local o = opts or {}
 	if state and state.error and state.error ~= "" then
@@ -1003,27 +1152,34 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 				fail("invalid repository")
 				return
 			end
-			local base = util.trim(tostring(state and state.base or item.baseRefName or ""))
-			base = string.gsub(base, "^origin/", "")
-			local args = {
-				"pr", "create", "--repo", repo, "--head", branch,
-				"--title", title, "--body", git.pr_body(item, branch),
-			}
-			if base ~= "" and util.branch_ok(base) then
-				table.insert(args, "--base")
-				table.insert(args, base)
+			local base_full = util.trim(tostring(state and state.base or item.baseRefName or ""))
+			if base_full ~= "" and not util.base_ref_ok(base_full) then
+				base_full = ""
 			end
-			gh.run(args, { timeout_ms = 60000 }, function(result: any)
-				if result.spawn_error or result.timed_out or result.status ~= 0 then
-					fail("gh pr create failed: " .. err_text(result))
-					return
+			local base = string.gsub(base_full, "^origin/", "")
+			local function create_pr(info: any)
+				local body = git.format_pr_body(item, branch, { base = base, info = info })
+				local args = {
+					"pr", "create", "--repo", repo, "--head", branch,
+					"--title", title, "--body", body,
+				}
+				if base ~= "" and util.branch_ok(base) then
+					table.insert(args, "--base")
+					table.insert(args, base)
 				end
-				local url = string.match(tostring(result.stdout or ""), "https://github%.com/%S+")
-				if url then
-					pr_url = url
-				end
-				next_step()
-			end)
+				gh.run(args, { timeout_ms = 60000 }, function(result: any)
+					if result.spawn_error or result.timed_out or result.status ~= 0 then
+						fail("gh pr create failed: " .. err_text(result))
+						return
+					end
+					local url = string.match(tostring(result.stdout or ""), "https://github%.com/%S+")
+					if url then
+						pr_url = url
+					end
+					next_step()
+				end)
+			end
+			git.collect_pr_info(path, base_full, create_pr)
 		else
 			fail("unknown flow step: " .. tostring(step))
 		end
