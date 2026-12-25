@@ -892,6 +892,7 @@ local branch_panel: any = {
 	pr_gen = 0,
 	busy = false,
 	busy_label = "",
+	agent_active = "",
 	notice = nil,
 	notice_gen = 0,
 	notice_timer = nil,
@@ -1435,6 +1436,48 @@ local function panel_clean_cwd(raw: any): string?
 	return clean
 end
 
+local function panel_agent_active(cx: any, path: string): string
+	if not cx or path == "" then
+		return ""
+	end
+	local ok_get, agents_cx = pcall(function()
+		return cx.agents
+	end)
+	if not ok_get or agents_cx == nil then
+		return ""
+	end
+	local ok, agents = pcall(function()
+		return agents_cx:list()
+	end)
+	if not ok or type(agents) ~= "table" then
+		return ""
+	end
+	local working = false
+	local waiting = false
+	for _, agent in agents do
+		if type(agent) == "table" then
+			local state = tostring(agent.state or "")
+			if state == "working" or state == "waiting_input" then
+				local cwd = panel_clean_cwd(agent.cwd)
+				if cwd and (cwd == path or string.sub(cwd, 1, #path + 1) == path .. "/") then
+					if state == "working" then
+						working = true
+					else
+						waiting = true
+					end
+				end
+			end
+		end
+	end
+	if working then
+		return "working"
+	end
+	if waiting then
+		return "waiting_input"
+	end
+	return ""
+end
+
 local function panel_focused_cwd(cx: any): string?
 	local ok, id = pcall(function()
 		return cx.session:focused()
@@ -1647,6 +1690,21 @@ local function panel_build_model(): any
 		})
 	end
 
+	local agent_active = tostring(p.agent_active or "")
+	if agent_active == "working" or agent_active == "waiting_input" then
+		local label = if agent_active == "working" then "Work in progress…" else "Agent waiting for input…"
+		local hint = if agent_active == "working"
+			then "Wait for the agent to finish before committing or pushing."
+			else "Respond to the agent before committing or pushing."
+		primary_out = {
+			kind = "unavailable",
+			label = label,
+			hint = hint,
+			steps = {},
+			disabled = true,
+		}
+		actions_out = {}
+	end
 	local branch = if type(st.branch) == "string" then st.branch else ""
 	local base = panel_text(st.base or "", 60)
 	local adds = math.max(0, tonumber(st.adds) or 0)
@@ -1717,6 +1775,9 @@ local function panel_build_model(): any
 		collapsed = collapsed,
 		busy = p.busy == true,
 		busyLabel = panel_text(p.busy_label or "Working…", 40),
+		agentActive = agent_active,
+		agentWorking = agent_active == "working",
+		agentWaiting = agent_active == "waiting_input",
 		repo = panel_text(ctx.repo or "", 80),
 		branch = panel_text(if branch ~= "" then branch else "detached", 80),
 		detached = branch == "",
@@ -1803,6 +1864,7 @@ local function panel_set_inactive(): ()
 	branch_panel.pr_err = nil
 	branch_panel.pr_key = ""
 	branch_panel.pr_loading = false
+	branch_panel.agent_active = ""
 	if branch_panel.poll_timer then
 		branch_panel.poll_timer:cancel()
 		branch_panel.poll_timer = nil
@@ -1929,6 +1991,12 @@ panel_refresh = function(cx: any, opts: any): ()
 		return
 	end
 	if branch_panel.context and branch_panel.context.cwd == cwd then
+		local agent_now = panel_agent_active(cx, tostring(branch_panel.context.path or ""))
+		if agent_now ~= branch_panel.agent_active then
+			branch_panel.agent_active = agent_now
+			branch_panel.model_sig = ""
+			panel_publish()
+		end
 		panel_run_checkout(branch_panel.context, gen, force_pr)
 		return
 	end
@@ -1948,8 +2016,20 @@ panel_refresh = function(cx: any, opts: any): ()
 		branch_panel.pr_loading = false
 		branch_panel.pr_key = ""
 		branch_panel.pr_gen += 1
+		branch_panel.agent_active = ""
 		panel_clear_notice()
 		panel_run_checkout(ctx, gen, force_pr)
+		tern.timer(0, function(live_cx: any)
+			if not live_cx or branch_panel.unloaded or branch_panel.context ~= ctx then
+				return
+			end
+			local agent_now = panel_agent_active(live_cx, tostring(ctx.path or ""))
+			if agent_now ~= branch_panel.agent_active then
+				branch_panel.agent_active = agent_now
+				branch_panel.model_sig = ""
+				panel_publish()
+			end
+		end)
 	end)
 end
 
@@ -2255,6 +2335,14 @@ local function panel_action(id: string, cx: any): ()
 	end
 	if branch_panel.busy then
 		return
+	end
+	if branch_panel.agent_active ~= "" then
+		if id == "settle" or string.sub(id, 1, 6) == "merge:" or id == "primary" then
+			return
+		end
+		if git.panel_steps_for_action(id) then
+			return
+		end
 	end
 	if id == "settle" then
 		panel_run_settle(cx)
@@ -3012,6 +3100,10 @@ if panel_available() then
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
+	end)
+	tern.on("agent_state", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+		thread_refresh(cx)
 	end)
 	tern.on("window_start", function(cx: any)
 		panel_refresh(cx, { force_pr = false })

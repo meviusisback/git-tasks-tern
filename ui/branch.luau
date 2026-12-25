@@ -30,10 +30,12 @@ local function update(ui, m)
 	local active = model.active == true
 	local busy = model.busy == true
 	local collapsed = model.collapsed == true
+	local agent_active = tostring(model.agentActive or "")
 	local root_class = "branch-panel"
 		.. (if active then "" else " bp-inactive")
 		.. (if collapsed then " bp-collapsed" else "")
 		.. (if busy then " bp-busy" else "")
+		.. (if agent_active ~= "" then " bp-agent-active" else "")
 	ui.classes("root", root_class)
 	ui.attr("root", "aria-busy", if busy then "true" else "false")
 	ui.attr("root", "data-active", if active then "true" else "false")
@@ -48,6 +50,7 @@ local function update(ui, m)
 	end
 	ui.attr("root", "data-pr-state", pr_attr)
 	ui.attr("root", "data-settled", if model.settled == true then "true" else "false")
+	ui.attr("root", "data-agent-active", agent_active)
 	if not active then
 		return
 	end
