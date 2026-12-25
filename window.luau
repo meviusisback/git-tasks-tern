@@ -1095,7 +1095,8 @@ local function settle_window_panes(cx: any, path: string, cb: (any?, string?) ->
 	for _, pane in panes do
 		if type(pane) == "table" then
 			local kind = pane.kind
-			if (kind == "terminal" or kind == "agent") and type(pane.cwd) == "string" and pane.cwd ~= "" then
+			if (kind == "terminal" or kind == "agent" or kind == "plugin")
+				and type(pane.cwd) == "string" and pane.cwd ~= "" then
 				local idx = #targets + 1
 				table.insert(targets, pane.cwd)
 				table.insert(entries, { pane = pane, index = idx })
@@ -2587,6 +2588,88 @@ local function thread_group_label(key: string, meta: any): string
 	return worktree.safe_text(key, 80)
 end
 
+-- A worktree is either active or settled, never both. Reconcile stale metadata
+-- left by older settlement: a live terminal/agent tab makes the thread active
+-- again (unsettle it), while a settled worktree with only a leftover Git Tasks
+-- block closes that orphan block so it cannot take over the whole tab.
+local thread_reconcile_busy = false
+local function thread_pane_in_path(cwd: string, target: string): boolean
+	return cwd == target or string.sub(cwd, 1, #target + 1) == target .. "/"
+end
+
+local function reconcile_threads(cx: any): ()
+	if thread_reconcile_busy or branch_panel.unloaded or not cx then
+		return
+	end
+	thread_reconcile_busy = true
+	local ok = pcall(function()
+		load_meta_cache()
+		local ok_panes, panes = pcall(function()
+			return cx.session:panes()
+		end)
+		if not ok_panes or type(panes) ~= "table" then
+			return
+		end
+		local changed = false
+		local close_panes: { number } = {}
+		for _, entry in worktree.entries() do
+			local path = entry.path
+			local meta = entry.meta
+			if type(meta) == "table" and meta.settledAt ~= nil then
+				local target = worktree.canonical_path(path)
+				local has_thread = false
+				local plugins: { number } = {}
+				for _, pane in panes do
+					if type(pane) == "table" and type(pane.pane) == "number" then
+						local cwd = thread_canonical_cwd(pane.cwd)
+						if cwd ~= "" and target ~= "" and thread_pane_in_path(cwd, target) then
+							if pane.kind == "terminal" or pane.kind == "agent" then
+								has_thread = true
+							elseif pane.kind == "plugin" then
+								table.insert(plugins, pane.pane)
+							end
+						end
+					end
+				end
+				if has_thread then
+					local updated = worktree.update_meta(path, nil, function(m: any): any
+						m.settledAt = nil
+						m.settledReason = nil
+						return m
+					end)
+					if type(updated) == "table" then
+						worktree.remove_settled(path)
+						worktree.clear_cleanup_request(path)
+						settle_runtime.tried[path] = "0::" .. tostring(updated.prState or "")
+						settle_runtime.active_blocked[path] = nil
+						changed = true
+					end
+				else
+					for _, id in plugins do
+						table.insert(close_panes, id)
+					end
+				end
+			end
+		end
+		if #close_panes > 0 and cx.layout ~= nil and type(cx.layout.close) == "function" then
+			for _, id in close_panes do
+				pcall(function()
+					cx.layout:close(id)
+				end)
+			end
+			changed = true
+		end
+		if changed then
+			load_meta_cache()
+			thread_panel.model_sig = ""
+		end
+	end)
+	thread_reconcile_busy = false
+	if not ok then
+		return
+	end
+end
+
 local function persist_thread_groups(): ()
 	local out: { [string]: boolean } = {}
 	for key, value in thread_panel.collapsedGroups do
@@ -2624,10 +2707,13 @@ local function build_thread_model(cx: any): any
 	end)
 	local groups: { [string]: any } = {}
 	local group_list: { any } = {}
+	local seen_threads: { [string]: any } = {}
 	for _, tab in tabs do
 		if type(tab) == "table" and type(tab.id) == "number" then
 			local cwd = thread_tab_cwd(tab, panes)
 			local entry_path, meta, key = thread_match_project(cwd, entries_sorted)
+			local hidden_settled = type(meta) == "table" and meta.settledAt ~= nil
+			if not hidden_settled then
 			local agent_state = tostring(agent_states_by_tab[tab.id] or "")
 			local tab_busy = tab.busy == true or agent_state == "working" or agent_state == "waiting_input"
 			-- Grouping is based only on the tab's own checkout. The focused
@@ -2713,7 +2799,7 @@ local function build_thread_model(cx: any): any
 				end
 				thread_request_dirty(dirty_path)
 			end
-			table.insert(group.rows, {
+			local row = {
 				tab = tab.id,
 				pane = tab.pane,
 				path = settle_path,
@@ -2731,7 +2817,22 @@ local function build_thread_model(cx: any): any
 				busy = tab_busy,
 				agentState = agent_state,
 				dirty = dirty,
-			})
+			}
+			local dedupe_key = if type(entry_path) == "string" and entry_path ~= "" then entry_path else ""
+			if dedupe_key ~= "" and seen_threads[dedupe_key] then
+				if is_active then
+					local previous = seen_threads[dedupe_key]
+					previous.group.rows[previous.index] = row
+					previous.group.active = previous.group.active or is_active
+				end
+			else
+				local index = #group.rows + 1
+				table.insert(group.rows, row)
+				if dedupe_key ~= "" then
+					seen_threads[dedupe_key] = { group = group, index = index }
+				end
+			end
+			end
 		end
 	end
 	-- Group order must not depend on the focused or active tab, otherwise
@@ -2750,6 +2851,10 @@ local function build_thread_model(cx: any): any
 	local items: { any } = {}
 	local shown_threads = 0
 	local total_threads = 0
+	local active_total = 0
+	for _, group in group_list do
+		active_total += #group.rows
+	end
 	for _, group in group_list do
 		local collapsed = thread_panel.collapsedGroups[group.key] == true
 		if #items < THREAD_MAX_ITEMS then
@@ -2791,7 +2896,13 @@ local function build_thread_model(cx: any): any
 		end
 	end
 	thread_panel.items = items
-	local entries = worktree.read_settled_entries()
+	local entries = {}
+	for _, rec in worktree.read_settled_entries() do
+		local meta = worktree.get_meta(rec.path)
+		if type(meta) ~= "table" or meta.settledAt ~= nil then
+			table.insert(entries, rec)
+		end
+	end
 	thread_panel.records = entries
 	local records: { any } = {}
 	local shown = 0
@@ -2804,7 +2915,7 @@ local function build_thread_model(cx: any): any
 	return {
 		items = items,
 		itemsMore = math.max(0, total_threads - shown_threads),
-		activeCount = #tabs,
+		activeCount = active_total,
 		settled = {
 			collapsed = thread_panel.collapsedSettled == true,
 			count = #entries,
@@ -2818,6 +2929,7 @@ thread_refresh = function(cx: any): ()
 	if thread_panel.unloaded or not thread_panel.mounted or not cx then
 		return
 	end
+	reconcile_threads(cx)
 	local model = build_thread_model(cx)
 	local ok, sig = pcall(tern.json.encode, model)
 	local key = if ok and type(sig) == "string" then sig else ""
@@ -2945,6 +3057,7 @@ local function thread_unsettle(cx: any, index: number): ()
 	load_meta_cache()
 
 	local focused: number? = nil
+	local orphan_panes: { number } = {}
 	local ok_tabs, tabs = pcall(function()
 		return cx.session:tabs()
 	end)
@@ -2954,8 +3067,27 @@ local function thread_unsettle(cx: any, index: number): ()
 	if ok_tabs and type(tabs) == "table" and ok_panes and type(panes) == "table" then
 		for _, tab in tabs do
 			if type(tab) == "table" and type(tab.id) == "number" and thread_tab_cwd(tab, panes) == path then
-				focused = tonumber(tab.pane)
-				break
+				local has_thread_pane = false
+				local tab_panes: { number } = {}
+				for _, pane in panes do
+					if type(pane) == "table" and pane.tab == tab.id then
+						if type(pane.pane) == "number" then
+							table.insert(tab_panes, pane.pane)
+						end
+						if pane.kind == "terminal" or pane.kind == "agent" then
+							has_thread_pane = true
+						end
+					end
+				end
+				if has_thread_pane and not focused then
+					focused = tonumber(tab.pane) or tab_panes[1]
+				elseif not has_thread_pane then
+					-- Older settlement left a Git Tasks-only tab behind; close it
+					-- instead of focusing it as if it were the thread.
+					for _, id in tab_panes do
+						table.insert(orphan_panes, id)
+					end
+				end
 			end
 		end
 	end
@@ -2966,10 +3098,30 @@ local function thread_unsettle(cx: any, index: number): ()
 		end)
 	end
 	if not reopened and cx.layout ~= nil and type(cx.layout.new_tab) == "function" then
-		local ok_new, created, new_err = pcall(function()
-			return cx.layout:new_tab({ cwd = path })
-		end)
-		reopened = ok_new and created ~= nil
+		local created: number? = nil
+		local new_err: any = nil
+		local command = configured_agent_command(cx)
+		if command then
+			local ok_new, result, err = pcall(function()
+				return cx.layout:new_tab({ cwd = path, command = command })
+			end)
+			if ok_new and type(result) == "number" then
+				created = result
+			else
+				new_err = err or result
+			end
+		end
+		if not created then
+			local ok_shell, result, err = pcall(function()
+				return cx.layout:new_tab({ cwd = path })
+			end)
+			if ok_shell and type(result) == "number" then
+				created = result
+			else
+				new_err = new_err or err or result
+			end
+		end
+		reopened = created ~= nil
 		if reopened and type(created) == "number" then
 			local restored = worktree.safe_text(
 				if type(meta) == "table" and meta.displayName ~= "" then meta.displayName else rec.displayName or "",
@@ -2985,7 +3137,14 @@ local function thread_unsettle(cx: any, index: number): ()
 			end
 		end
 		if not reopened then
-			thread_toast(cx, "error", "Could not reopen thread", tostring(new_err or created))
+			thread_toast(cx, "error", "Could not reopen thread", tostring(new_err or "unknown error"))
+		end
+	end
+	if cx.layout ~= nil and type(cx.layout.close) == "function" then
+		for _, id in orphan_panes do
+			pcall(function()
+				cx.layout:close(id)
+			end)
 		end
 	end
 	if reopened and type(sync_after_open) == "function" then
