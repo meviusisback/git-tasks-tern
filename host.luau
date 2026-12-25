@@ -419,6 +419,8 @@ local function attach_meta_to_item(item: any, meta: any)
 	item.prUrl = meta.prUrl
 	item.prState = meta.prState
 	item.cleanupDismissedKey = meta.cleanupDismissedKey
+	item.settledAt = meta.settledAt
+	item.settledReason = meta.settledReason
 	item.nameSource = meta.nameSource
 	if (not item.repoRoot or item.repoRoot == "") and meta.repoRoot ~= "" then
 		item.repoRoot = meta.repoRoot
@@ -455,6 +457,10 @@ local function adopt_worktree_items(items: any)
 	if changed then
 		worktree.write_meta_map(map)
 	end
+end
+
+local function reload_settled(state: State)
+	state.settledThreads = worktree.read_settled_entries()
 end
 
 local function sync_attached_meta(state: State, path: string, meta: any)
@@ -892,6 +898,7 @@ local arm_poll: (State, number) -> ()
 -- Starts or refreshes the list for the current filter.
 local function refresh_list(state: State, silent: boolean)
 	local cx = state.cx
+	reload_settled(state)
 	state.listGen += 1
 	local gen = state.listGen
 	local repos_key = util.repos_signature(state.repos)
@@ -3235,6 +3242,13 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 			return
 		end
 		local warning = if type(info) == "table" then info.branch_warning else nil
+		worktree.archive_deleted(path, meta, {
+			branch = state.cleanupBranch,
+			worktreeDeleted = true,
+			branchDeleted = type(info) == "table" and info.branch_deleted == true,
+			note = if warning then warning else "",
+		})
+		reload_settled(state)
 		state.mode = state.cleanupReturnMode or "list"
 		state.cleanupPath = nil
 		state.cleanupItem = nil
@@ -3249,9 +3263,9 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 		state.focus = nil
 		cx:frame({ { "focus", tern.json.null } })
 		if warning and warning ~= "" then
-			cx:toast("warning", "Worktree deleted; branch not deleted", tostring(warning))
+			cx:toast("warning", "Thread settled; worktree deleted, branch kept", tostring(warning))
 		else
-			cx:toast("success", "Worktree deleted", tostring(meta.displayName or path))
+			cx:toast("success", "Thread settled; worktree deleted", tostring(meta.displayName or path))
 		end
 		refresh_list(state, true)
 		cx:render()
@@ -3916,6 +3930,16 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		open_settings(state)
 	elseif act == "openPicker" then
 		open_picker(state)
+	elseif string.sub(act, 1, 15) == "settled.openPr:" then
+		local idx = tonumber(string.sub(act, 16))
+		local list = if type(state.settledThreads) == "table" then state.settledThreads else {}
+		local rec = if idx and idx >= 1 and idx == math.floor(idx) then list[idx] else nil
+		local target = util.external_url(if type(rec) == "table" then rec.prUrl else nil)
+		if target then
+			cx:open(target)
+		else
+			cx:toast("error", "No archived PR URL available.")
+		end
 	elseif string.sub(act, 1, 8) == "wt.diff:" then
 		local it = find_item_by_token(state, string.sub(act, 9))
 		if it and it.kind == "worktree" then
@@ -4475,6 +4499,7 @@ local def: BlockDef<State> = {
 			cleanupActiveTitles = {},
 			cleanupDeleteBranch = false,
 			cleanupForceBranchDelete = false,
+			settledThreads = {},
 			detailItem = nil,
 			detail = nil,
 			detailLoading = false,
@@ -4528,6 +4553,7 @@ local def: BlockDef<State> = {
 		running[cx.pane] = state
 		local allowed_repos = allowed_repo_set(state.repos)
 		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
+		reload_settled(state)
 		local bucket = current_bucket(state)
 		local cached = find_cached_bucket(state, bucket)
 		if cached then
@@ -4726,3 +4752,62 @@ local diff_def: BlockDef<State> = {
 }
 
 tern.block.define("diff", diff_def)
+
+-- Background cleanup for settled threads: the window half closes idle panes
+-- and queues the path; the host owns `tern.pane.list` and performs the safe,
+-- non-force deletion once no live pane uses the worktree.
+local cleanup_worker_busy = false
+local cleanup_worker_timer: any = nil
+local cleanup_worker_unloaded = false
+local function schedule_cleanup_worker(ms: number)
+	if cleanup_worker_unloaded or cleanup_worker_timer then
+		return
+	end
+	cleanup_worker_timer = tern.timer(ms, function()
+		cleanup_worker_timer = nil
+		if cleanup_worker_unloaded then
+			return
+		end
+		if cleanup_worker_busy then
+			schedule_cleanup_worker(300)
+			return
+		end
+		local requests = worktree.read_cleanup_requests()
+		local path: string? = nil
+		for candidate, at in requests do
+			if path == nil or at < (requests[path] or math.huge) then
+				path = candidate
+			end
+		end
+		if not path then
+			schedule_cleanup_worker(1500)
+			return
+		end
+		local requested_at = requests[path] or os.time()
+		cleanup_worker_busy = true
+		worktree.settle_thread(path, {
+			guard = function(): boolean
+				return not cleanup_worker_unloaded
+			end,
+			get_panes = function(): any
+				return tern.pane.list()
+			end,
+		}, function(result: any, _err: string?)
+			cleanup_worker_busy = false
+			if cleanup_worker_unloaded then
+				return
+			end
+			local note = if type(result) == "table" then tostring(result.note or "") else ""
+			local transient = string.find(note, "live pane", 1, true) ~= nil
+				or string.find(note, "could not check live panes", 1, true) ~= nil
+			if not (transient and os.time() - requested_at < 5) then
+				worktree.clear_cleanup_request(path)
+			end
+			pcall(function()
+				tern.chrome.refresh()
+			end)
+			schedule_cleanup_worker(if transient then 500 else 300)
+		end)
+	end)
+end
+schedule_cleanup_worker(1200)

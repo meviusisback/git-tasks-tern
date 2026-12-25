@@ -81,6 +81,13 @@
 	white-space: nowrap;
 }
 
+.branch-panel[data-settled="true"] .bp-head-meta {
+	display: inline;
+	max-width: 35%;
+	color: var(--accent-ink, var(--accent, #3d6fff));
+	font-weight: 600;
+}
+
 .bp-head-meta {
 	display: none;
 	max-width: 55%;

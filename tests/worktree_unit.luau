@@ -1242,6 +1242,332 @@ test("panel_action_ids_and_merge_methods_validated", function()
 	eq(git.panel_merge_method_ok(nil), false)
 end)
 
+-- Settled threads / archive ---------------------------------------------------
+
+local function with_settle_stores(meta_store: { [string]: any }, fn: (any) -> ())
+	local archive: { [string]: any } = {}
+	local saved = {
+		read_meta_map = worktree.read_meta_map,
+		update_meta = worktree.update_meta,
+		remove_meta = worktree.remove_meta,
+		read_settled_map = worktree.read_settled_map,
+		write_settled_map = worktree.write_settled_map,
+	}
+	worktree.read_meta_map = function()
+		return copy_table(meta_store)
+	end
+	worktree.update_meta = function(p: any, guard: (() -> boolean)?, apply: (any) -> any)
+		local key = worktree.canonical_path(p)
+		local old = meta_store[key]
+		if not old then
+			return nil, "missing metadata"
+		end
+		local new = apply(copy_table(old))
+		if type(new) ~= "table" then
+			return nil, "rejected"
+		end
+		local norm = worktree.normalize_meta(new)
+		if not norm then
+			return nil, "invalid metadata"
+		end
+		if guard and not guard() then
+			return nil, "stale"
+		end
+		meta_store[key] = norm
+		return norm, nil
+	end
+	worktree.remove_meta = function(p: any)
+		meta_store[worktree.canonical_path(p)] = nil
+		return true
+	end
+	worktree.read_settled_map = function()
+		local out: { [string]: any } = {}
+		for key, value in archive do
+			local norm = worktree.normalize_settled(value)
+			if norm and norm.path == key then
+				out[key] = norm
+			end
+		end
+		return out
+	end
+	worktree.write_settled_map = function(map: any)
+		for key in pairs(archive) do
+			archive[key] = nil
+		end
+		if type(map) == "table" then
+			for key, value in map do
+				archive[key] = value
+			end
+		end
+		return true
+	end
+	local ok, err = pcall(fn, archive)
+	worktree.read_meta_map = saved.read_meta_map
+	worktree.update_meta = saved.update_meta
+	worktree.remove_meta = saved.remove_meta
+	worktree.read_settled_map = saved.read_settled_map
+	worktree.write_settled_map = saved.write_settled_map
+	if not ok then
+		error(err, 0)
+	end
+end
+
+test("settle_reasons_and_auto_detection", function()
+	eq(worktree.auto_settle_reason({ prState = "MERGED" }), "pr-merged")
+	eq(worktree.auto_settle_reason({ prState = "CLOSED" }), "pr-closed")
+	eq(worktree.auto_settle_reason({ prState = "OPEN" }), nil)
+	eq(worktree.auto_settle_reason({ prState = "MERGED", settledAt = 1, settledReason = "pr-merged" }), nil)
+	eq(worktree.parse_settle_reason("manual"), "manual")
+	eq(worktree.parse_settle_reason("pr-merged"), "pr-merged")
+	eq(worktree.parse_settle_reason("evil"), nil)
+	eq(worktree.is_settled({ settledAt = 10, settledReason = "manual" }), true)
+	eq(worktree.is_settled({ settledAt = 10 }), false)
+end)
+
+test("normalize_meta_settled_fields_fail_closed", function()
+	local base = {
+		repo = "meviusisback/git-tasks-tern",
+		repoRoot = "/tmp/repo",
+		displayName = "Hello",
+		nameSource = "auto",
+		provisionalBranch = false,
+		createdAt = 123,
+	}
+	local settled = table.clone(base)
+	settled.settledAt = 500
+	settled.settledReason = "pr-merged"
+	local norm = worktree.normalize_meta(settled)
+	assert(norm ~= nil, "valid settled meta")
+	eq(norm.settledAt, 500)
+	eq(norm.settledReason, "pr-merged")
+	local no_reason = table.clone(base)
+	no_reason.settledAt = 500
+	eq(worktree.normalize_meta(no_reason), nil, "settledAt requires reason")
+	local no_time = table.clone(base)
+	no_time.settledReason = "manual"
+	eq(worktree.normalize_meta(no_time), nil, "reason requires settledAt")
+	local bad_reason = table.clone(settled)
+	bad_reason.settledReason = "other"
+	eq(worktree.normalize_meta(bad_reason), nil)
+	local bad_time = table.clone(settled)
+	bad_time.settledAt = 0
+	eq(worktree.normalize_meta(bad_time), nil)
+	local bad_type = table.clone(settled)
+	bad_type.settledAt = "500"
+	eq(worktree.normalize_meta(bad_type), nil)
+	eq(worktree.cleanup_prompt(settled), nil, "settled clears cleanup prompt")
+end)
+
+test("normalize_settled_record_sanitizes_and_validates", function()
+	local raw = {
+		path = "/tmp/root/.worktrees/w1",
+		repo = "meviusisback/git-tasks-tern",
+		repoRoot = "/tmp/root",
+		displayName = "Done" .. BIDI .. ESC .. "[31m",
+		branch = "wt/w1",
+		prNumber = 12,
+		prUrl = "https://github.com/a/b/pull/12",
+		prState = "MERGED",
+		settledAt = 100,
+		settledReason = "pr-merged",
+		worktreeDeleted = true,
+		branchDeleted = true,
+		note = "ok",
+	}
+	local norm = worktree.normalize_settled(raw)
+	assert(norm ~= nil, "valid record")
+	eq(norm.displayName, "Done")
+	eq(norm.worktreeDeleted, true)
+	eq(norm.branchDeleted, true)
+	local function bad(field: string, value: any)
+		local copy = table.clone(raw)
+		copy[field] = value
+		eq(worktree.normalize_settled(copy), nil, field .. " should fail closed")
+	end
+	bad("path", "/tmp/../root/.worktrees/w1")
+	bad("repoRoot", "relative")
+	bad("prNumber", 0)
+	bad("prUrl", "http://evil.example")
+	bad("prState", "WEIRD")
+	bad("settledAt", 0)
+	bad("settledReason", "other")
+	bad("worktreeDeleted", "yes")
+	bad("branchDeleted", 1)
+	bad("note", 42)
+	local bad_branch = table.clone(raw)
+	bad_branch.branch = "wt/bad name"
+	local norm_branch = worktree.normalize_settled(bad_branch)
+	assert(norm_branch ~= nil and norm_branch.branch == "", "invalid branch display cleared")
+end)
+
+test("settled_archive_store_upsert_update_and_cap", function()
+	with_settle_stores({}, function(archive: any)
+		local path = "/tmp/root/.worktrees/w1"
+		local meta = valid_meta({
+			prNumber = 12,
+			prUrl = "https://github.com/a/b/pull/12",
+			prState = "MERGED",
+			settledAt = 100,
+			settledReason = "pr-merged",
+		})
+		local rec = worktree.settled_record(path, meta, { branch = "wt/w1" })
+		assert(rec ~= nil and rec.settledReason == "pr-merged" and rec.branch == "wt/w1")
+		local saved, err = worktree.upsert_settled(rec)
+		assert(saved ~= nil and err == nil)
+		eq(#worktree.read_settled_entries(), 1)
+		local updated, uerr = worktree.update_settled(path, {
+			worktreeDeleted = true,
+			branchDeleted = true,
+			note = "done",
+		})
+		assert(updated ~= nil and uerr == nil)
+		eq(updated.worktreeDeleted, true)
+		eq(updated.branchDeleted, true)
+		eq(updated.note, "done")
+		for i = 1, 103 do
+			local p = "/tmp/root/.worktrees/w" .. tostring(1000 + i)
+			local m = valid_meta({ settledAt = 200 + i, settledReason = "manual" })
+			local r = worktree.settled_record(p, m, {})
+			assert(r ~= nil and worktree.upsert_settled(r) ~= nil)
+		end
+		local entries = worktree.read_settled_entries()
+		eq(#entries, 100, "archive capped at 100 newest")
+		assert(entries[1].settledAt > entries[#entries].settledAt, "newest first")
+		assert(next(archive) ~= nil, "persisted in stub archive")
+	end)
+end)
+
+test("settle_thread_marks_archives_and_reports_safe_keep_or_delete", function()
+	local path = "/tmp/root/.worktrees/w1"
+	-- Archive only (no deletion).
+	local only_meta = {
+		[path] = valid_meta({
+			prNumber = 12,
+			prUrl = "https://github.com/a/b/pull/12",
+			prState = "MERGED",
+		}),
+	}
+	with_settle_stores(only_meta, function(_archive: any)
+		local result, err
+		worktree.settle_thread(path, { deleteWorktree = false, branch = "wt/w1" }, function(r: any, e: any)
+			result, err = r, e
+		end)
+		assert(err == nil and result ~= nil, tostring(err))
+		eq(result.settled, true)
+		eq(result.deleted, false)
+		local meta = only_meta[path]
+		assert(meta ~= nil and meta.settledAt ~= nil and meta.settledReason == "pr-merged")
+		local entries = worktree.read_settled_entries()
+		eq(#entries, 1)
+		eq(entries[1].branch, "wt/w1")
+		eq(entries[1].worktreeDeleted, false)
+	end)
+	-- Successful clean deletion: archive records deletion, meta goes away.
+	local clean_meta = {
+		[path] = valid_meta({
+			prNumber = 12,
+			prUrl = "https://github.com/a/b/pull/12",
+			prState = "MERGED",
+		}),
+	}
+	with_settle_stores(clean_meta, function(_archive: any)
+		local stubs = delete_stubs({ dirty = {}, unpushed = 0 })
+		local result, err
+		with_git_stubs(stubs, function()
+			worktree.settle_thread(path, { branch = "wt/w1", get_panes = function() return {} end }, function(r: any, e: any)
+				result, err = r, e
+			end)
+		end)
+		assert(err == nil and result ~= nil, tostring(err))
+		eq(result.settled, true)
+		eq(result.deleted, true)
+		eq(result.branchDeleted, true)
+		eq(clean_meta[path], nil, "metadata removed after delete")
+		local entries = worktree.read_settled_entries()
+		eq(#entries, 1)
+		eq(entries[1].worktreeDeleted, true)
+		eq(entries[1].branchDeleted, true)
+	end)
+	-- Dirty worktree: settled/archived, worktree kept, no forced deletion.
+	local dirty_meta = {
+		[path] = valid_meta({
+			prNumber = 12,
+			prUrl = "https://github.com/a/b/pull/12",
+			prState = "MERGED",
+		}),
+	}
+	with_settle_stores(dirty_meta, function(_archive: any)
+		local stubs = delete_stubs({ dirty = { { status = " M", path = "dirty.txt" } }, unpushed = 0 })
+		local result, err
+		with_git_stubs(stubs, function()
+			worktree.settle_thread(path, { branch = "wt/w1", get_panes = function() return {} end }, function(r: any, e: any)
+				result, err = r, e
+			end)
+		end)
+		assert(err == nil and result ~= nil, tostring(err))
+		eq(result.settled, true)
+		eq(result.deleted, false)
+		assert(string.find(tostring(result.note), "Force delete", 1, true) ~= nil, tostring(result.note))
+		assert(dirty_meta[path] ~= nil and dirty_meta[path].settledAt ~= nil, "settled meta kept")
+		local entries = worktree.read_settled_entries()
+		eq(entries[1].worktreeDeleted, false)
+		assert(string.find(entries[1].note, "Force delete", 1, true) ~= nil)
+	end)
+end)
+
+test("cleanup_requests_validate_queue_prune_and_clear", function()
+	local store: { [string]: number } = {}
+	local saved = {
+		read_cleanup_requests = worktree.read_cleanup_requests,
+		write_cleanup_requests = worktree.write_cleanup_requests,
+	}
+	worktree.read_cleanup_requests = function()
+		return copy_table(store)
+	end
+	worktree.write_cleanup_requests = function(map: any)
+		if type(map) ~= "table" then
+			return false
+		end
+		for key in pairs(store) do
+			store[key] = nil
+		end
+		for key, value in map do
+			store[key] = value
+		end
+		return true
+	end
+	local ok, err = pcall(function()
+		eq(worktree.request_cleanup("", 10), false)
+		eq(worktree.request_cleanup("/", 10), false)
+		eq(worktree.request_cleanup("/tmp/bad\0path", 10), false)
+		local good = "/tmp/root/.worktrees/w1"
+		eq(worktree.request_cleanup(good, 10), true)
+		eq(worktree.request_cleanup(good, 20), true)
+		eq(store[good], 20)
+		local paths: { [string]: number } = {}
+		for i = 1, 105 do
+			local p = "/tmp/root/.worktrees/w" .. tostring(i)
+			paths[p] = true
+			eq(worktree.request_cleanup(p, 100 + i), true)
+		end
+		local count = 0
+		for _ in store do
+			count += 1
+		end
+		eq(count, 100)
+		assert(store["/tmp/root/.worktrees/w1"] == nil, "oldest request pruned")
+		assert(store["/tmp/root/.worktrees/w105"] == 205, "newest kept")
+		eq(worktree.clear_cleanup_request("/tmp/root/.worktrees/w105"), true)
+		assert(store["/tmp/root/.worktrees/w105"] == nil)
+		eq(worktree.clear_cleanup_request(""), false)
+	end)
+	worktree.read_cleanup_requests = saved.read_cleanup_requests
+	worktree.write_cleanup_requests = saved.write_cleanup_requests
+	if not ok then
+		error(err, 0)
+	end
+end)
+
 -- Runner ---------------------------------------------------------------------
 
 local filter = ...

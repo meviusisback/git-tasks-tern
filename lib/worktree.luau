@@ -342,7 +342,7 @@ end
 -- Compares only physical (already symlink-resolved) pane cwd paths against
 -- physical target paths; callers must use check_active_panes or
 -- resolve_physical_paths first.
-function worktree.count_active_panes_resolved(target_paths: any, resolved_panes: any): (number, { string })
+function worktree.matching_panes_resolved(target_paths: any, resolved_panes: any): { any }
 	local targets: { [string]: boolean } = {}
 	if type(target_paths) == "table" then
 		for _, p in target_paths do
@@ -357,10 +357,9 @@ function worktree.count_active_panes_resolved(target_paths: any, resolved_panes:
 			targets[c] = true
 		end
 	end
-	local count = 0
-	local titles: { string } = {}
+	local out: { any } = {}
 	if type(resolved_panes) ~= "table" then
-		return 0, titles
+		return out
 	end
 	for _, pane in resolved_panes do
 		if type(pane) == "table" then
@@ -375,13 +374,21 @@ function worktree.count_active_panes_resolved(target_paths: any, resolved_panes:
 					end
 				end
 				if hit then
-					count += 1
-					table.insert(titles, worktree.safe_text(pane.title or pane.program or pane.pane or "", 80))
+					table.insert(out, pane)
 				end
 			end
 		end
 	end
-	return count, titles
+	return out
+end
+
+function worktree.count_active_panes_resolved(target_paths: any, resolved_panes: any): (number, { string })
+	local matched = worktree.matching_panes_resolved(target_paths, resolved_panes)
+	local titles: { string } = {}
+	for _, pane in matched do
+		table.insert(titles, worktree.safe_text(pane.title or pane.program or pane.pane or "", 80))
+	end
+	return #matched, titles
 end
 
 -- Tern 1.0.2 PaneInfo has an optional window-only `kind` (PaneKind) and, in
@@ -665,12 +672,44 @@ function worktree.default_delete_branch(pr_state: any): boolean
 	return string.upper(tostring(pr_state or "")) == "MERGED"
 end
 
+function worktree.parse_settle_reason(reason: any): string?
+	if type(reason) ~= "string" then
+		return nil
+	end
+	if reason == "pr-merged" or reason == "pr-closed" or reason == "manual" then
+		return reason
+	end
+	return nil
+end
+
+function worktree.settle_reason_for_pr(pr_state: any): string?
+	local st = worktree.parse_pr_state(pr_state)
+	if st == "MERGED" then
+		return "pr-merged"
+	elseif st == "CLOSED" then
+		return "pr-closed"
+	end
+	return nil
+end
+
+function worktree.auto_settle_reason(meta: any): string?
+	if type(meta) ~= "table" or meta.settledAt ~= nil then
+		return nil
+	end
+	return worktree.settle_reason_for_pr(meta.prState)
+end
+
+function worktree.is_settled(meta: any): boolean
+	return type(meta) == "table" and meta.settledAt ~= nil
+		and worktree.parse_settle_reason(meta.settledReason) ~= nil
+end
+
 function worktree.dismiss_key(number: any, state: any): string
 	return tostring(tonumber(number) or number or "") .. ":" .. string.upper(tostring(state or ""))
 end
 
 function worktree.cleanup_prompt(meta: any): any
-	if type(meta) ~= "table" then
+	if type(meta) ~= "table" or meta.settledAt ~= nil then
 		return nil
 	end
 	local number = tonumber(meta.prNumber)
@@ -772,7 +811,8 @@ end
 
 local META_KEYS = {
 	"repo", "repoRoot", "displayName", "nameSource", "provisionalBranch",
-	"prNumber", "prUrl", "prState", "cleanupDismissedKey", "createdAt",
+	"prNumber", "prUrl", "prState", "cleanupDismissedKey", "settledAt",
+	"settledReason", "createdAt",
 }
 
 local function finite_number(v: any): number?
@@ -892,6 +932,18 @@ function worktree.normalize_meta(raw: any): any
 		end
 		meta.cleanupDismissedKey = raw.cleanupDismissedKey
 	end
+	if (raw.settledAt ~= nil) ~= (raw.settledReason ~= nil) then
+		return nil
+	end
+	if raw.settledAt ~= nil then
+		local settled_at = finite_number(raw.settledAt)
+		local settled_reason = worktree.parse_settle_reason(raw.settledReason)
+		if settled_at == nil or settled_at <= 0 or settled_at ~= math.floor(settled_at) or settled_reason == nil then
+			return nil
+		end
+		meta.settledAt = settled_at
+		meta.settledReason = settled_reason
+	end
 	return meta
 end
 
@@ -917,6 +969,10 @@ function worktree.new_meta(opts: any): any
 	end
 	if valid_dismiss_key(o.cleanupDismissedKey) then
 		meta.cleanupDismissedKey = o.cleanupDismissedKey
+	end
+	if o.settledAt ~= nil and worktree.parse_settle_reason(o.settledReason) ~= nil then
+		meta.settledAt = o.settledAt
+		meta.settledReason = o.settledReason
 	end
 	return worktree.normalize_meta(meta)
 end
@@ -1050,6 +1106,328 @@ function worktree.remove_meta(path: any): boolean
 	end
 	map[key] = nil
 	return worktree.write_meta_map(map)
+end
+
+function worktree.normalize_settled(raw: any): any
+	if type(raw) ~= "table" then
+		return nil
+	end
+	local path = raw.path
+	if not valid_meta_key(path) then
+		return nil
+	end
+	local repo = raw.repo
+	if type(repo) ~= "string" then
+		return nil
+	end
+	repo = worktree.safe_text(repo, 200)
+	if repo == "" then
+		return nil
+	end
+	local repoRoot = raw.repoRoot
+	if not valid_meta_key(repoRoot) then
+		return nil
+	end
+	local displayRaw = raw.displayName
+	if displayRaw ~= nil and type(displayRaw) ~= "string" then
+		return nil
+	end
+	local branchRaw = raw.branch
+	if branchRaw ~= nil and type(branchRaw) ~= "string" then
+		return nil
+	end
+	local branch = worktree.safe_text(branchRaw or "", 200)
+	if branch ~= "" and not util.branch_ok(branch) then
+		branch = ""
+	end
+	local settledAt = finite_number(raw.settledAt)
+	local settledReason = worktree.parse_settle_reason(raw.settledReason)
+	if settledAt == nil or settledAt <= 0 or settledReason == nil then
+		return nil
+	end
+	local worktreeDeleted = raw.worktreeDeleted
+	local branchDeleted = raw.branchDeleted
+	if worktreeDeleted ~= nil and type(worktreeDeleted) ~= "boolean" then
+		return nil
+	end
+	if branchDeleted ~= nil and type(branchDeleted) ~= "boolean" then
+		return nil
+	end
+	local noteRaw = raw.note
+	if noteRaw ~= nil and type(noteRaw) ~= "string" then
+		return nil
+	end
+	local record: any = {
+		path = path,
+		repo = repo,
+		repoRoot = repoRoot,
+		displayName = worktree.safe_text(displayRaw or "", 80),
+		branch = branch,
+		settledAt = settledAt,
+		settledReason = settledReason,
+		worktreeDeleted = worktreeDeleted == true,
+		branchDeleted = branchDeleted == true,
+		note = worktree.safe_text(noteRaw or "", 300),
+	}
+	if raw.prNumber ~= nil then
+		local n = finite_number(raw.prNumber)
+		if n == nil or n <= 0 or n > 1000000000 or n ~= math.floor(n) then
+			return nil
+		end
+		record.prNumber = math.floor(n)
+	end
+	if raw.prUrl ~= nil then
+		if type(raw.prUrl) ~= "string" or not util.external_url_ok(raw.prUrl) or worktree.safe_text(raw.prUrl, 500) ~= raw.prUrl then
+			return nil
+		end
+		record.prUrl = raw.prUrl
+	end
+	if raw.prState ~= nil then
+		local ps = worktree.parse_pr_state(raw.prState)
+		if ps == nil then
+			return nil
+		end
+		record.prState = ps
+	end
+	return record
+end
+
+local SETTLED_KEY = "settledThreads"
+local SETTLED_MAX = 100
+local CLEANUP_KEY = "worktreeCleanup"
+local CLEANUP_MAX = 100
+
+function worktree.read_settled_map(): { [string]: any }
+	local ok, raw = pcall(function()
+		return tern.kv.get(SETTLED_KEY)
+	end)
+	if not ok or type(raw) ~= "table" then
+		return {}
+	end
+	local out: { [string]: any } = {}
+	for key, value in raw do
+		if valid_meta_key(key) and type(value) == "table" then
+			local norm = worktree.normalize_settled(value)
+			if norm and norm.path == key then
+				out[key] = norm
+			end
+		end
+	end
+	return out
+end
+
+function worktree.write_settled_map(map: any): boolean
+	local ok = pcall(function()
+		tern.kv.set(SETTLED_KEY, map)
+	end)
+	return ok
+end
+
+function worktree.read_settled_entries(): { any }
+	local map = worktree.read_settled_map()
+	local list: { any } = {}
+	for _, value in map do
+		table.insert(list, value)
+	end
+	table.sort(list, function(a, b)
+		if a.settledAt ~= b.settledAt then
+			return a.settledAt > b.settledAt
+		end
+		return a.path < b.path
+	end)
+	return list
+end
+
+local function prune_settled(map: { [string]: any }): { [string]: any }
+	local entries: { any } = {}
+	for _, value in map do
+		table.insert(entries, value)
+	end
+	table.sort(entries, function(a, b)
+		if a.settledAt ~= b.settledAt then
+			return a.settledAt > b.settledAt
+		end
+		return a.path < b.path
+	end)
+	for i = SETTLED_MAX + 1, #entries do
+		map[entries[i].path] = nil
+	end
+	return map
+end
+
+function worktree.upsert_settled(record: any, guard: (() -> boolean)?): (any?, string?)
+	local norm = worktree.normalize_settled(record)
+	if not norm then
+		return nil, "invalid settled thread record"
+	end
+	if guard and not guard() then
+		return nil, "stale"
+	end
+	local map = worktree.read_settled_map()
+	map[norm.path] = norm
+	prune_settled(map)
+	if not worktree.write_settled_map(map) then
+		return nil, "could not write settled threads"
+	end
+	return norm, nil
+end
+
+function worktree.update_settled(path: any, patch: any): (any?, string?)
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) then
+		return nil, "invalid path"
+	end
+	local map = worktree.read_settled_map()
+	local old = map[key]
+	if not old then
+		return nil, "missing settled thread"
+	end
+	local next_record: any = {}
+	for k, v in old do
+		next_record[k] = v
+	end
+	if type(patch) == "table" then
+		for k, v in patch do
+			next_record[k] = v
+		end
+	end
+	local norm = worktree.normalize_settled(next_record)
+	if not norm then
+		return nil, "invalid settled thread record"
+	end
+	map[key] = norm
+	if not worktree.write_settled_map(map) then
+		return nil, "could not write settled threads"
+	end
+	return norm, nil
+end
+
+function worktree.settled_record(path: any, meta: any, opts: any): any
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) or type(meta) ~= "table" then
+		return nil
+	end
+	local o = opts or {}
+	local reason = worktree.parse_settle_reason(meta.settledReason)
+		or worktree.parse_settle_reason(o.reason)
+		or worktree.settle_reason_for_pr(meta.prState)
+		or "manual"
+	local at = finite_number(meta.settledAt) or finite_number(o.at) or os.time()
+	if at <= 0 then
+		return nil
+	end
+	local branch = if type(o.branch) == "string" and util.branch_ok(o.branch) then o.branch else ""
+	return worktree.normalize_settled({
+		path = key,
+		repo = meta.repo,
+		repoRoot = meta.repoRoot,
+		displayName = meta.displayName,
+		branch = branch,
+		prNumber = meta.prNumber,
+		prUrl = meta.prUrl,
+		prState = meta.prState,
+		settledAt = at,
+		settledReason = reason,
+		worktreeDeleted = o.worktreeDeleted == true,
+		branchDeleted = o.branchDeleted == true,
+		note = type(o.note) == "string" and o.note or "",
+	})
+end
+
+function worktree.archive_deleted(path: any, meta: any, opts: any): (any?, string?)
+	local rec = worktree.settled_record(path, meta, opts)
+	if not rec then
+		return nil, "invalid settled thread record"
+	end
+	return worktree.upsert_settled(rec, type(opts) == "table" and opts.guard or nil)
+end
+
+function worktree.read_cleanup_requests(): { [string]: number }
+	local ok, raw = pcall(function()
+		return tern.kv.get(CLEANUP_KEY)
+	end)
+	if not ok or type(raw) ~= "table" then
+		return {}
+	end
+	local out: { [string]: number } = {}
+	for key, at in raw do
+		if valid_meta_key(key) then
+			local stamp = finite_number(at)
+			if stamp ~= nil and stamp > 0 then
+				out[key] = stamp
+			end
+		end
+	end
+	return out
+end
+
+function worktree.write_cleanup_requests(map: { [string]: number }): boolean
+	local ok = pcall(function()
+		tern.kv.set(CLEANUP_KEY, map)
+	end)
+	return ok
+end
+
+function worktree.request_cleanup(path: any, at: any?): boolean
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) then
+		return false
+	end
+	local stamp = finite_number(at) or os.time()
+	if stamp <= 0 then
+		return false
+	end
+	local map = worktree.read_cleanup_requests()
+	map[key] = stamp
+	local entries: { { path: string, at: number } } = {}
+	for p, t in map do
+		table.insert(entries, { path = p, at = t })
+	end
+	if #entries > CLEANUP_MAX then
+		table.sort(entries, function(a, b)
+			return a.at < b.at
+		end)
+		for i = 1, #entries - CLEANUP_MAX do
+			map[entries[i].path] = nil
+		end
+	end
+	return worktree.write_cleanup_requests(map)
+end
+
+function worktree.clear_cleanup_request(path: any): boolean
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) then
+		return false
+	end
+	local map = worktree.read_cleanup_requests()
+	if map[key] == nil then
+		return true
+	end
+	map[key] = nil
+	return worktree.write_cleanup_requests(map)
+end
+
+function worktree.mark_settled(path: any, reason: any, at: any?): (any?, string?)
+	local sr = worktree.parse_settle_reason(reason)
+	if not sr then
+		return nil, "invalid settle reason"
+	end
+	local stamp = finite_number(at) or os.time()
+	if stamp <= 0 or stamp ~= math.floor(stamp) then
+		return nil, "invalid settle time"
+	end
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) then
+		return nil, "invalid path"
+	end
+	return worktree.update_meta(key, nil, function(meta: any): any
+		if meta.settledAt ~= nil then
+			return meta
+		end
+		meta.settledAt = stamp
+		meta.settledReason = sr
+		return meta
+	end)
 end
 
 -- Applies a fetched GitHub PR to stored metadata (preserving manual names
@@ -1745,7 +2123,12 @@ function worktree.delete_worktree(path: string, opts: any, cb: (string?, any?) -
 											cb("stale", nil)
 											return
 										end
-										cb(nil, { branch_warning = branch_warning })
+										local warning = branch_warning
+										cb(nil, {
+											branch_warning = warning,
+											branch = branch,
+											branch_deleted = plan.delete == true and branch ~= "" and (warning == nil or warning == ""),
+										})
 									end
 									if not (plan.delete and branch ~= "") then
 										finish_cleanup(plan.reason)
@@ -1852,6 +2235,133 @@ function worktree.delete_worktree(path: string, opts: any, cb: (string?, any?) -
 				end)
 			end)
 		end)
+	end)
+end
+
+-- Settles a completed thread: marks its worktree metadata settled, archives
+-- it, and attempts a safe (non-force) worktree deletion, deleting the local
+-- branch by default only for a merged PR. Deletion failures keep the thread
+-- settled and return the reason so callers can retry or ask the user.
+function worktree.settle_thread(path: any, opts: any, cb: (any, string?) -> ())
+	local o = opts or {}
+	local guard = o.guard
+	local function live(): boolean
+		return not guard or guard()
+	end
+	local key = worktree.canonical_path(path)
+	if not valid_meta_key(key) then
+		cb(nil, "invalid worktree path")
+		return
+	end
+	local map = worktree.read_meta_map()
+	local meta = map[key]
+	if not meta then
+		cb(nil, "missing metadata")
+		return
+	end
+	local reason = worktree.parse_settle_reason(meta.settledReason)
+		or worktree.parse_settle_reason(o.reason)
+		or worktree.auto_settle_reason(meta)
+	if not reason then
+		cb(nil, "thread is not completed")
+		return
+	end
+	if not live() then
+		cb(nil, "stale")
+		return
+	end
+	if meta.settledAt == nil then
+		local updated, err = worktree.mark_settled(key, reason, o.at)
+		if not updated then
+			cb(nil, err or "could not settle thread")
+			return
+		end
+		meta = updated
+	end
+	local rec = worktree.settled_record(key, meta, {
+		reason = meta.settledReason or reason,
+		branch = o.branch,
+		at = meta.settledAt,
+	})
+	if not rec then
+		cb(nil, "could not archive thread")
+		return
+	end
+	local saved, save_err = worktree.upsert_settled(rec, guard)
+	if not saved then
+		cb(nil, save_err or "could not archive thread")
+		return
+	end
+	if o.deleteWorktree == false then
+		cb({
+			settled = true,
+			archived = true,
+			deleted = false,
+			note = "",
+			record = saved,
+			meta = meta,
+			branchWarning = nil,
+		}, nil)
+		return
+	end
+	local delete_branch = if o.deleteBranch ~= nil
+		then o.deleteBranch == true
+		else worktree.default_delete_branch(meta.prState)
+	worktree.delete_worktree(key, {
+		meta = meta,
+		repoRoot = o.repoRoot or meta.repoRoot,
+		deleteBranch = delete_branch,
+		forceBranch = false,
+		force = false,
+		guard = guard,
+		get_panes = o.get_panes,
+		resolve_runner = o.resolve_runner,
+	}, function(err: string?, info: any)
+		if not live() then
+			cb(nil, "stale")
+			return
+		end
+		if err then
+			local note = worktree.safe_text(err, 300)
+			local rec2 = worktree.update_settled(key, {
+				note = note,
+				worktreeDeleted = false,
+				branchDeleted = false,
+			})
+			cb({
+				settled = true,
+				archived = true,
+				deleted = false,
+				note = note,
+				record = rec2 or saved,
+				meta = meta,
+				branchWarning = nil,
+			}, nil)
+			return
+		end
+		local warning = if type(info) == "table" and type(info.branch_warning) == "string" and info.branch_warning ~= ""
+			then info.branch_warning
+			else ""
+		local branch = if type(info) == "table" and type(info.branch) == "string" and info.branch ~= ""
+			then info.branch
+			else (if type(o.branch) == "string" then o.branch else "")
+		local branch_deleted = type(info) == "table" and info.branch_deleted == true
+		local rec2 = worktree.update_settled(key, {
+			branch = branch,
+			worktreeDeleted = true,
+			branchDeleted = branch_deleted,
+			note = worktree.safe_text(warning, 300),
+		})
+		cb({
+			settled = true,
+			archived = true,
+			deleted = true,
+			branchDeleted = branch_deleted,
+			note = warning,
+			record = rec2 or saved,
+			meta = meta,
+			branchWarning = if warning ~= "" then warning else nil,
+		}, nil)
 	end)
 end
 

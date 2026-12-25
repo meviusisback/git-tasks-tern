@@ -18,6 +18,7 @@ local last_meta_sig = ""
 local meta_loaded = false
 local meta_timer: any = nil
 local unloaded = false
+local settle_scan: any = nil
 
 local function load_meta_cache(): boolean
 	local ok, raw = pcall(function()
@@ -116,6 +117,9 @@ local function schedule_meta_poll()
 		end
 		if load_meta_cache() and cx then
 			sync_open_tabs(cx)
+		end
+		if cx and settle_scan then
+			settle_scan(cx, {})
 		end
 		schedule_meta_poll()
 	end)
@@ -431,6 +435,7 @@ local branch_panel: any = {
 	force_pr = false,
 	poll_timer = nil,
 	model_sig = "",
+	merge_prompt_id = 0,
 }
 
 local panel_refresh: any = nil
@@ -522,6 +527,305 @@ local function panel_set_notice(tone: string, text: string): ()
 	end)
 end
 
+local settle_runtime: any = {
+	inflight = {},
+	tried = {},
+	active_blocked = {},
+}
+
+local function pane_active(pane: any): boolean
+	return type(pane) == "table"
+		and (pane.busy == true or (pane.alert ~= nil and pane.alert ~= false))
+end
+
+local function settle_window_panes(cx: any, path: string, cb: (any?, string?) -> ())
+	local ok, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok or type(panes) ~= "table" then
+		cb(nil, "could not inspect window panes")
+		return
+	end
+	local targets: { string } = { path }
+	local entries: { any } = {}
+	for _, pane in panes do
+		if type(pane) == "table" then
+			local kind = pane.kind
+			if (kind == "terminal" or kind == "agent") and type(pane.cwd) == "string" and pane.cwd ~= "" then
+				local idx = #targets + 1
+				table.insert(targets, pane.cwd)
+				table.insert(entries, { pane = pane, index = idx })
+			end
+		end
+	end
+	if #entries == 0 then
+		cb({}, nil)
+		return
+	end
+	worktree.resolve_physical_paths(targets, function(): boolean
+		return not branch_panel.unloaded
+	end, function(resolved: any, err: string?)
+		if branch_panel.unloaded then
+			cb(nil, "stale")
+			return
+		end
+		if err or type(resolved) ~= "table" then
+			cb(nil, tostring(err or "could not resolve pane paths"))
+			return
+		end
+		local target = worktree.canonical_path(resolved[1])
+		if target == "" then
+			cb({}, nil)
+			return
+		end
+		local resolved_panes: { any } = {}
+		for _, entry in entries do
+			local pane = entry.pane
+			table.insert(resolved_panes, {
+				pane = pane.pane,
+				resolved_cwd = resolved[entry.index],
+				title = pane.title,
+				program = pane.program,
+				busy = pane.busy == true,
+				alert = pane.alert,
+			})
+		end
+		cb(worktree.matching_panes_resolved({ target }, resolved_panes), nil)
+	end)
+end
+
+local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, any?) -> ())
+	if settle_runtime.inflight[path] then
+		cb(nil, "already settling", nil)
+		return
+	end
+	local meta = worktree.get_meta(path)
+	if type(meta) ~= "table" then
+		cb(nil, "missing worktree metadata", nil)
+		return
+	end
+	local manual = type(opts) == "table" and opts.manual == true
+	local reason: string? = nil
+	if meta.settledAt == nil then
+		reason = if manual
+			then (worktree.parse_settle_reason(opts.reason) or worktree.settle_reason_for_pr(meta.prState) or "manual")
+			else worktree.auto_settle_reason(meta)
+		if not reason then
+			cb(nil, "thread is not completed", nil)
+			return
+		end
+	else
+		reason = worktree.parse_settle_reason(meta.settledReason) or "manual"
+	end
+	settle_runtime.inflight[path] = true
+	local finished = false
+	local function finish(result: any, err: string?, live_cx: any)
+		if finished then
+			return
+		end
+		finished = true
+		settle_runtime.inflight[path] = nil
+		cb(result, err, live_cx)
+	end
+	settle_window_panes(cx, path, function(matched: any, perr: string?)
+		-- Path resolution is asynchronous: the context that started it has
+		-- expired. Continue on a fresh timer context and never retain it.
+		tern.timer(0, function(live_cx: any)
+			if branch_panel.unloaded then
+				finish(nil, "stale", nil)
+				return
+			end
+			if not live_cx then
+				finish(nil, "stale", nil)
+				return
+			end
+			if perr or type(matched) ~= "table" then
+				finish(nil, "could not inspect live panes: " .. tostring(perr or "unknown"), live_cx)
+				return
+			end
+			for _, pane in matched do
+				if pane_active(pane) then
+					finish({ active = true, settled = meta.settledAt ~= nil, deleted = false }, nil, live_cx)
+					return
+				end
+			end
+			local closed = 0
+			if type(live_cx.layout) == "table" and type(live_cx.layout.close) == "function" then
+				for _, pane in matched do
+					if type(pane.pane) == "number" then
+						local ok = pcall(function()
+							live_cx.layout:close(pane.pane)
+						end)
+						if ok then
+							closed += 1
+						end
+					end
+				end
+			end
+			worktree.settle_thread(path, {
+				reason = reason,
+				branch = if type(opts) == "table" then opts.branch else nil,
+				deleteWorktree = false,
+				guard = function(): boolean
+					return not branch_panel.unloaded
+				end,
+			}, function(result: any, serr: string?)
+				if branch_panel.unloaded then
+					finish(nil, "stale", live_cx)
+					return
+				end
+				if serr or type(result) ~= "table" then
+					finish(nil, serr or "could not settle thread", live_cx)
+					return
+				end
+				worktree.request_cleanup(path)
+				result.queued = true
+				result.closedPanes = closed
+				result.deleted = false
+				finish(result, nil, live_cx)
+			end)
+		end)
+	end)
+end
+
+settle_scan = function(cx: any, opts: any): ()
+	if branch_panel.unloaded or not cx then
+		return
+	end
+	local o = opts or {}
+	local only = if type(o.path) == "string" and o.path ~= "" then worktree.canonical_path(o.path) else nil
+	for _, entry in worktree.entries() do
+		local path = entry.path
+		local meta = entry.meta
+		if only == nil or path == only then
+			local reason = nil
+			if type(meta) == "table" and meta.settledAt == nil then
+				reason = worktree.auto_settle_reason(meta)
+			end
+			if reason then
+				local sig = tostring(meta.settledAt or 0) .. ":" .. tostring(meta.settledReason or "") .. ":" .. tostring(meta.prState or "")
+				local retry = o.retry == true
+					or (o.panes_changed == true and settle_runtime.active_blocked[path] == true)
+				local panel_busy_here = branch_panel.busy == true
+					and branch_panel.context ~= nil
+					and branch_panel.context.path == path
+				if (settle_runtime.tried[path] ~= sig or retry)
+					and not settle_runtime.inflight[path]
+					and not panel_busy_here then
+					settle_runtime.tried[path] = sig
+					local display = worktree.safe_text(meta.displayName or "", 60)
+					settle_one(cx, path, { auto = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+						if branch_panel.unloaded then
+							return
+						end
+						if result and result.active == true then
+							settle_runtime.active_blocked[path] = true
+						elseif result and result.settled == true then
+							local note = tostring(result.note or "")
+							settle_runtime.active_blocked[path] = result.deleted ~= true
+								and result.queued ~= true
+								and string.find(note, "live pane", 1, true) ~= nil
+							if o.quiet ~= true and live_cx then
+								pcall(function()
+									if result.queued == true then
+										live_cx:toast("success", "Thread settled", if display ~= "" then display .. " · worktree cleanup queued" else "worktree cleanup queued")
+									elseif result.deleted == true then
+										live_cx:toast("success", "Thread settled", if display ~= "" then display .. " · worktree deleted" else "worktree deleted")
+									else
+										live_cx:toast("info", "Thread settled; worktree kept", if note ~= "" then note else display)
+									end
+								end)
+							end
+							if branch_panel.context ~= nil and branch_panel.context.path == path then
+								if result.queued == true then
+									panel_set_notice("ok", "Thread settled; worktree cleanup queued")
+								elseif result.deleted == true then
+									panel_set_notice("ok", "Thread settled; worktree deleted")
+								else
+									panel_set_notice("warn", "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else ""))
+								end
+								panel_publish()
+							end
+							if live_cx and load_meta_cache() then
+								sync_open_tabs(live_cx)
+							end
+							tern.timer(0, function(cx2: any)
+								if cx2 then
+									panel_refresh(cx2, { force_pr = false })
+								end
+							end)
+						elseif err and err ~= "thread is not completed" and err ~= "missing worktree metadata" then
+							settle_runtime.active_blocked[path] = true
+						end
+					end)
+				end
+			end
+		end
+	end
+end
+
+local function panel_run_settle(cx: any): ()
+	if branch_panel.busy then
+		return
+	end
+	local ctx = branch_panel.context
+	if type(ctx) ~= "table" or not worktree.meta_key_ok(ctx.path) then
+		return
+	end
+	local path = ctx.path
+	local meta = worktree.get_meta(path)
+	if type(meta) ~= "table" then
+		panel_set_notice("bad", "No worktree metadata to settle")
+		panel_publish()
+		return
+	end
+	if meta.settledAt ~= nil then
+		panel_set_notice("info", "Thread already settled")
+		panel_publish()
+		return
+	end
+	branch_panel.busy = true
+	branch_panel.busy_label = "Settling…"
+	panel_clear_notice()
+	panel_publish()
+	settle_runtime.tried[path] = nil
+	settle_runtime.active_blocked[path] = nil
+	local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
+	settle_one(cx, path, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+		if branch_panel.unloaded then
+			return
+		end
+		branch_panel.busy = false
+		branch_panel.busy_label = ""
+		if err then
+			panel_set_notice("bad", tostring(err))
+		elseif result and result.active == true then
+			panel_set_notice("bad", "Thread has active work; stop or finish it before settling")
+		elseif result and result.queued == true then
+			panel_set_notice("ok", "Thread settled; worktree cleanup queued")
+		elseif result and result.deleted == true then
+			panel_set_notice("ok", "Thread settled; worktree deleted")
+		elseif result and result.settled == true then
+			local note = tostring(result.note or "")
+			panel_set_notice("warn", "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else ""))
+		else
+			panel_set_notice("bad", "Could not settle thread")
+		end
+		if result and result.queued == true and live_cx then
+			pcall(function()
+				live_cx:toast("success", "Thread settled", "Worktree cleanup queued")
+			end)
+		end
+		load_meta_cache()
+		panel_publish()
+		tern.timer(0, function(cx2: any)
+			if cx2 then
+				panel_refresh(cx2, { force_pr = false })
+			end
+		end)
+	end)
+end
+
 local function panel_focused_cwd(cx: any): string?
 	local ok, id = pcall(function()
 		return cx.session:focused()
@@ -587,6 +891,50 @@ local function panel_context_for(cwd: string, cb: (any) -> ()): ()
 		end
 		git.detect_repo(key, function(repo: string?)
 			local r = if type(repo) == "string" then repo else ""
+			if r ~= "" and worktree.meta_key_ok(key) then
+				git.common_root(key, function(main_root: string?, root_err: string?)
+					if root_err or not main_root then
+						cb({
+							cwd = cwd,
+							path = key,
+							repo = r,
+							can_pr = util.repo_ok(r),
+							meta = nil,
+						})
+						return
+					end
+					local prefix = main_root .. "/.worktrees/"
+					if key ~= main_root and string.sub(key, 1, #prefix) == prefix and #key > #prefix then
+						local ensured = worktree.ensure_meta(key, {
+							repo = r,
+							repoRoot = main_root,
+							displayName = worktree.fallback_display(r),
+							nameSource = "auto",
+							provisionalBranch = false,
+							createdAt = os.time(),
+						})
+						if ensured then
+							load_meta_cache()
+						end
+						cb({
+							cwd = cwd,
+							path = key,
+							repo = r,
+							can_pr = util.repo_ok(r),
+							meta = meta_cache[key] or ensured,
+						})
+						return
+					end
+					cb({
+						cwd = cwd,
+						path = key,
+						repo = r,
+						can_pr = util.repo_ok(r),
+						meta = nil,
+					})
+				end)
+				return
+			end
 			cb({
 				cwd = cwd,
 				path = key,
@@ -648,6 +996,21 @@ local function panel_build_model(): any
 				disabled = action.disabled == true or p.busy == true,
 			})
 		end
+	end
+	local settled_thread = type(ctx.meta) == "table" and ctx.meta.settledAt ~= nil
+	if type(ctx.meta) == "table" and not settled_thread and worktree.meta_key_ok(ctx.path) then
+		local pos = #actions_out + 1
+		for i, action in actions_out do
+			if action.id == "open-folder" or action.id == "refresh" then
+				pos = i
+				break
+			end
+		end
+		table.insert(actions_out, pos, {
+			id = "settle",
+			label = "Settle thread",
+			disabled = p.busy == true,
+		})
 	end
 
 	local branch = if type(st.branch) == "string" then st.branch else ""
@@ -737,6 +1100,8 @@ local function panel_build_model(): any
 		primary = primary_out,
 		mergeBase = merge_base,
 		actions = actions_out,
+		settled = settled_thread,
+		mergePromptId = branch_panel.merge_prompt_id or 0,
 	}
 end
 
@@ -1074,7 +1439,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any): ()
 			end
 			if same then
 				if number then
-					panel_set_notice("ok", "Created PR #" .. tostring(number))
+					panel_set_notice("ok", "Created PR #" .. tostring(number) .. " — choose merge method")
 				elseif pr_url then
 					panel_set_notice("ok", "Pull request created")
 				else
@@ -1083,6 +1448,9 @@ local function panel_run_flow(steps: any, ctx: any, st: any): ()
 			end
 			if want_pr then
 				branch_panel.force_pr = true
+				if number then
+					branch_panel.merge_prompt_id = (branch_panel.merge_prompt_id or 0) + 1
+				end
 			end
 		end
 		panel_publish()
@@ -1095,7 +1463,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any): ()
 	end)
 end
 
-local function panel_run_merge(method: any): ()
+local function panel_run_merge(method: any, cx: any): ()
 	if branch_panel.busy or not git.panel_merge_method_ok(method) then
 		return
 	end
@@ -1178,11 +1546,14 @@ local function panel_run_merge(method: any): ()
 			branch_panel.force_pr = true
 		end
 		panel_publish()
-		tern.timer(0, function(cx: any)
-			if branch_panel.unloaded or not cx then
+		tern.timer(0, function(cx2: any)
+			if branch_panel.unloaded or not cx2 then
 				return
 			end
-			panel_refresh(cx, { force_pr = true })
+			panel_refresh(cx2, { force_pr = true })
+			if not err and type(settle_scan) == "function" then
+				settle_scan(cx2, { retry = true, path = path })
+			end
 		end)
 	end)
 end
@@ -1218,6 +1589,9 @@ local function panel_action(id: string, cx: any): ()
 		panel_clear_notice()
 		panel_publish()
 		panel_refresh(cx, { force_pr = true })
+		if type(settle_scan) == "function" then
+			settle_scan(cx, { panes_changed = true })
+		end
 		return
 	end
 	if id == "open-folder" then
@@ -1234,10 +1608,14 @@ local function panel_action(id: string, cx: any): ()
 	if branch_panel.busy then
 		return
 	end
+	if id == "settle" then
+		panel_run_settle(cx)
+		return
+	end
 	if string.sub(id, 1, 6) == "merge:" then
 		local method = string.sub(id, 7)
 		if #method > 0 and #method <= 16 and git.panel_merge_method_ok(method) then
-			panel_run_merge(method)
+			panel_run_merge(method, cx)
 		end
 		return
 	end
@@ -1320,6 +1698,9 @@ if panel_available() then
 	end)
 	tern.on("focus", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		if type(settle_scan) == "function" then
+			settle_scan(cx, { panes_changed = true })
+		end
 	end)
 	tern.on("cwd", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
@@ -1329,15 +1710,24 @@ if panel_available() then
 	end)
 	tern.on("pane_closed", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		if type(settle_scan) == "function" then
+			settle_scan(cx, { panes_changed = true })
+		end
 	end)
 	tern.on("tab_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 	end)
 	tern.on("agent_finished", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
+		if type(settle_scan) == "function" then
+			settle_scan(cx, { panes_changed = true })
+		end
 	end)
 	tern.on("window_start", function(cx: any)
 		panel_refresh(cx, { force_pr = false })
+		if type(settle_scan) == "function" then
+			settle_scan(cx, { panes_changed = true })
+		end
 	end)
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
