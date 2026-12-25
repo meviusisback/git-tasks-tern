@@ -1802,8 +1802,10 @@ local function panel_build_model(): any
 		summary = "clean"
 		summary_tone = "ok"
 	end
-	local ahead_show = if base ~= "" then base_ahead else math.max(0, tonumber(st.ahead) or 0)
-	local behind_show = math.max(0, tonumber(st.behind) or 0)
+	local upstream = tostring(st.upstream or "")
+	local has_upstream = upstream ~= ""
+	local ahead_show = if has_upstream then math.max(0, tonumber(st.ahead) or 0) else 0
+	local behind_show = if has_upstream then math.max(0, tonumber(st.behind) or 0) else 0
 	local sync_parts: { string } = {}
 	if ahead_show > 0 then
 		table.insert(sync_parts, "↑" .. tostring(ahead_show))
@@ -1813,7 +1815,7 @@ local function panel_build_model(): any
 	end
 	local sync = table.concat(sync_parts, " ")
 	if sync == "" then
-		sync = if tostring(st.upstream or "") == "" then "not pushed" else "in sync"
+		sync = if not has_upstream then "not pushed" else "in sync"
 	end
 	local has_diff = base ~= "" and (adds > 0 or dels > 0 or base_ahead > 0)
 
@@ -2165,6 +2167,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 		end
 	end
 	local busy_label = if want_pr then "Creating PR…"
+		elseif safe_steps[#safe_steps] == "pull" then "Pulling…"
 		elseif safe_steps[#safe_steps] == "push" then "Pushing…"
 		elseif safe_steps[#safe_steps] == "commit" then "Committing…"
 		else "Working…"
@@ -2206,6 +2209,9 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 						st.upstream = "origin/" .. branch
 					end
 					st.ahead = 0
+					st.behind = 0
+				end
+				if panel_has_step(safe_steps, "pull") then
 					st.behind = 0
 				end
 				thread_note_dirty(path, st.dirty == true)

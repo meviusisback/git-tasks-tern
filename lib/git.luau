@@ -1205,17 +1205,41 @@ function git.flow_for_state(state: any, opts: any?): any
 	local pr = o.pr
 	local can_pr = o.canPr ~= false
 	local dirty = state.dirty == true
-	local ahead = tonumber(state.ahead) or 0
-	local unpushed = state.upstream == "" or ahead > 0
+	local upstream = tostring(state.upstream or "")
+	local has_upstream = upstream ~= ""
+	local ahead = math.max(0, tonumber(state.ahead) or 0)
+	local behind = if has_upstream then math.max(0, tonumber(state.behind) or 0) else 0
+	local unpushed = not has_upstream or ahead > 0
+	local diverged = has_upstream and ahead > 0 and behind > 0
+	local behind_only = has_upstream and behind > 0 and ahead == 0
 	local base_known = type(state.base) == "string" and state.base ~= ""
 	local base_ahead = math.max(0, tonumber(state.base_ahead) or 0)
 	local new_commits = base_ahead > 0 or not base_known
 	local base_label = string.gsub(tostring(state.base or ""), "^origin/", "")
+	local upstream_label = string.gsub(upstream, "^origin/", "")
 	if dirty then
+		if has_upstream and behind > 0 then
+			return { kind = "commit", label = "Commit changes", steps = { "commit" } }
+		end
 		if pr or not can_pr then
 			return { kind = "commit-push", label = "Commit & push", steps = { "commit", "push" } }
 		end
 		return { kind = "commit-push-pr", label = "Commit, push & PR", steps = { "commit", "push", "pr" } }
+	end
+	if diverged then
+		return {
+			kind = "unavailable",
+			label = "Diverged from upstream",
+			hint = "Local and " .. upstream_label .. " both have commits; pull or rebase before pushing.",
+			steps = {},
+		}
+	end
+	if behind_only then
+		return {
+			kind = "pull",
+			label = "Pull " .. tostring(behind) .. (if behind == 1 then " commit" else " commits"),
+			steps = { "pull" },
+		}
 	end
 	if pr then
 		if unpushed then
@@ -1272,7 +1296,15 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 		local function fail(msg: string)
 			cb(nil, msg)
 		end
-		if step == "commit" then
+		if step == "pull" then
+			run({ "git", "-C", path, "pull", "--ff-only", "--no-rebase" }, 60000, function(pull: any)
+				if pull.spawn_error or pull.timed_out or pull.status ~= 0 then
+					fail("git pull failed: " .. err_text(pull))
+					return
+				end
+				next_step()
+			end)
+		elseif step == "commit" then
 			run({ "git", "-C", path, "add", "-A" }, 60000, function(add: any)
 				if add.spawn_error or add.timed_out or add.status ~= 0 then
 					fail("git add failed: " .. err_text(add))
@@ -1433,22 +1465,23 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 		end
 		if pstate == "MERGED" or pstate == "CLOSED" then
 			-- A merged/closed PR is historical. Local work (dirty changes,
-			-- unpushed commits, or commits ahead of the base) starts a new PR
+			-- upstream divergence, or commits ahead of the base) starts a new
 			-- flow before the old PR becomes the only action.
 			local dirty = st.dirty == true
-			local ahead = tonumber(st.ahead) or 0
-			local unpushed = st.upstream == "" or ahead > 0
+			local upstream = tostring(st.upstream or "")
+			local has_upstream = upstream ~= ""
+			local ahead = math.max(0, tonumber(st.ahead) or 0)
+			local behind = if has_upstream then math.max(0, tonumber(st.behind) or 0) else 0
+			local unpushed = not has_upstream or ahead > 0
+			local upstream_delta = has_upstream and (ahead > 0 or behind > 0)
 			local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
 			local base_known = type(st.base) == "string" and st.base ~= ""
 			local new_commits = base_ahead > 0 or not base_known
 			local new_flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
-			if dirty then
-				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
-			end
-			if unpushed and new_commits then
-				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
-			end
-			if new_commits and can_pr then
+			if dirty or upstream_delta or (unpushed and new_commits) or (new_commits and can_pr) then
+				if new_flow.kind == "unavailable" then
+					return { kind = "unavailable", label = new_flow.label, hint = new_flow.hint, steps = {} }
+				end
 				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
 			end
 			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
@@ -1458,7 +1491,7 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 			return { kind = "open-pr", label = "View PR #" .. pnum, url = pr.url or "", prNumber = pnum, steps = {} }
 		end
 		local with_pr = git.flow_for_state(st, { pr = pr, canPr = can_pr })
-		if with_pr.kind == "commit-push" or with_pr.kind == "commit-push-pr" or with_pr.kind == "push" or with_pr.kind == "push-pr" then
+		if type(with_pr.steps) == "table" and #with_pr.steps > 0 then
 			return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
 		end
 		if with_pr.kind == "view-pr" then
@@ -1504,9 +1537,14 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 	local git_ok = type(st) == "table" and st.exists and st.isGit and not (st.error and st.error ~= "")
 		and type(st.branch) == "string" and st.branch ~= ""
 	if git_ok then
+		local upstream = tostring(st.upstream or "")
+		local has_upstream = upstream ~= ""
 		local dirty = st.dirty == true
-		local ahead = tonumber(st.ahead) or 0
-		local unpushed = st.upstream == "" or ahead > 0
+		local ahead = math.max(0, tonumber(st.ahead) or 0)
+		local behind = if has_upstream then math.max(0, tonumber(st.behind) or 0) else 0
+		local unpushed = not has_upstream or ahead > 0
+		local diverged = has_upstream and ahead > 0 and behind > 0
+		local behind_only = has_upstream and behind > 0 and ahead == 0
 		local pr_done = has_pr and (pstate == "MERGED" or pstate == "CLOSED")
 		local can_new_pr = can_pr and (not has_pr or pr_done)
 		local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
@@ -1516,10 +1554,16 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 			or string.upper(tostring(pr.mergeable or "")) == "CONFLICTING")
 		if dirty then
 			table.insert(out, { id = "commit", label = "Commit changes" })
-			table.insert(out, { id = "commit-push", label = "Commit & push" })
-			if can_new_pr then
-				table.insert(out, { id = "commit-push-pr", label = "Commit, push & PR" })
+			if not (has_upstream and behind > 0) then
+				table.insert(out, { id = "commit-push", label = "Commit & push" })
+				if can_new_pr then
+					table.insert(out, { id = "commit-push-pr", label = "Commit, push & PR" })
+				end
 			end
+		elseif behind_only then
+			table.insert(out, { id = "pull", label = "Pull " .. tostring(behind) .. (if behind == 1 then " commit" else " commits") })
+		elseif diverged then
+			-- Diverged branches need an explicit pull/rebase; no push or PR.
 		elseif unpushed then
 			table.insert(out, { id = "push", label = "Push" })
 			if can_new_pr and has_new_commits then
@@ -1528,7 +1572,7 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 		elseif can_new_pr and has_new_commits then
 			table.insert(out, { id = "pr", label = "Create PR" })
 		end
-		if pr_open and not merge_blocked and not dirty and not unpushed then
+		if pr_open and not merge_blocked and not dirty and not unpushed and behind == 0 then
 			local base = panel_pr_base(pr, st)
 			table.insert(out, {
 				id = "merge",
@@ -1551,6 +1595,7 @@ local PANEL_ACTION_STEPS: { [string]: { string } } = {
 	push = { "push" },
 	["push-pr"] = { "push", "pr" },
 	pr = { "pr" },
+	pull = { "pull" },
 }
 
 -- Validates panel flow steps. A `pr` step is allowed when there is no live PR
@@ -1567,6 +1612,11 @@ function git.panel_steps_valid(steps: any, opts: any?): { string }?
 	for i, step in steps do
 		if step == "commit" or step == "push" then
 			copy[i] = step
+		elseif step == "pull" then
+			if #steps ~= 1 then
+				return nil
+			end
+			copy[i] = "pull"
 		elseif step == "pr" then
 			if o.canPr ~= true or o.repoOk ~= true
 				or (type(pr) == "table" and not pr_historical) then
