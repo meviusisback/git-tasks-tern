@@ -25,6 +25,7 @@ local settled_panel = {
 local settled_refresh: any = nil
 local ensure_git_tasks_all_tabs: any = nil
 local ensure_git_tasks_in_tab: any = nil
+local TASKS_TARGET_COLS = 70
 local TASKS_PANEL_RATIO = 0.44
 local GIT_FOLDER_TTL_S = 5
 local git_folder_cache: { [string]: { ok: boolean, at: number } } = {}
@@ -32,7 +33,104 @@ local git_folder_inflight: { [string]: boolean } = {}
 local git_check_gen = 0
 local auto_tasks_panes: { [number]: number } = {}
 local dismissed_tabs: { [number]: boolean } = {}
+local tasks_width_share: { [number]: number } = {}
 local last_focused_pane: number? = nil
+
+local function active_tab_id(cx: WindowCx): number?
+	local ok, focused = pcall(function()
+		return cx.session:focused()
+	end)
+	if not ok or type(focused) ~= "number" then
+		return nil
+	end
+	local ok_tab, tab_id = pcall(function()
+		return cx.session:tab_of(focused)
+	end)
+	if ok_tab and type(tab_id) == "number" then
+		return tab_id
+	end
+	return nil
+end
+
+local function tasks_share_for_cols(cols: any): number
+	local total = tonumber(cols)
+	if total == nil or total <= 0 then
+		return TASKS_PANEL_RATIO
+	end
+	local share = TASKS_TARGET_COLS / total
+	if share < 0.12 then
+		return 0.12
+	elseif share > 0.85 then
+		return 0.85
+	end
+	return share
+end
+
+local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (any, WindowCx) -> ()): ()
+	if type(tern.process) ~= "table" or type(tern.process.run) ~= "function" then
+		cb({}, cx)
+		return
+	end
+	local ok = pcall(function()
+		tern.process.run({ "tern", "inspect", "--json" }, { timeout_ms = 300 }, function(result: any, fresh_cx: WindowCx?)
+			local dims: { [number]: { cols: number, rows: number } } = {}
+			if type(result) == "table" and not result.timed_out and not result.spawn_error
+				and (tonumber(result.status) or 1) == 0 then
+				local decoded, data = pcall(tern.json.decode, tostring(result.stdout or ""))
+				if decoded and type(data) == "table" then
+					local function scan(value: any): ()
+						if type(value) ~= "table" then
+							return
+						end
+						local id = value.id
+						if type(id) == "number" and ids[id] then
+							local cols = tonumber(value.cols)
+							local rows = tonumber(value.rows)
+							if cols and cols > 0 and rows and rows > 0 then
+								dims[id] = { cols = cols, rows = rows }
+							end
+						end
+						for _, child in value do
+							if type(child) == "table" then
+								scan(child)
+							end
+						end
+					end
+					scan(data)
+				end
+			end
+			if fresh_cx then
+				cb(dims, fresh_cx)
+			else
+				tern.timer(0, function(timer_cx: WindowCx?)
+					if timer_cx then
+						cb(dims, timer_cx)
+					end
+				end)
+			end
+		end)
+	end)
+	if not ok then
+		cb({}, cx)
+	end
+end
+
+local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, ratio: number, focus: boolean?): number?
+	local ok, created = pcall(function()
+		return cx:new_block(KIND, nil, "beside", {
+			target = target,
+			dir = "right",
+			ratio = ratio,
+			focus = focus == true,
+		})
+	end)
+	if not ok or created == nil then
+		return nil
+	end
+	auto_tasks_panes[created] = tab_id
+	tasks_width_share[created] = ratio
+	return created
+end
 
 local meta_cache: { [string]: any } = {}
 local auto_tab_names: { [number]: string } = {}
@@ -202,6 +300,7 @@ tern.on("pane_closed", function(ev: any)
 	if type(pane) ~= "number" then
 		return
 	end
+	tasks_width_share[pane] = nil
 	local tab = auto_tasks_panes[pane]
 	if tab then
 		auto_tasks_panes[pane] = nil
@@ -281,6 +380,31 @@ local function open_tasks(cx: WindowCx)
 		cx.layout:focus(target)
 		return
 	end
+	if type(focused) == "number" then
+		read_block_dims(cx, { [focused] = true }, function(dims: any, live_cx: WindowCx)
+			if unloaded then
+				return
+			end
+			local dim = dims[focused]
+			local ratio = tasks_share_for_cols(if dim then dim.cols else nil)
+			local tab_now = active_tab_id(live_cx)
+			if tab_now == nil then
+				return
+			end
+			local pane_ok, pane = pcall(function()
+				return live_cx.session:pane(focused)
+			end)
+			if not pane_ok or type(pane) ~= "table" then
+				return
+			end
+			dismissed_tabs[tab_now] = nil
+			local created = create_tasks_split(live_cx, tab_now, focused, ratio, true)
+			if created == nil then
+				live_cx:toast("error", "Git Tasks is not loaded on this host", "Install the plugin where your panes run.")
+			end
+		end)
+		return
+	end
 	local created = cx:new_block(KIND, nil, "beside", { dir = "right", ratio = TASKS_PANEL_RATIO })
 	if created == nil then
 		cx:toast("error", "Git Tasks is not loaded on this host", "Install the plugin where your panes run.")
@@ -343,53 +467,6 @@ local function tab_has_git_tasks(cx: WindowCx, tab_id: number): boolean
 	return false
 end
 
-local function split_tasks_into_tab(cx: WindowCx, tab: any): boolean
-	if type(tab) ~= "table" or type(tab.id) ~= "number" then
-		return false
-	end
-	local target = tonumber(tab.pane)
-	if not target then
-		local ok, layout = pcall(function()
-			return cx.session:layout(tab.id)
-		end)
-		if ok and type(layout) == "table" then
-			target = tonumber(layout.focus)
-		end
-	end
-	if not target then
-		return false
-	end
-	local ok, created = pcall(function()
-		return cx:new_block(KIND, nil, "beside", {
-			target = target,
-			dir = "right",
-			ratio = TASKS_PANEL_RATIO,
-			focus = false,
-		})
-	end)
-	if not ok or created == nil then
-		return false
-	end
-	auto_tasks_panes[created] = tab.id
-	return true
-end
-
-local function active_tab_id(cx: WindowCx): number?
-	local ok, focused = pcall(function()
-		return cx.session:focused()
-	end)
-	if not ok or type(focused) ~= "number" then
-		return nil
-	end
-	local ok_tab, tab_id = pcall(function()
-		return cx.session:tab_of(focused)
-	end)
-	if ok_tab and type(tab_id) == "number" then
-		return tab_id
-	end
-	return nil
-end
-
 local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number): ()
 	local ok, layout = pcall(function()
 		return cx.session:layout(tab_id)
@@ -397,43 +474,71 @@ local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number): ()
 	if not ok or type(layout) ~= "table" or type(layout.root) ~= "table" then
 		return
 	end
-	local tasks_pane: number? = nil
-	local function find_tasks(node: any): boolean
-		if type(node) ~= "table" then
-			return false
-		end
-		if type(node.pane) == "number" and pane_is_git_tasks(cx, node.pane) then
-			tasks_pane = node.pane
-			return true
-		end
-		return find_tasks(node[1]) or find_tasks(node[2])
-	end
-	if not find_tasks(layout.root) or tasks_pane == nil then
-		return
-	end
-	local function set_split(node: any): boolean
+	local found: { split: number, tasks: number, sibling: number, tasks_second: boolean, ratio: number }? = nil
+	local function find_split(node: any): boolean
 		if type(node) ~= "table" then
 			return false
 		end
 		local first = node[1]
 		local second = node[2]
-		if type(node.id) == "number" and type(first) == "table" and type(second) == "table" then
-			if type(second.pane) == "number" and second.pane == tasks_pane and type(first.pane) == "number" then
-				pcall(function()
-					cx.layout:set_ratio(tab_id, node.id, 1 - TASKS_PANEL_RATIO)
-				end)
-				return true
-			end
-			if type(first.pane) == "number" and first.pane == tasks_pane and type(second.pane) == "number" then
-				pcall(function()
-					cx.layout:set_ratio(tab_id, node.id, TASKS_PANEL_RATIO)
-				end)
-				return true
+		if node.split == "right" and type(node.id) == "number" and type(first) == "table" and type(second) == "table" then
+			local first_pane = type(first.pane) == "number" and first.pane or nil
+			local second_pane = type(second.pane) == "number" and second.pane or nil
+			if first_pane and second_pane then
+				if pane_is_git_tasks(cx, second_pane) then
+					found = {
+						split = node.id,
+						tasks = second_pane,
+						sibling = first_pane,
+						tasks_second = true,
+						ratio = tonumber(node.ratio) or 0.5,
+					}
+					return true
+				end
+				if pane_is_git_tasks(cx, first_pane) then
+					found = {
+						split = node.id,
+						tasks = first_pane,
+						sibling = second_pane,
+						tasks_second = false,
+						ratio = tonumber(node.ratio) or 0.5,
+					}
+					return true
+				end
 			end
 		end
-		return set_split(node[1]) or set_split(node[2])
+		return find_split(node[1]) or find_split(node[2])
 	end
-	set_split(layout.root)
+	if not find_split(layout.root) or found == nil then
+		return
+	end
+	local info = found
+	local cached_share = tasks_width_share[info.tasks]
+	if cached_share then
+		local first_ratio = if info.tasks_second then 1 - cached_share else cached_share
+		if math.abs(first_ratio - info.ratio) > 0.002 then
+			pcall(function()
+				cx.layout:set_ratio(tab_id, info.split, first_ratio)
+			end)
+		end
+		return
+	end
+	read_block_dims(cx, { [info.tasks] = true, [info.sibling] = true }, function(dims: any, live_cx: WindowCx)
+		if unloaded then
+			return
+		end
+		local task_dim = dims[info.tasks]
+		local sibling_dim = dims[info.sibling]
+		if not task_dim or not sibling_dim then
+			return
+		end
+		local share = tasks_share_for_cols(sibling_dim.cols + task_dim.cols)
+		tasks_width_share[info.tasks] = share
+		local first_ratio = if info.tasks_second then 1 - share else share
+		pcall(function()
+			live_cx.layout:set_ratio(tab_id, info.split, first_ratio)
+		end)
+	end)
 end
 
 local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
@@ -464,7 +569,35 @@ local function ensure_tab_has_tasks(cx: WindowCx, active: number): ()
 	end
 	for _, tab in tabs do
 		if type(tab) == "table" and tab.id == active then
-			split_tasks_into_tab(cx, tab)
+			local target = tonumber(tab.pane)
+			if not target then
+				local ok_layout, layout = pcall(function()
+					return cx.session:layout(tab.id)
+				end)
+				if ok_layout and type(layout) == "table" then
+					target = tonumber(layout.focus)
+				end
+			end
+			if not target then
+				return
+			end
+			read_block_dims(cx, { [target] = true }, function(dims: any, live_cx: WindowCx)
+				if unloaded then
+					return
+				end
+				if active_tab_id(live_cx) ~= active or dismissed_tabs[active] or tab_has_git_tasks(live_cx, active) then
+					return
+				end
+				local pane_ok, pane = pcall(function()
+					return live_cx.session:pane(target)
+				end)
+				if not pane_ok or type(pane) ~= "table" or pane.tab ~= active then
+					return
+				end
+				local dim = dims[target]
+				local ratio = tasks_share_for_cols(if dim then dim.cols else nil)
+				create_tasks_split(live_cx, active, target, ratio, false)
+			end)
 			return
 		end
 	end
@@ -546,6 +679,15 @@ ensure_git_tasks_all_tabs = function(cx: WindowCx, force: boolean?): ()
 	end
 	ensure_active_tab(cx)
 end
+
+tern.on("split_resized", function(ev: any, cx: WindowCx)
+	if type(ev) ~= "table" or type(ev.tab) ~= "number" then
+		return
+	end
+	if active_tab_id(cx) == ev.tab then
+		enforce_tasks_pane_size(cx, ev.tab)
+	end
+end)
 
 tern.on("focus", function(ev: any, cx: WindowCx)
 	local pane = if type(ev) == "table" then ev.pane else nil
