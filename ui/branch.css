@@ -274,7 +274,10 @@
 }
 
 .bp-menu-btn {
+	display: flex;
 	flex: none;
+	align-items: center;
+	justify-content: center;
 	width: 30px;
 	min-height: 30px;
 	padding: 0;
@@ -285,6 +288,7 @@
 	font: inherit;
 	font-size: 15px;
 	line-height: 1;
+	text-align: center;
 	cursor: pointer;
 }
 
