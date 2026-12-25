@@ -2707,6 +2707,93 @@ thread_close_tab = function(cx: any, item: any): ()
 	end
 end
 
+local function thread_unsettle(cx: any, index: number): ()
+	if not cx then
+		return
+	end
+	local rec = thread_panel.records[index]
+	if type(rec) ~= "table" then
+		return
+	end
+	local path = tostring(rec.path or "")
+	if not worktree.meta_key_ok(path) then
+		thread_toast(cx, "error", "Cannot unsettle thread")
+		return
+	end
+	local exists = false
+	pcall(function()
+		exists = tern.fs.exists(path)
+	end)
+	if not exists then
+		thread_toast(cx, "error", "Checkout no longer exists", path)
+		return
+	end
+	local meta = worktree.get_meta(path)
+	if type(meta) == "table" then
+		local updated = worktree.update_meta(path, nil, function(m: any): any
+			m.settledAt = nil
+			m.settledReason = nil
+			return m
+		end)
+		if type(updated) == "table" then
+			-- Keep the same merged/closed PR from being auto-settled again
+			-- immediately; a reopened PR (different state) still re-settles.
+			settle_runtime.tried[path] = "0::" .. tostring(updated.prState or "")
+			settle_runtime.active_blocked[path] = nil
+		end
+	end
+	worktree.remove_settled(path)
+	worktree.clear_cleanup_request(path)
+	load_meta_cache()
+
+	local focused: number? = nil
+	local ok_tabs, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_tabs and type(tabs) == "table" and ok_panes and type(panes) == "table" then
+		for _, tab in tabs do
+			if type(tab) == "table" and type(tab.id) == "number" and thread_tab_cwd(tab, panes) == path then
+				focused = tonumber(tab.pane)
+				break
+			end
+		end
+	end
+	local reopened = false
+	if focused and cx.layout ~= nil and type(cx.layout.focus) == "function" then
+		reopened = pcall(function()
+			cx.layout:focus(focused)
+		end)
+	end
+	if not reopened and cx.layout ~= nil and type(cx.layout.new_tab) == "function" then
+		local ok_new, created = pcall(function()
+			return cx.layout:new_tab({ cwd = path })
+		end)
+		reopened = ok_new and created ~= nil
+		if not reopened then
+			thread_toast(cx, "error", "Could not reopen thread", tostring(created))
+		end
+	end
+	if reopened and type(sync_after_open) == "function" then
+		pcall(sync_after_open, cx)
+	end
+	thread_panel.model_sig = ""
+	thread_refresh(cx)
+	if reopened then
+		thread_toast(cx, "success", "Thread unsettled", path)
+	end
+	if type(panel_publish) == "function" then
+		panel_publish()
+	end
+	tern.timer(0, function(cx2: any)
+		if cx2 and not branch_panel.unloaded then
+			panel_refresh(cx2, { force_pr = false })
+		end
+	end)
+end
+
 local function thread_event(ev: any, cx: any): ()
 	if thread_panel.unloaded or type(ev) ~= "table" then
 		return
@@ -2715,6 +2802,14 @@ local function thread_event(ev: any, cx: any): ()
 		return
 	end
 	local value = tostring(ev.value or "")
+	local unsettle_prefix = "unsettle:"
+	if string.sub(value, 1, #unsettle_prefix) == unsettle_prefix then
+		local index = tonumber(string.sub(value, #unsettle_prefix + 1))
+		if index and index >= 1 and index == math.floor(index) then
+			thread_unsettle(cx, index)
+		end
+		return
+	end
 	local close_item = thread_action_item(value, "closeTab:")
 	if close_item then
 		thread_close_tab(cx, close_item)

@@ -1064,6 +1064,13 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 			return { kind = "unavailable", label = "Pull request", hint = "Invalid pull request data", steps = {} }
 		end
 		if pstate == "MERGED" or pstate == "CLOSED" then
+			-- A merged/closed PR still leaves local work: uncommitted changes or
+			-- unpushed commits are the next action, not viewing the old PR.
+			local with_pr = git.flow_for_state(st, { pr = pr, canPr = can_pr })
+			if with_pr.kind == "commit-push" or with_pr.kind == "commit-push-pr"
+				or with_pr.kind == "push" or with_pr.kind == "push-pr" then
+				return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
+			end
 			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
 			return { kind = "open-pr", label = label, url = pr.url or "", prNumber = pnum, steps = {} }
 		end

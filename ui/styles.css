@@ -66,10 +66,12 @@
    filter with the project header, active thread groups, and Settled section. */
 html.tabs-v #sidebar:has(.ts-root) > nav.tn-vt,
 html.tabs-v #sidebar:has(.ts-root) > .tn-vt-find,
-html.tabs-v #sidebar:has(.ts-root) > .tn-vt-grip,
 html.tabs-v #sidebar:has(.ts-root) > .tn-vt-ghosts {
 	display: none !important;
 }
+
+/* The native vertical-tab resize grip stays available: hover the sidebar's
+   right edge to drag it wider or narrower. */
 
 html.tabs-v #sidebar {
 	gap: 8px;

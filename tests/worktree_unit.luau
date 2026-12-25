@@ -1173,6 +1173,22 @@ test("panel_primary_closed_and_merged_pr", function()
 	local b = git.panel_primary(panel_state(), closed, { canPr = true })
 	eq(b.kind, "open-pr")
 	eq(b.label, "View closed PR #8")
+
+	local dirty = panel_state({ dirty = true, changes = 3 })
+	local c = git.panel_primary(dirty, merged, { canPr = true })
+	eq(c.kind, "flow")
+	eq(c.label, "Commit & push")
+	eq(flow_steps(c), "commit,push")
+
+	local ahead = panel_state({ ahead = 2 })
+	local d = git.panel_primary(ahead, merged, { canPr = true })
+	eq(d.kind, "flow")
+	eq(d.label, "Push")
+	eq(flow_steps(d), "push")
+
+	local dirty_closed = git.panel_primary(dirty, closed, { canPr = true })
+	eq(dirty_closed.kind, "flow")
+	eq(dirty_closed.label, "Commit & push")
 end)
 
 test("panel_primary_unavailable_states", function()

@@ -162,7 +162,9 @@ button.ts-section-head:focus-visible,
 }
 
 .ts-slot:hover .ts-act,
-.ts-slot:focus-within .ts-act {
+.ts-slot:focus-within .ts-act,
+.ts-settled-slot:hover .ts-act,
+.ts-settled-slot:focus-within .ts-act {
 	opacity: 1;
 	pointer-events: auto;
 }
@@ -314,11 +316,24 @@ button.ts-section-head:focus-visible,
 	display: none;
 }
 
+.ts-settled-slot {
+	display: flex;
+	align-items: stretch;
+	gap: 1px;
+	min-width: 0;
+	border-radius: 7px;
+}
+
+.ts-settled-slot:hover {
+	background: var(--fill-1, rgba(127, 127, 127, 0.06));
+}
+
 .ts-settled-row {
 	display: flex;
+	flex: 1;
 	flex-direction: column;
 	gap: 1px;
-	width: 100%;
+	width: auto;
 	min-width: 0;
 	margin: 0;
 	padding: 6px;
@@ -331,8 +346,8 @@ button.ts-section-head:focus-visible,
 	cursor: pointer;
 }
 
-.ts-settled-row:hover:not([disabled]) {
-	background: var(--fill-1, rgba(127, 127, 127, 0.06));
+.ts-settled-slot:hover .ts-act-unsettle:hover {
+	color: var(--accent, #3d6fff);
 }
 
 .ts-settled-row[disabled] {

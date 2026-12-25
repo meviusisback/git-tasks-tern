@@ -89,11 +89,17 @@ local function update(ui, model)
 	ui.text("settledChev", if collapsed then "▸" else "▾")
 	ui.text("settledCount", tostring(count))
 	for i = 1, MAX_SETTLED do
+		local slot = "sslot" .. tostring(i)
 		local key = "srow" .. tostring(i)
+		local unsettle_btn = "actUnsettle" .. tostring(i)
 		local rec = records[i]
 		if type(rec) == "table" then
 			local open = rec.open == true
+			ui.classes(slot, "ts-settled-slot")
 			ui.classes(key, "ts-settled-row" .. (if open then "" else " ts-no-open"))
+			ui.classes(unsettle_btn, "ts-act ts-act-unsettle")
+			ui.unset(unsettle_btn, "disabled")
+			ui.attr(unsettle_btn, "aria-disabled", "false")
 			ui.text("stitle" .. tostring(i), tostring(rec.title or "Settled thread"))
 			ui.text("smeta" .. tostring(i), tostring(rec.meta or ""))
 			if open then
@@ -104,7 +110,11 @@ local function update(ui, model)
 				ui.attr(key, "aria-disabled", "true")
 			end
 		else
+			ui.classes(slot, "ts-settled-slot ts-hidden")
 			ui.classes(key, "ts-settled-row ts-hidden")
+			ui.classes(unsettle_btn, "ts-act ts-act-unsettle ts-hidden")
+			ui.attr(unsettle_btn, "disabled", "disabled")
+			ui.attr(unsettle_btn, "aria-disabled", "true")
 			ui.text("stitle" .. tostring(i), "")
 			ui.text("smeta" .. tostring(i), "")
 			ui.attr(key, "disabled", "disabled")
@@ -196,15 +206,27 @@ return {
 		ui.el("settledBody", "settledSection", "div")
 		ui.classes("settledBody", "ts-settled-body")
 		for i = 1, MAX_SETTLED do
+			local slot = "sslot" .. tostring(i)
 			local key = "srow" .. tostring(i)
-			ui.el(key, "settledBody", "button")
+			local unsettle_btn = "actUnsettle" .. tostring(i)
+			ui.el(slot, "settledBody", "div")
+			ui.classes(slot, "ts-settled-slot ts-hidden")
+			ui.el(key, slot, "button")
 			ui.classes(key, "ts-settled-row")
 			ui.attr(key, "type", "button")
 			ui.bind(key, "click")
+			ui.bind(key, "contextmenu")
 			ui.el("stitle" .. tostring(i), key, "span")
 			ui.classes("stitle" .. tostring(i), "ts-title")
 			ui.el("smeta" .. tostring(i), key, "span")
 			ui.classes("smeta" .. tostring(i), "ts-meta")
+			ui.el(unsettle_btn, slot, "button")
+			ui.classes(unsettle_btn, "ts-act ts-act-unsettle ts-hidden")
+			ui.attr(unsettle_btn, "type", "button")
+			ui.attr(unsettle_btn, "aria-label", "Unsettle thread")
+			ui.attr(unsettle_btn, "title", "Unsettle thread")
+			ui.bind(unsettle_btn, "click")
+			ui.text(unsettle_btn, "↺")
 		end
 		ui.el("settledMore", "settledBody", "div")
 		ui.classes("settledMore", "ts-more")
@@ -216,6 +238,22 @@ return {
 		local event_name = tostring(ev.ev or "")
 		local key = tostring(ev.key or "")
 		if event_name == "contextmenu" then
+			local settled_index = string.match(key, "^srow(%d+)$")
+			if settled_index then
+				local index = tonumber(settled_index)
+				if index and index >= 1 and index <= MAX_SETTLED then
+					ui.menu("root", {
+						{
+							id = "unsettle:" .. tostring(index),
+							label = "Unsettle thread",
+						},
+					}, {
+						x = tonumber(ev.clientX) or 0,
+						y = tonumber(ev.clientY) or 0,
+					})
+				end
+				return
+			end
 			local item_index = string.match(key, "^row(%d+)$")
 			if not item_index then
 				return
@@ -264,6 +302,8 @@ return {
 				ui.send("panel", "action", "closeTab:" .. index_s .. ":" .. (tab_s or ""))
 			elseif action == "toggle" then
 				ui.send("panel", "action", "item:" .. index_s)
+			elseif action == "unsettle" then
+				ui.send("panel", "action", "unsettle:" .. index_s)
 			end
 			return
 		end
@@ -297,6 +337,14 @@ return {
 			local info = if index then item_info[index] else nil
 			if index and type(info) == "table" and info.kind == "thread" then
 				ui.send("panel", "action", "closeTab:" .. tostring(index) .. ":" .. tostring(info.tab or ""))
+			end
+			return
+		end
+		local unsettle_index = string.match(key, "^actUnsettle(%d+)$")
+		if unsettle_index then
+			local index = tonumber(unsettle_index)
+			if index and index >= 1 and index <= MAX_SETTLED then
+				ui.send("panel", "action", "unsettle:" .. tostring(index))
 			end
 			return
 		end
