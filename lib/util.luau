@@ -1425,7 +1425,7 @@ function util.parse_filter_state(state: string): string
 end
 
 util.ITEMS_CACHE_MAX = 200
-util.ITEMS_CACHE_FRESH_S = 60
+util.ITEMS_CACHE_FRESH_S = 300
 util.ITEMS_CACHE_BUCKETS = { "open", "all", "closed", "changes", "worktree" }
 
 -- Order-independent signature of the selected repository set, used to reject

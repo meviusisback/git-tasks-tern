@@ -571,7 +571,7 @@ test("part2_cache_stale_refresh_keeps_cached_items_until_changed", function()
 	})
 	env.kv.repos = repos
 	env.kv.itemsCache = {
-		open = cache_entry(repos, { old }, os.time() - 120),
+		open = cache_entry(repos, { old }, os.time() - 600),
 	}
 	local pending: any = nil
 	env.process_handler = function(argv, _, cb)
@@ -607,7 +607,7 @@ test("part2_cache_persists_changed_set_and_caps_bucket", function()
 	local env = make_env()
 	env.kv.repos = repos
 	env.kv.itemsCache = {
-		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Old") }, os.time() - 120),
+		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Old") }, os.time() - 600),
 	}
 	env.process_handler = function(argv, _, cb)
 		local query = query_arg(argv) or ""
@@ -757,7 +757,7 @@ test("part2_filter_switch_restores_bucket_and_refreshes_only_stale", function()
 	env.kv.itemsCache = {
 		open = cache_entry(repos, { make_api_item("owner/repo", 1, "Open cached") }, now),
 		closed = cache_entry(repos, { make_api_item("owner/repo", 2, "Closed cached", { state = "CLOSED" }) }, now),
-		all = cache_entry(repos, { make_api_item("owner/repo", 3, "All stale") }, now - 120),
+		all = cache_entry(repos, { make_api_item("owner/repo", 3, "All stale") }, now - 600),
 	}
 	local pending: any = nil
 	env.process_handler = function(argv, _, cb)
@@ -1076,7 +1076,7 @@ test("part3_poll_reschedules_after_completion_and_cancels_prior_timer", function
 	local env = make_env()
 	env.kv.repos = repos
 	env.kv.itemsCache = {
-		open = cache_entry(repos, { make_api_item("a/b", 1, "Old") }, os.time() - 120),
+		open = cache_entry(repos, { make_api_item("a/b", 1, "Old") }, os.time() - 600),
 	}
 	local pending: { any } = {}
 	env.process_handler = function(argv, _, cb)
@@ -1113,7 +1113,7 @@ test("part3_rate_limit_backoff_clamps_1_to_60_minutes", function()
 		local env = make_env()
 		env.kv.repos = repos
 		env.kv.itemsCache = {
-			open = cache_entry(repos, { make_api_item("a/b", 1, "Cached") }, os.time() - 120),
+			open = cache_entry(repos, { make_api_item("a/b", 1, "Cached") }, os.time() - 600),
 		}
 		local reset_value: any = nil
 		if reset_kind == "future1000" then
@@ -1223,7 +1223,7 @@ test("part4_no_worktree_pr_storm_on_list_or_detail_poll", function()
 				pr_list_after += 1
 			end
 		end
-		eq("list timer poll refreshes list once", graphql_after, 2)
+		eq("list timer poll reuses shared list cache", graphql_after, 1)
 		eq("list timer poll adds no gh pr list", pr_list_after, 0)
 		local next_timer = state.timer
 		check("list timer re-arms after refresh", next_timer ~= nil and next_timer ~= timer)
@@ -1629,7 +1629,7 @@ test("part2_cache_aborts_on_warnings_full_and_slice", function()
 	local env = make_env()
 	env.kv.repos = repos
 	local old = make_api_item("owner/repo", 1, "Old cached", { checks = old_checks })
-	env.kv.itemsCache = { open = cache_entry(repos, { old }, os.time() - 120) }
+	env.kv.itemsCache = { open = cache_entry(repos, { old }, os.time() - 600) }
 	env.process_handler = function(argv, _, cb)
 		local q = query_arg(argv) or ""
 		env.json_table = {
@@ -1894,6 +1894,39 @@ test("part4_f4_spawn_error_sanitized_and_rate_limit_repo_name_not_misclassified"
 		err5 = e
 	end)
 	has("HTTP 429 still classifies rate limit", tostring(err5 or ""), "GitHub API rate limit reached.")
+end)
+
+test("part4_two_panes_share_one_list_poll", function()
+	local repos = { "a/b" }
+	local env = make_env()
+	env.kv.repos = repos
+	env.process_handler = function(argv, _, cb)
+		if argv[1] == "gh" and argv[2] == "api" and argv[3] == "graphql" then
+			local q = query_arg(argv) or ""
+			env.json_table = graphql_response_for(q, function(entry)
+				return {
+					pullRequests = { nodes = { gql_pr(entry.repo, 1, "PR one", { headRefName = "feat/x" }) } },
+					issues = { nodes = {} },
+				}
+			end)
+		end
+		cb({ status = 0, stdout = if argv[1] == "git" then "" else "{}", stderr = "", timed_out = false })
+	end
+	local first = new_host(env)
+	local cx2 = table.clone(env.cx)
+	cx2.pane = 78
+	env.panes = { { pane = 77 }, { pane = 78 } }
+	local second = host_def.init(cx2, {}, nil)
+	second.cx = cx2
+	local graphql_calls = 0
+	for _, argv in env.calls do
+		if argv[1] == "gh" and argv[2] == "api" and argv[3] == "graphql" then
+			graphql_calls += 1
+		end
+	end
+	eq("two panes share one list fetch", graphql_calls, 1)
+	eq("first pane has list items", #first.items, 1)
+	eq("second pane has list items", #second.items, 1)
 end)
 
 -- ---------------------------------------------------------------------------

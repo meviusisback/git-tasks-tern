@@ -16,6 +16,8 @@ type State = { [string]: any }
 
 local NW_PROVIDER_KEY = "newWorktreeProvider"
 local POLL_MS = 5 * 60 * 1000
+local SHARED_LIST_TTL_S = 5 * 60
+local WORKTREE_PR_CHECK_S = 5 * 60
 local RATE_LIMIT_RETRY_MS = 15 * 60 * 1000
 local RATE_LIMIT_MIN_MS = 60 * 1000
 local RATE_LIMIT_MAX_MS = 60 * 60 * 1000
@@ -57,6 +59,20 @@ end
 
 -- One running block state per pane id; `restart` reuses the pane id.
 local running: { [number]: State } = {}
+local shared_list_cache: { [string]: { at: number, items: { any }, warnings: { string }, fatal: any } } = {}
+local shared_list_inflight: { [string]: { (any, any, any) -> () } } = {}
+local worktree_pr_checked: { [string]: number } = {}
+local shared_scope: any = nil
+
+local function sync_shared_scope(): ()
+	local scope = tern.kv
+	if scope ~= nil and scope ~= shared_scope then
+		shared_scope = scope
+		shared_list_cache = {}
+		shared_list_inflight = {}
+		worktree_pr_checked = {}
+	end
+end
 
 local function retire(state: State)
 	if running[state.pane] == state then
@@ -821,6 +837,7 @@ function refresh_worktree_meta_batch(state: State, opts: any)
 	if state.retired then
 		return
 	end
+	sync_shared_scope()
 	local o = opts or {}
 	local tasks = {}
 	for _, entry in worktree.entries() do
@@ -847,10 +864,22 @@ function refresh_worktree_meta_batch(state: State, opts: any)
 			end
 		end
 	end
+	local now = os.time()
 	for _, entry in tasks do
+		local check_pr = o.check_pr == true
+		if check_pr and o.force_pr ~= true then
+			local key = worktree.canonical_path(entry.path)
+			if key ~= "" then
+				if now - (worktree_pr_checked[key] or 0) < WORKTREE_PR_CHECK_S then
+					check_pr = false
+				else
+					worktree_pr_checked[key] = now
+				end
+			end
+		end
 		worktree.inspect_and_update(entry.path, {
 			pr_items = o.pr_items,
-			check_pr = o.check_pr == true,
+			check_pr = check_pr,
 			reset_auto = type(o.reset_auto_paths) == "table" and o.reset_auto_paths[entry.path] == true,
 			guard = guard,
 		}, function(meta: any, _err: string?)
@@ -897,8 +926,51 @@ end
 
 local arm_poll: (State, number) -> ()
 
+local function copy_list_items(items: any): { any }
+	local out: { any } = {}
+	if type(items) == "table" then
+		for _, it in items do
+			if type(it) == "table" then
+				table.insert(out, table.clone(it))
+			else
+				table.insert(out, it)
+			end
+		end
+	end
+	return out
+end
+
+-- One GraphQL list request is shared by every Git Tasks pane showing the same
+-- repositories/filter for the poll window, so tab count does not multiply API cost.
+local function fetch_list_shared(state: State, force: boolean, cb: (any, any, any) -> ()): ()
+	sync_shared_scope()
+	local key = util.repos_signature(state.repos) .. "|" .. current_bucket(state)
+	local now = os.time()
+	local cached = shared_list_cache[key]
+	if not force and cached and now - cached.at < SHARED_LIST_TTL_S then
+		cb(copy_list_items(cached.items), cached.warnings, cached.fatal)
+		return
+	end
+	local waiters = shared_list_inflight[key]
+	if waiters then
+		table.insert(waiters, cb)
+		return
+	end
+	waiters = { cb }
+	shared_list_inflight[key] = waiters
+	gh.list_items(state.repos, state.filter.state, function(items: { any }, warnings: { string }, fatal: any)
+		shared_list_inflight[key] = nil
+		if not fatal then
+			shared_list_cache[key] = { at = os.time(), items = copy_list_items(items), warnings = warnings, fatal = nil }
+		end
+		for _, fn in waiters do
+			fn(copy_list_items(items), warnings, fatal)
+		end
+	end)
+end
+
 -- Starts or refreshes the list for the current filter.
-local function refresh_list(state: State, silent: boolean)
+local function refresh_list(state: State, silent: boolean, force: boolean?)
 	local cx = state.cx
 	reconcile_settled()
 	state.listGen += 1
@@ -952,7 +1024,7 @@ local function refresh_list(state: State, silent: boolean)
 				cx:render()
 			end
 			arm_poll(state, POLL_MS)
-			refresh_worktree_meta_batch(state, { check_pr = true })
+			refresh_worktree_meta_batch(state, { check_pr = true, force_pr = force == true })
 		end)
 		if cx and not silent then
 			cx:render()
@@ -984,7 +1056,7 @@ local function refresh_list(state: State, silent: boolean)
 	if not silent then
 		state.itemsError = nil
 	end
-	gh.list_items(state.repos, state.filter.state, function(items: { any }, warnings: { string }, fatal: any)
+	fetch_list_shared(state, force == true, function(items: { any }, warnings: { string }, fatal: any)
 		if not alive(state) or state.listGen ~= gen
 			or current_bucket(state) ~= bucket
 			or util.repos_signature(state.repos) ~= repos_key then
@@ -1494,7 +1566,7 @@ local function finish_setup_open(state: State, item: any, path: string, cloneRoo
 		load_checkout(state, item, path, state.detailGen)
 	else
 		state.mode = "list"
-		refresh_list(state, true)
+		refresh_list(state, true, true)
 	end
 	state.setupItem = nil
 	state.setupBusy = false
@@ -2285,7 +2357,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 			state.mode = "list"
 			state.focus = nil
 			cx:frame({ { "focus", tern.json.null } })
-			refresh_list(state, true)
+			refresh_list(state, true, true)
 			cx:render()
 		end)
 	end)
@@ -3268,7 +3340,7 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 			return
 		end
 		if state.cleanupGen ~= gen or state.mode ~= "cleanup" then
-			refresh_list(state, true)
+			refresh_list(state, true, true)
 			state.cx:render()
 			return
 		end
@@ -3305,7 +3377,7 @@ local function cleanup_delete(state: State, cx: BlockCx, force: boolean)
 		else
 			cx:toast("success", "Thread settled; worktree deleted", tostring(meta.displayName or path))
 		end
-		refresh_list(state, true)
+		refresh_list(state, true, true)
 		cx:render()
 	end)
 end
@@ -3363,7 +3435,7 @@ local function save_settings(state: State)
 	cx:render()
 	-- Save refreshes the list once; returning to the list through Back must not
 	-- trigger a second redundant refresh.
-	refresh_list(state, true)
+	refresh_list(state, true, true)
 end
 
 local function open_picker(state: State)
@@ -3414,7 +3486,7 @@ local function picker_back(state: State)
 	else
 		state.selectedKey = nil
 		if dirty then
-			refresh_list(state, true)
+			refresh_list(state, true, true)
 		end
 	end
 	cx:frame({ { "focus", tern.json.null } })
@@ -3661,7 +3733,7 @@ local function handle_list_key(state: State, key: Key, cx: BlockCx): boolean
 		if selected and selected.kind == "worktree" then
 			open_rename_worktree(state, selected)
 		else
-			refresh_list(state, false)
+			refresh_list(state, false, true)
 		end
 		return true
 	elseif k == "/" then
@@ -3763,7 +3835,7 @@ local function leave_settings(state: State, cx: BlockCx)
 	state.settingsDirty = false
 	cx:frame({ { "focus", tern.json.null } })
 	if dirty then
-		refresh_list(state, true)
+		refresh_list(state, true, true)
 	end
 	cx:render()
 end
@@ -3953,7 +4025,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 	local item = state.detailItem
 
 	if act == "refresh" then
-		refresh_list(state, false)
+		refresh_list(state, false, true)
 	elseif act == "newWorktree" then
 		open_new_worktree(state)
 	elseif act == "newWorktree.back" then
