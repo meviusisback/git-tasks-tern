@@ -26,6 +26,11 @@ local function update(ui, model)
 			local active = item.active == true
 			local busy = item.busy == true
 			local collapsed = item.collapsed == true
+			local agent_state = tostring(item.agentState or "")
+			if agent_state ~= "working" and agent_state ~= "waiting_input"
+				and agent_state ~= "idle" and agent_state ~= "exited" then
+				agent_state = ""
+			end
 			info[i] = {
 				kind = if is_group then "group" else "thread",
 				collapsed = collapsed,
@@ -42,6 +47,9 @@ local function update(ui, model)
 			end
 			if collapsed then
 				cls ..= " is-collapsed"
+			end
+			if agent_state ~= "" and not is_group then
+				cls ..= " agent-" .. agent_state
 			end
 			ui.classes(row, cls)
 			ui.unset(row, "disabled")
@@ -69,11 +77,20 @@ local function update(ui, model)
 			ui.text("title" .. tostring(i), tostring(item.title or "Thread"))
 			ui.text("meta" .. tostring(i), tostring(item.meta or ""))
 			ui.text("tail" .. tostring(i), tostring(item.tail or ""))
+			if item.dirty == true and not is_group then
+				ui.classes("dirty" .. tostring(i), "ts-dirty")
+				ui.attr("dirty" .. tostring(i), "title", "Uncommitted changes")
+			else
+				ui.classes("dirty" .. tostring(i), "ts-dirty ts-hidden")
+				ui.unset("dirty" .. tostring(i), "title")
+			end
 		else
 			ui.classes(slot, "ts-slot ts-hidden")
 			ui.classes(row, "ts-item ts-hidden")
 			ui.classes(settle_btn, "ts-act ts-act-settle ts-hidden")
 			ui.classes(close_btn, "ts-act ts-act-close ts-hidden")
+			ui.classes("dirty" .. tostring(i), "ts-dirty ts-hidden")
+			ui.unset("dirty" .. tostring(i), "title")
 			ui.attr(settle_btn, "disabled", "disabled")
 			ui.attr(settle_btn, "aria-disabled", "true")
 			ui.attr(close_btn, "disabled", "disabled")
@@ -183,6 +200,10 @@ return {
 			ui.classes("title" .. tostring(i), "ts-title")
 			ui.el("meta" .. tostring(i), "body" .. tostring(i), "span")
 			ui.classes("meta" .. tostring(i), "ts-meta")
+			ui.el("dirty" .. tostring(i), row, "span")
+			ui.classes("dirty" .. tostring(i), "ts-dirty ts-hidden")
+			ui.attr("dirty" .. tostring(i), "aria-label", "Uncommitted changes")
+			ui.text("dirty" .. tostring(i), "✎")
 			ui.el("tail" .. tostring(i), row, "span")
 			ui.classes("tail" .. tostring(i), "ts-tail")
 			ui.el(settle_btn, slot, "button")

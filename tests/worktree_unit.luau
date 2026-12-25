@@ -1276,7 +1276,13 @@ end)
 
 test("panel_action_ids_and_merge_methods_validated", function()
 	eq(table.concat(git.panel_steps_for_action("commit") or {}, ","), "commit")
+	eq(table.concat(git.panel_steps_for_action("commit-push-pr") or {}, ","), "commit,push,pr")
 	eq(table.concat(git.panel_steps_for_action("push-pr") or {}, ","), "push,pr")
+	local merged = { state = "MERGED" }
+	local ok = git.panel_steps_valid({ "commit", "push", "pr" }, { canPr = true, repoOk = true, pr = merged })
+	eq(table.concat(ok or {}, ","), "commit,push,pr")
+	eq(git.panel_steps_valid({ "commit", "push", "pr" }, { canPr = true, repoOk = true, pr = { state = "OPEN" } }), nil)
+	eq(git.panel_steps_valid({ "commit", "push", "pr" }, { canPr = false, repoOk = true, pr = merged }), nil)
 	eq(git.panel_steps_for_action("pr; rm -rf /"), nil)
 	eq(git.panel_steps_for_action(string.rep("a", 40)), nil)
 	eq(git.panel_steps_for_action("merge:squash"), nil)

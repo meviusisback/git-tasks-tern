@@ -252,14 +252,30 @@ button.ts-section-head:focus-visible,
 	opacity: 0.65;
 }
 
-.ts-thread.is-busy .ts-dot {
+.ts-thread.is-active .ts-dot {
+	background: var(--accent, #3d6fff);
+	opacity: 1;
+}
+
+.ts-thread.is-busy .ts-dot,
+.ts-thread.agent-working .ts-dot {
 	background: var(--warn, #d98a0b);
 	opacity: 1;
 }
 
-.ts-thread.is-active .ts-dot {
+.ts-thread.agent-waiting_input .ts-dot {
 	background: var(--accent, #3d6fff);
 	opacity: 1;
+}
+
+.ts-thread.agent-idle .ts-dot {
+	background: var(--ok, #2fae74);
+	opacity: 1;
+}
+
+.ts-thread.agent-exited .ts-dot {
+	background: var(--t4, var(--t3));
+	opacity: 0.65;
 }
 
 .ts-item-body {
@@ -295,6 +311,15 @@ button.ts-section-head:focus-visible,
 	font-size: 10px;
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
+}
+
+.ts-dirty {
+	flex: none;
+	align-self: center;
+	margin-left: 2px;
+	color: var(--warn, #d98a0b);
+	font-size: 11px;
+	line-height: 1;
 }
 
 .ts-more {

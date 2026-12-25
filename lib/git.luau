@@ -810,6 +810,21 @@ function git.parse_checkout_state(stdout: string?): any
 	return out
 end
 
+function git.checkout_dirty(path: string, cb: (boolean) -> ()): ()
+	if type(path) ~= "string" or path == "" or string.find(path, "[\r\n]") then
+		cb(false)
+		return
+	end
+	run({ "git", "-C", path, "status", "--porcelain" }, 10000, function(result: any)
+		if type(result) ~= "table" or result.spawn_error or result.timed_out
+			or (tonumber(result.status) or 1) ~= 0 then
+			cb(false)
+			return
+		end
+		cb(util.trim(tostring(result.stdout or "")) ~= "")
+	end)
+end
+
 function git.checkout_state(path: string, item: any, cb: (any) -> ()): ()
 	if not path or path == "" or string.find(path, "[\r\n]") then
 		cb(git.parse_checkout_state(""))
@@ -1174,10 +1189,38 @@ end
 local PANEL_ACTION_STEPS: { [string]: { string } } = {
 	commit = { "commit" },
 	["commit-push"] = { "commit", "push" },
+	["commit-push-pr"] = { "commit", "push", "pr" },
 	push = { "push" },
 	["push-pr"] = { "push", "pr" },
 	pr = { "pr" },
 }
+
+-- Validates panel flow steps. A `pr` step is allowed when there is no live PR
+-- (none, or a historical merged/closed PR that new work can supersede).
+function git.panel_steps_valid(steps: any, opts: any?): { string }?
+	if type(steps) ~= "table" or #steps == 0 or #steps > 4 then
+		return nil
+	end
+	local o = opts or {}
+	local pr = o.pr
+	local pr_state = if type(pr) == "table" then string.upper(tostring(pr.state or "")) else ""
+	local pr_historical = pr_state == "MERGED" or pr_state == "CLOSED"
+	local copy: { string } = {}
+	for i, step in steps do
+		if step == "commit" or step == "push" then
+			copy[i] = step
+		elseif step == "pr" then
+			if o.canPr ~= true or o.repoOk ~= true
+				or (type(pr) == "table" and not pr_historical) then
+				return nil
+			end
+			copy[i] = "pr"
+		else
+			return nil
+		end
+	end
+	return copy
+end
 
 -- Steps for one of the panel's flow menu ids; nil for anything else.
 function git.panel_steps_for_action(id: any): { string }?

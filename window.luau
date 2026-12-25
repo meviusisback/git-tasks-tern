@@ -16,6 +16,9 @@ local THREAD_MOUNT_ID = "threads"
 local THREAD_UI_ENTRY = "sidebar"
 local THREAD_MAX_ITEMS = 64
 local THREAD_MAX_SETTLED = 20
+local THREAD_DIRTY_TTL_S = 12
+local thread_dirty_cache: { [string]: { dirty: boolean, at: number } } = {}
+local thread_dirty_inflight: { [string]: boolean } = {}
 local thread_panel = {
 	mounted = false,
 	unloaded = false,
@@ -164,6 +167,80 @@ schedule_thread_refresh = function(): ()
 			thread_refresh(cx)
 		end
 	end)
+end
+
+local function thread_note_dirty(path: any, dirty: any): boolean
+	local key = worktree.canonical_path(tostring(path or ""))
+	if not worktree.meta_key_ok(key) then
+		return false
+	end
+	local value = dirty == true
+	local old = thread_dirty_cache[key]
+	local changed = old == nil or old.dirty ~= value
+	thread_dirty_cache[key] = { dirty = value, at = os.time() }
+	return changed
+end
+
+local function thread_request_dirty(path: any): ()
+	local key = worktree.canonical_path(tostring(path or ""))
+	if not worktree.meta_key_ok(key) or thread_dirty_inflight[key] then
+		return
+	end
+	local cached = thread_dirty_cache[key]
+	if cached and os.time() - cached.at < THREAD_DIRTY_TTL_S then
+		return
+	end
+	thread_dirty_inflight[key] = true
+	git.checkout_dirty(key, function(dirty: boolean)
+		thread_dirty_inflight[key] = nil
+		if thread_note_dirty(key, dirty) and type(schedule_thread_refresh) == "function" then
+			schedule_thread_refresh()
+		end
+	end)
+end
+
+local function thread_agent_states(cx: any): { [number]: string }
+	local out: { [number]: string } = {}
+	if not cx then
+		return out
+	end
+	local ok_get, agents_cx = pcall(function()
+		return cx.agents
+	end)
+	if not ok_get or agents_cx == nil then
+		return out
+	end
+	local ok, agents = pcall(function()
+		return agents_cx:list()
+	end)
+	if not ok or type(agents) ~= "table" then
+		return out
+	end
+	local pane_tabs: { [any]: any } = {}
+	local ok_p, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_p and type(panes) == "table" then
+		for _, pane in panes do
+			if type(pane) == "table" and pane.pane ~= nil and pane.tab ~= nil then
+				pane_tabs[pane.pane] = pane.tab
+			end
+		end
+	end
+	local rank: { [string]: number } = { working = 4, waiting_input = 3, idle = 2, exited = 1 }
+	for _, agent in agents do
+		if type(agent) == "table" then
+			local state = tostring(agent.state or "")
+			local tab_id = pane_tabs[agent.pane]
+			if tab_id ~= nil and rank[state] then
+				local old = out[tab_id]
+				if old == nil or (rank[state] or 0) > (rank[old] or 0) then
+					out[tab_id] = state
+				end
+			end
+		end
+	end
+	return out
 end
 
 local function load_meta_cache(): boolean
@@ -1888,6 +1965,9 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 		end
 		load_meta_cache()
 		ctx.meta = meta_cache[ctx.path] or ctx.meta
+		if thread_note_dirty(ctx.path, st.dirty == true) and type(schedule_thread_refresh) == "function" then
+			schedule_thread_refresh()
+		end
 		local branch = if type(st.branch) == "string" then st.branch else ""
 		local pr_key = if util.repo_ok(ctx.repo) and branch ~= "" then ctx.repo .. "\0" .. branch else ""
 		if pr_key == "" then
@@ -2047,23 +2127,14 @@ local function panel_has_step(steps: { string }, want: string): boolean
 end
 
 local function panel_steps_ok(steps: any, ctx: any): { string }?
-	if type(steps) ~= "table" or #steps == 0 or #steps > 4 then
+	if type(ctx) ~= "table" then
 		return nil
 	end
-	local copy: { string } = {}
-	for i, step in steps do
-		if step == "commit" or step == "push" then
-			copy[i] = step
-		elseif step == "pr" then
-			if ctx == nil or ctx.can_pr ~= true or not util.repo_ok(ctx.repo) or branch_panel.pr ~= nil then
-				return nil
-			end
-			copy[i] = "pr"
-		else
-			return nil
-		end
-	end
-	return copy
+	return git.panel_steps_valid(steps, {
+		canPr = ctx.can_pr == true,
+		repoOk = util.repo_ok(ctx.repo),
+		pr = branch_panel.pr,
+	})
 end
 
 local function panel_run_flow(steps: any, ctx: any, st: any): ()
@@ -2137,6 +2208,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any): ()
 					st.ahead = 0
 					st.behind = 0
 				end
+				thread_note_dirty(path, st.dirty == true)
 			end
 			local number: number? = nil
 			if pr_url then
@@ -2523,6 +2595,7 @@ local function build_thread_model(cx: any): any
 	if ok_panes and type(raw_panes) == "table" then
 		panes = raw_panes
 	end
+	local agent_states_by_tab = thread_agent_states(cx)
 	local active_tab = active_tab_id(cx)
 	local entries = worktree.entries()
 	local entries_sorted = table.clone(entries)
@@ -2535,6 +2608,8 @@ local function build_thread_model(cx: any): any
 		if type(tab) == "table" and type(tab.id) == "number" then
 			local cwd = thread_tab_cwd(tab, panes)
 			local entry_path, meta, key = thread_match_project(cwd, entries_sorted)
+			local agent_state = tostring(agent_states_by_tab[tab.id] or "")
+			local tab_busy = tab.busy == true or agent_state == "working" or agent_state == "waiting_input"
 			-- Grouping is based only on the tab's own checkout. The focused
 			-- branch-panel context is deliberately not used here: clicking a
 			-- tab must not reclassify that tab into another project group.
@@ -2579,8 +2654,10 @@ local function build_thread_model(cx: any): any
 					table.insert(parts, base)
 				end
 			end
-			if tab.busy == true then
+			if agent_state == "working" or tab.busy == true then
 				table.insert(parts, "working")
+			elseif agent_state == "waiting_input" then
+				table.insert(parts, "waiting")
 			end
 			if #parts == 0 and type(tab.program) == "string" and tab.program ~= "" then
 				table.insert(parts, worktree.safe_text(util.basename(tab.program), 40))
@@ -2604,6 +2681,18 @@ local function build_thread_model(cx: any): any
 			local can_settle = settle_path ~= ""
 				and type(meta) == "table"
 				and meta.settledAt == nil
+			local dirty_path = settle_path
+			if dirty_path == "" and type(meta) == "table" and cwd ~= "" and worktree.meta_key_ok(cwd) then
+				dirty_path = cwd
+			end
+			local dirty = false
+			if dirty_path ~= "" then
+				local cached = thread_dirty_cache[dirty_path]
+				if cached then
+					dirty = cached.dirty == true
+				end
+				thread_request_dirty(dirty_path)
+			end
 			table.insert(group.rows, {
 				tab = tab.id,
 				pane = tab.pane,
@@ -2619,7 +2708,9 @@ local function build_thread_model(cx: any): any
 				title = title,
 				meta = table.concat(parts, " · "),
 				active = is_active,
-				busy = tab.busy == true,
+				busy = tab_busy,
+				agentState = agent_state,
+				dirty = dirty,
 			})
 		end
 	end
@@ -2672,6 +2763,8 @@ local function build_thread_model(cx: any): any
 						meta = row.meta,
 						active = row.active,
 						busy = row.busy,
+						agentState = row.agentState,
+						dirty = row.dirty == true,
 					})
 				end
 			end
