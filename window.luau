@@ -27,6 +27,7 @@ local thread_panel = {
 }
 local thread_refresh: any = nil
 local schedule_thread_refresh: any = nil
+local thread_close_tab: any = nil
 local thread_refresh_pending = false
 local ensure_git_tasks_all_tabs: any = nil
 local ensure_git_tasks_in_tab: any = nil
@@ -38,8 +39,6 @@ local git_folder_inflight: { [string]: boolean } = {}
 local git_check_gen = 0
 local auto_tasks_panes: { [number]: number } = {}
 local dismissed_tabs: { [number]: boolean } = {}
-local tasks_width_share: { [number]: number } = {}
-local tasks_adjusting: { [number]: boolean } = {}
 local last_focused_pane: number? = nil
 local last_active_tab: number? = nil
 
@@ -130,64 +129,6 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 	end
 end
 
-local function adjust_tasks_cols_loop(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, attempt: number): ()
-	if attempt >= 4 then
-		tasks_adjusting[pane] = nil
-		return
-	end
-	read_block_dims(cx, { [pane] = true }, function(dims: any, live_cx: WindowCx)
-		if unloaded then
-			tasks_adjusting[pane] = nil
-			return
-		end
-		local ok_pane, info = pcall(function()
-			return live_cx.session:pane(pane)
-		end)
-		if not ok_pane or type(info) ~= "table" or info.tab ~= tab_id then
-			tasks_adjusting[pane] = nil
-			return
-		end
-		local dim = dims[pane]
-		if not dim then
-			tasks_adjusting[pane] = nil
-			return
-		end
-		local delta = TASKS_TARGET_COLS - dim.cols
-		if delta == 0 then
-			tasks_adjusting[pane] = nil
-			return
-		end
-		if delta > 4 then
-			delta = 4
-		elseif delta < -4 then
-			delta = -4
-		end
-		local direction = if tasks_second then "left" else "right"
-		local ok_resize, moved = pcall(function()
-			return live_cx.layout:resize(pane, direction, delta)
-		end)
-		if not ok_resize or not moved then
-			tasks_adjusting[pane] = nil
-			return
-		end
-		tern.timer(80, function(next_cx: WindowCx?)
-			if next_cx and not unloaded then
-				adjust_tasks_cols_loop(next_cx, tab_id, pane, tasks_second, attempt + 1)
-			else
-				tasks_adjusting[pane] = nil
-			end
-		end)
-	end)
-end
-
-local function adjust_tasks_cols(cx: WindowCx, tab_id: number, pane: number, tasks_second: boolean, _attempt: number?): ()
-	if tasks_adjusting[pane] then
-		return
-	end
-	tasks_adjusting[pane] = true
-	adjust_tasks_cols_loop(cx, tab_id, pane, tasks_second, 0)
-end
-
 local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, ratio: number, focus: boolean?): number?
 	local ok, created = pcall(function()
 		return cx:new_block(KIND, nil, "beside", {
@@ -201,12 +142,6 @@ local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, 
 		return nil
 	end
 	auto_tasks_panes[created] = tab_id
-	tasks_width_share[created] = ratio
-	tern.timer(120, function(late_cx: WindowCx?)
-		if late_cx and not unloaded then
-			adjust_tasks_cols(late_cx, tab_id, created, true, 0)
-		end
-	end)
 	return created
 end
 
@@ -391,8 +326,6 @@ tern.on("pane_closed", function(ev: any)
 	if type(pane) ~= "number" then
 		return
 	end
-	tasks_width_share[pane] = nil
-	tasks_adjusting[pane] = nil
 	local tab = auto_tasks_panes[pane]
 	if tab then
 		auto_tasks_panes[pane] = nil
@@ -559,90 +492,6 @@ local function tab_has_git_tasks(cx: WindowCx, tab_id: number): boolean
 	return false
 end
 
-local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number, settled: boolean?): ()
-	local ok, layout = pcall(function()
-		return cx.session:layout(tab_id)
-	end)
-	if not ok or type(layout) ~= "table" or type(layout.root) ~= "table" then
-		return
-	end
-	local found: { split: number, tasks: number, sibling: number, tasks_second: boolean, ratio: number }? = nil
-	local function find_split(node: any): boolean
-		if type(node) ~= "table" then
-			return false
-		end
-		local first = node[1]
-		local second = node[2]
-		if node.split == "right" and type(node.id) == "number" and type(first) == "table" and type(second) == "table" then
-			local first_pane = type(first.pane) == "number" and first.pane or nil
-			local second_pane = type(second.pane) == "number" and second.pane or nil
-			if first_pane and second_pane then
-				if pane_is_git_tasks(cx, second_pane) then
-					found = {
-						split = node.id,
-						tasks = second_pane,
-						sibling = first_pane,
-						tasks_second = true,
-						ratio = tonumber(node.ratio) or 0.5,
-					}
-					return true
-				end
-				if pane_is_git_tasks(cx, first_pane) then
-					found = {
-						split = node.id,
-						tasks = first_pane,
-						sibling = second_pane,
-						tasks_second = false,
-						ratio = tonumber(node.ratio) or 0.5,
-					}
-					return true
-				end
-			end
-		end
-		return find_split(node[1]) or find_split(node[2])
-	end
-	if not find_split(layout.root) or found == nil then
-		return
-	end
-	local info = found
-	local cached_share = tasks_width_share[info.tasks]
-	if cached_share then
-		local first_ratio = if info.tasks_second then 1 - cached_share else cached_share
-		if math.abs(first_ratio - info.ratio) > 0.002 then
-			pcall(function()
-				cx.layout:set_ratio(tab_id, info.split, first_ratio)
-			end)
-			adjust_tasks_cols(cx, tab_id, info.tasks, info.tasks_second, 0)
-		end
-		return
-	end
-	if settled ~= true then
-		tern.timer(120, function(late_cx: WindowCx?)
-			if not late_cx or unloaded or active_tab_id(late_cx) ~= tab_id then
-				return
-			end
-			enforce_tasks_pane_size(late_cx, tab_id, true)
-		end)
-		return
-	end
-	read_block_dims(cx, { [info.tasks] = true, [info.sibling] = true }, function(dims: any, live_cx: WindowCx)
-		if unloaded or active_tab_id(live_cx) ~= tab_id then
-			return
-		end
-		local task_dim = dims[info.tasks]
-		local sibling_dim = dims[info.sibling]
-		if not task_dim or not sibling_dim then
-			return
-		end
-		local share = tasks_share_for_cols(sibling_dim.cols + task_dim.cols)
-		tasks_width_share[info.tasks] = share
-		local first_ratio = if info.tasks_second then 1 - share else share
-		pcall(function()
-			live_cx.layout:set_ratio(tab_id, info.split, first_ratio)
-		end)
-		adjust_tasks_cols(live_cx, tab_id, info.tasks, info.tasks_second, 0)
-	end)
-end
 
 local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
 	local ok, focused = pcall(function()
@@ -715,7 +564,6 @@ local function ensure_active_tab(cx: WindowCx): ()
 		return
 	end
 	if tab_has_git_tasks(cx, active) then
-		enforce_tasks_pane_size(cx, active)
 		return
 	end
 	local focused, pane = focused_pane_and_cwd(cx)
@@ -783,24 +631,10 @@ ensure_git_tasks_all_tabs = function(cx: WindowCx, force: boolean?): ()
 	ensure_active_tab(cx)
 end
 
-tern.on("split_resized", function(ev: any, cx: WindowCx)
-	if type(ev) ~= "table" or type(ev.tab) ~= "number" then
-		return
-	end
-	if active_tab_id(cx) == ev.tab then
-		enforce_tasks_pane_size(cx, ev.tab)
-	end
-end)
-
 tern.on("focus", function(ev: any, cx: WindowCx)
 	local pane = if type(ev) == "table" then ev.pane else nil
 	local active_now = active_tab_id(cx)
 	if active_now ~= nil then
-		if last_active_tab ~= nil and last_active_tab ~= active_now then
-			for tasks_pane in tasks_width_share do
-				tasks_width_share[tasks_pane] = nil
-			end
-		end
 		last_active_tab = active_now
 	end
 	local previous = last_focused_pane
@@ -1456,6 +1290,49 @@ local function thread_toast(live_cx: any, level: string, text: string, sub: stri
 	end
 end
 
+local function thread_expand_settled(): ()
+	if not thread_panel.collapsedSettled then
+		return
+	end
+	thread_panel.collapsedSettled = false
+	thread_panel.model_sig = ""
+	pcall(function()
+		tern.kv.set("settledPanelCollapsed", false)
+	end)
+end
+
+local function thread_settle_plain(cx: any, item: any): ()
+	thread_expand_settled()
+	local cwd = tostring(item.cwd or "")
+	if worktree.meta_key_ok(cwd) then
+		local record = {
+			path = cwd,
+			repo = tostring(item.project or "No project"),
+			repoRoot = cwd,
+			displayName = tostring(item.title or "Thread"),
+			branch = tostring(item.branch or ""),
+			settledAt = os.time(),
+			settledReason = "manual",
+			worktreeDeleted = false,
+			branchDeleted = false,
+			note = "tab closed",
+		}
+		local pr_number = tonumber(item.prNumber)
+		if pr_number and pr_number > 0 then
+			record.prNumber = pr_number
+			record.prState = tostring(item.prState or "")
+			record.prUrl = tostring(item.prUrl or "")
+		end
+		worktree.upsert_settled(record)
+	end
+	thread_close_tab(cx, item)
+	thread_toast(cx, "success", "Thread settled")
+	thread_panel.model_sig = ""
+	if type(schedule_thread_refresh) == "function" then
+		schedule_thread_refresh()
+	end
+end
+
 local function thread_run_settle(cx: any, path: any): ()
 	if branch_panel.unloaded or not cx then
 		return
@@ -1528,6 +1405,9 @@ local function thread_run_settle(cx: any, path: any): ()
 			panel_set_notice(tone, text .. (if sub and sub ~= "" then "; " .. sub else ""))
 		else
 			thread_toast(live_cx or cx, level, text, sub)
+		end
+		if not err and not (result and result.active == true) then
+			thread_expand_settled()
 		end
 		load_meta_cache()
 		if matches_branch and panel_publish then
@@ -2556,10 +2436,6 @@ local function build_thread_model(cx: any): any
 	table.sort(entries_sorted, function(a, b)
 		return #a.path > #b.path
 	end)
-	local focused_repo = ""
-	if branch_panel.context then
-		focused_repo = tostring(branch_panel.context.repo or "")
-	end
 	local groups: { [string]: any } = {}
 	local group_list: { any } = {}
 	for _, tab in tabs do
@@ -2636,7 +2512,14 @@ local function build_thread_model(cx: any): any
 				tab = tab.id,
 				pane = tab.pane,
 				path = settle_path,
-				canSettle = can_settle,
+				cwd = cwd,
+				project = group.label,
+				branch = if tab.id == active_tab and branch_panel.state and type(branch_panel.state.branch) == "string"
+					then worktree.safe_text(branch_panel.state.branch, 200)
+					else "",
+				prNumber = if type(meta) == "table" then meta.prNumber else nil,
+				prState = if type(meta) == "table" then meta.prState else nil,
+				prUrl = if type(meta) == "table" then meta.prUrl else nil,
 				title = title,
 				meta = table.concat(parts, " · "),
 				active = is_active,
@@ -2644,21 +2527,18 @@ local function build_thread_model(cx: any): any
 			})
 		end
 	end
+	-- Group order must not depend on the focused or active tab, otherwise
+	-- clicking between tabs reorders the sidebar.
 	table.sort(group_list, function(a, b)
-		local a_focus = focused_repo ~= "" and a.label == focused_repo
-		local b_focus = focused_repo ~= "" and b.label == focused_repo
-		if a_focus ~= b_focus then
-			return a_focus
-		end
 		local a_none = a.key == "~none"
 		local b_none = b.key == "~none"
 		if a_none ~= b_none then
 			return not a_none
 		end
-		if a.active ~= b.active then
-			return a.active
+		if a.label ~= b.label then
+			return a.label < b.label
 		end
-		return a.label < b.label
+		return tostring(a.key) < tostring(b.key)
 	end)
 	local items: { any } = {}
 	local shown_threads = 0
@@ -2685,6 +2565,12 @@ local function build_thread_model(cx: any): any
 						tab = row.tab,
 						pane = row.pane,
 						path = row.path,
+						cwd = row.cwd,
+						project = row.project,
+						branch = row.branch,
+						prNumber = row.prNumber,
+						prState = row.prState,
+						prUrl = row.prUrl,
 						canSettle = row.canSettle == true,
 						title = row.title,
 						meta = row.meta,
@@ -2766,7 +2652,7 @@ local function thread_action_item(value: string, prefix: string): any
 	return thread_resolve_item(index_s, tab_s)
 end
 
-local function thread_close_tab(cx: any, item: any): ()
+thread_close_tab = function(cx: any, item: any): ()
 	if not cx then
 		return
 	end
@@ -2833,9 +2719,8 @@ local function thread_event(ev: any, cx: any): ()
 		if type(meta) == "table" then
 			thread_run_settle(cx, path)
 		else
-			-- No worktree to clean up: settling dismisses the thread tab.
-			thread_close_tab(cx, settle_item)
-			thread_toast(cx, "success", "Thread settled")
+			-- No worktree to clean up: record the settled thread and dismiss its tab.
+			thread_settle_plain(cx, settle_item)
 		end
 		return
 	end
