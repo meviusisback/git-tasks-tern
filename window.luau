@@ -2350,10 +2350,24 @@ local function panel_run_merge(method: any, cx: any): ()
 			if branch_panel.unloaded or not cx2 then
 				return
 			end
-			panel_refresh(cx2, { force_pr = true })
-			if not err and type(settle_scan) == "function" then
-				settle_scan(cx2, { retry = true, path = path })
+			if not err then
+				git.fetch_base(path, base, function()
+					if branch_panel.unloaded then
+						return
+					end
+					tern.timer(0, function(cx3: any)
+						if branch_panel.unloaded or not cx3 then
+							return
+						end
+						panel_refresh(cx3, { force_pr = true })
+						if type(settle_scan) == "function" then
+							settle_scan(cx3, { retry = true, path = path })
+						end
+					end)
+				end)
+				return
 			end
+			panel_refresh(cx2, { force_pr = true })
 		end)
 	end)
 end

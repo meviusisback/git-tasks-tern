@@ -825,6 +825,22 @@ function git.checkout_dirty(path: string, cb: (boolean) -> ()): ()
 	end)
 end
 
+-- Fetches the PR base branch so base-ahead checks are not fooled by a stale
+-- remote-tracking ref after a merge. Always calls cb(ok).
+function git.fetch_base(path: string, base: string?, cb: (boolean) -> ()): ()
+	local ref = util.trim(tostring(base or ""))
+	ref = string.gsub(ref, "^origin/", "")
+	if type(path) ~= "string" or path == "" or string.find(path, "[\r\n]")
+		or ref == "" or not util.base_ref_ok(ref) then
+		cb(false)
+		return
+	end
+	run({ "git", "-C", path, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", ref }, 30000, function(result: any)
+		cb(type(result) == "table" and not result.spawn_error and not result.timed_out
+			and (tonumber(result.status) or 1) == 0)
+	end)
+end
+
 function git.checkout_state(path: string, item: any, cb: (any) -> ()): ()
 	if not path or path == "" or string.find(path, "[\r\n]") then
 		cb(git.parse_checkout_state(""))
@@ -1191,6 +1207,10 @@ function git.flow_for_state(state: any, opts: any?): any
 	local dirty = state.dirty == true
 	local ahead = tonumber(state.ahead) or 0
 	local unpushed = state.upstream == "" or ahead > 0
+	local base_known = type(state.base) == "string" and state.base ~= ""
+	local base_ahead = math.max(0, tonumber(state.base_ahead) or 0)
+	local new_commits = base_ahead > 0 or not base_known
+	local base_label = string.gsub(tostring(state.base or ""), "^origin/", "")
 	if dirty then
 		if pr or not can_pr then
 			return { kind = "commit-push", label = "Commit & push", steps = { "commit", "push" } }
@@ -1209,13 +1229,18 @@ function git.flow_for_state(state: any, opts: any?): any
 		}
 	end
 	if unpushed then
-		if not can_pr then
+		if not can_pr or not new_commits then
 			return { kind = "push", label = "Push", steps = { "push" } }
 		end
 		return { kind = "push-pr", label = "Push & create PR", steps = { "push", "pr" } }
 	end
 	if not can_pr then
 		return { kind = "unavailable", label = "Up to date", hint = "No GitHub PR available", steps = {} }
+	end
+	if not new_commits then
+		local hint = if base_label ~= "" then "No commits ahead of " .. base_label .. " for a pull request"
+			else "No commits to open a pull request"
+		return { kind = "unavailable", label = "Up to date", hint = hint, steps = {} }
 	end
 	return { kind = "create-pr", label = "Create PR", steps = { "pr" } }
 end
@@ -1300,17 +1325,57 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					next_step()
 				end)
 			end
-			git.collect_pr_info(path, base_full, function(info: any)
-				git.agent_pr_description(path, branch, base, item, {
-					info = info,
-					agentCommand = o.agentCommand,
-				}, function(body: string?, err: string?)
-					if err or not body or body == "" then
-						fail(err or "PR description agent failed")
+			local function with_info()
+				git.collect_pr_info(path, base_full, function(info: any)
+					git.agent_pr_description(path, branch, base, item, {
+						info = info,
+						agentCommand = o.agentCommand,
+					}, function(body: string?, err: string?)
+						if err or not body or body == "" then
+							fail(err or "PR description agent failed")
+							return
+						end
+						create_pr(body)
+					end)
+				end)
+			end
+			local refs: { string } = {}
+			local seen_refs: { [string]: boolean } = {}
+			local function add_ref(ref: string)
+				ref = util.trim(ref)
+				if ref ~= "" and util.base_ref_ok(ref) and not seen_refs[ref] then
+					seen_refs[ref] = true
+					table.insert(refs, ref)
+				end
+			end
+			add_ref(base_full)
+			add_ref(base)
+			for _, ref in git.base_candidates(item) do
+				add_ref(ref)
+			end
+			local function check_base(index: number)
+				local ref = refs[index]
+				if not ref then
+					-- No resolvable base ref: let gh apply the repository default.
+					with_info()
+					return
+				end
+				run({ "git", "-C", path, "rev-list", "--count", ref .. "..HEAD", "--" }, 15000, function(result: any)
+					if type(result) == "table" and not result.spawn_error and not result.timed_out
+						and (tonumber(result.status) or 1) == 0 then
+						local count = math.max(0, tonumber(util.trim(tostring(result.stdout or ""))) or 0)
+						if count == 0 then
+							fail("no commits between " .. util.safe_text(ref, 120) .. " and " .. branch .. " to create a pull request")
+							return
+						end
+						with_info()
 						return
 					end
-					create_pr(body)
+					check_base(index + 1)
 				end)
+			end
+			git.fetch_base(path, base_full, function()
+				check_base(1)
 			end)
 		else
 			fail("unknown flow step: " .. tostring(step))
@@ -1374,14 +1439,17 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 			local ahead = tonumber(st.ahead) or 0
 			local unpushed = st.upstream == "" or ahead > 0
 			local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
+			local base_known = type(st.base) == "string" and st.base ~= ""
+			local new_commits = base_ahead > 0 or not base_known
 			local new_flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
-			if dirty or unpushed then
+			if dirty then
 				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
 			end
-			if base_ahead > 0 then
-				if can_pr then
-					return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
-				end
+			if unpushed and new_commits then
+				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
+			end
+			if new_commits and can_pr then
+				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
 			end
 			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
 			return { kind = "open-pr", label = label, url = pr.url or "", prNumber = pnum, steps = {} }
@@ -1442,6 +1510,8 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 		local pr_done = has_pr and (pstate == "MERGED" or pstate == "CLOSED")
 		local can_new_pr = can_pr and (not has_pr or pr_done)
 		local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
+		local base_known = type(st.base) == "string" and st.base ~= ""
+		local has_new_commits = base_ahead > 0 or not base_known
 		local merge_blocked = pr_open and (pr.isDraft == true
 			or string.upper(tostring(pr.mergeable or "")) == "CONFLICTING")
 		if dirty then
@@ -1452,10 +1522,10 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 			end
 		elseif unpushed then
 			table.insert(out, { id = "push", label = "Push" })
-			if can_new_pr then
+			if can_new_pr and has_new_commits then
 				table.insert(out, { id = "push-pr", label = "Push & create PR" })
 			end
-		elseif can_new_pr and (not has_pr or base_ahead > 0) then
+		elseif can_new_pr and has_new_commits then
 			table.insert(out, { id = "pr", label = "Create PR" })
 		end
 		if pr_open and not merge_blocked and not dirty and not unpushed then

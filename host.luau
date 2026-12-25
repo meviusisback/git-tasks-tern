@@ -4200,8 +4200,29 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				state.pendingMerge = nil
 				state.err = nil
 				cx:toast("success", "Merged " .. util.item_ref(item) .. " (" .. method .. ")")
-				fetch_detail(state, item)
-				refresh_item_repo(state, item)
+				local path = state.detailWorktree
+				local base = tostring(item.baseRefName or "")
+				if base == "" and type(state.detailCheckout) == "table" then
+					base = tostring(state.detailCheckout.base or "")
+				end
+				if base == "" then
+					base = "main"
+				end
+				local function refresh_after_merge()
+					if not alive(state) or state.detailGen ~= gen or state.detailItem ~= item then
+						return
+					end
+					fetch_detail(state, item)
+					refresh_item_repo(state, item)
+					cx:render()
+				end
+				if type(path) == "string" and path ~= "" then
+					git.fetch_base(path, base, function()
+						refresh_after_merge()
+					end)
+				else
+					refresh_after_merge()
+				end
 			end
 			cx:render()
 		end)
