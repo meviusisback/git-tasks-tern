@@ -25,6 +25,14 @@ local settled_panel = {
 local settled_refresh: any = nil
 local ensure_git_tasks_all_tabs: any = nil
 local ensure_git_tasks_in_tab: any = nil
+local TASKS_PANEL_RATIO = 0.44
+local GIT_FOLDER_TTL_S = 5
+local git_folder_cache: { [string]: { ok: boolean, at: number } } = {}
+local git_folder_inflight: { [string]: boolean } = {}
+local git_check_gen = 0
+local auto_tasks_panes: { [number]: number } = {}
+local dismissed_tabs: { [number]: boolean } = {}
+local last_focused_pane: number? = nil
 
 local meta_cache: { [string]: any } = {}
 local auto_tab_names: { [number]: string } = {}
@@ -184,10 +192,31 @@ tern.on("cwd", function(_ev: any, cx: WindowCx)
 	if load_meta_cache() then
 		sync_open_tabs(cx)
 	end
+	if type(ensure_git_tasks_all_tabs) == "function" then
+		ensure_git_tasks_all_tabs(cx)
+	end
+end)
+
+tern.on("pane_closed", function(ev: any)
+	local pane = if type(ev) == "table" then ev.pane else nil
+	if type(pane) ~= "number" then
+		return
+	end
+	local tab = auto_tasks_panes[pane]
+	if tab then
+		auto_tasks_panes[pane] = nil
+		dismissed_tabs[tab] = true
+	end
 end)
 
 tern.on("tab_closed", function(ev: any)
 	auto_tab_names[ev.tab] = nil
+	dismissed_tabs[ev.tab] = nil
+	for pane, tab in auto_tasks_panes do
+		if tab == ev.tab then
+			auto_tasks_panes[pane] = nil
+		end
+	end
 end)
 
 tern.on("unload", function(_cx: WindowCx)
@@ -240,10 +269,20 @@ local function open_tasks(cx: WindowCx)
 	end
 	local target = preferred or any_pane
 	if target then
+		local tab = nil
+		pcall(function()
+			local pane = cx.session:pane(target)
+			tab = pane and pane.tab
+		end)
+		if type(tab) == "number" then
+			dismissed_tabs[tab] = nil
+		end
+		auto_tasks_panes[target] = nil
 		cx.layout:focus(target)
 		return
 	end
-	if cx:new_block(KIND, nil, "beside") == nil then
+	local created = cx:new_block(KIND, nil, "beside", { dir = "right", ratio = TASKS_PANEL_RATIO })
+	if created == nil then
 		cx:toast("error", "Git Tasks is not loaded on this host", "Install the plugin where your panes run.")
 	end
 end
@@ -321,9 +360,18 @@ local function split_tasks_into_tab(cx: WindowCx, tab: any): boolean
 		return false
 	end
 	local ok, created = pcall(function()
-		return cx.layout:split(target, "right", { block = KIND })
+		return cx:new_block(KIND, nil, "beside", {
+			target = target,
+			dir = "right",
+			ratio = TASKS_PANEL_RATIO,
+			focus = false,
+		})
 	end)
-	return ok and created ~= nil
+	if not ok or created == nil then
+		return false
+	end
+	auto_tasks_panes[created] = tab.id
+	return true
 end
 
 local function active_tab_id(cx: WindowCx): number?
@@ -342,12 +390,70 @@ local function active_tab_id(cx: WindowCx): number?
 	return nil
 end
 
-local function ensure_active_tab(cx: WindowCx): ()
-	if not persist_tabs_enabled() then
+local function enforce_tasks_pane_size(cx: WindowCx, tab_id: number): ()
+	local ok, layout = pcall(function()
+		return cx.session:layout(tab_id)
+	end)
+	if not ok or type(layout) ~= "table" or type(layout.root) ~= "table" then
 		return
 	end
-	local active = active_tab_id(cx)
-	if active == nil then
+	local tasks_pane: number? = nil
+	local function find_tasks(node: any): boolean
+		if type(node) ~= "table" then
+			return false
+		end
+		if type(node.pane) == "number" and pane_is_git_tasks(cx, node.pane) then
+			tasks_pane = node.pane
+			return true
+		end
+		return find_tasks(node[1]) or find_tasks(node[2])
+	end
+	if not find_tasks(layout.root) or tasks_pane == nil then
+		return
+	end
+	local function set_split(node: any): boolean
+		if type(node) ~= "table" then
+			return false
+		end
+		local first = node[1]
+		local second = node[2]
+		if type(node.id) == "number" and type(first) == "table" and type(second) == "table" then
+			if type(second.pane) == "number" and second.pane == tasks_pane and type(first.pane) == "number" then
+				pcall(function()
+					cx.layout:set_ratio(tab_id, node.id, 1 - TASKS_PANEL_RATIO)
+				end)
+				return true
+			end
+			if type(first.pane) == "number" and first.pane == tasks_pane and type(second.pane) == "number" then
+				pcall(function()
+					cx.layout:set_ratio(tab_id, node.id, TASKS_PANEL_RATIO)
+				end)
+				return true
+			end
+		end
+		return set_split(node[1]) or set_split(node[2])
+	end
+	set_split(layout.root)
+end
+
+local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
+	local ok, focused = pcall(function()
+		return cx.session:focused()
+	end)
+	if not ok or type(focused) ~= "number" then
+		return nil, nil
+	end
+	local ok_pane, pane = pcall(function()
+		return cx.session:pane(focused)
+	end)
+	if ok_pane and type(pane) == "table" then
+		return focused, pane
+	end
+	return focused, nil
+end
+
+local function ensure_tab_has_tasks(cx: WindowCx, active: number): ()
+	if dismissed_tabs[active] or tab_has_git_tasks(cx, active) then
 		return
 	end
 	local ok, tabs = pcall(function()
@@ -358,18 +464,70 @@ local function ensure_active_tab(cx: WindowCx): ()
 	end
 	for _, tab in tabs do
 		if type(tab) == "table" and tab.id == active then
-			if tab_has_git_tasks(cx, tab.id) then
-				return
-			end
-			local original = cx.session:focused()
-			if split_tasks_into_tab(cx, tab) and type(original) == "number" then
-				pcall(function()
-					cx.layout:focus(original)
-				end)
-			end
+			split_tasks_into_tab(cx, tab)
 			return
 		end
 	end
+end
+
+local function ensure_active_tab(cx: WindowCx): ()
+	if not persist_tabs_enabled() then
+		return
+	end
+	local active = active_tab_id(cx)
+	if active == nil or dismissed_tabs[active] then
+		return
+	end
+	if tab_has_git_tasks(cx, active) then
+		enforce_tasks_pane_size(cx, active)
+		return
+	end
+	local focused, pane = focused_pane_and_cwd(cx)
+	if type(pane) ~= "table" or pane_is_git_tasks(cx, focused) then
+		return
+	end
+	if pane.kind ~= "terminal" and pane.kind ~= "agent" then
+		return
+	end
+	local cwd = pane.cwd
+	if type(cwd) ~= "string" or cwd == "" or cwd == "/" then
+		return
+	end
+	local now = os.time()
+	local cached = git_folder_cache[cwd]
+	if cached and now - cached.at < GIT_FOLDER_TTL_S then
+		if cached.ok then
+			ensure_tab_has_tasks(cx, active)
+		end
+		return
+	end
+	if git_folder_inflight[cwd] then
+		return
+	end
+	git_folder_inflight[cwd] = true
+	git_check_gen += 1
+	local gen = git_check_gen
+	git.toplevel(cwd, function(root: string?, err: string?)
+		git_folder_inflight[cwd] = nil
+		local is_git = err == nil and type(root) == "string" and root ~= ""
+		git_folder_cache[cwd] = { ok = is_git, at = os.time() }
+		if not is_git then
+			return
+		end
+		tern.timer(0, function(live_cx: WindowCx?)
+			if not live_cx or unloaded or gen ~= git_check_gen then
+				return
+			end
+			if active_tab_id(live_cx) ~= active then
+				return
+			end
+			local focused_now, pane_now = focused_pane_and_cwd(live_cx)
+			if focused_now ~= focused or type(pane_now) ~= "table" or pane_now.cwd ~= cwd then
+				return
+			end
+			ensure_tab_has_tasks(live_cx, active)
+		end)
+	end)
 end
 
 ensure_git_tasks_in_tab = function(cx: WindowCx, tab_id: any): ()
@@ -389,7 +547,24 @@ ensure_git_tasks_all_tabs = function(cx: WindowCx, force: boolean?): ()
 	ensure_active_tab(cx)
 end
 
-tern.on("focus", function(_ev: any, cx: WindowCx)
+tern.on("focus", function(ev: any, cx: WindowCx)
+	local pane = if type(ev) == "table" then ev.pane else nil
+	local previous = last_focused_pane
+	if type(previous) == "number" and auto_tasks_panes[previous] then
+		local tab = auto_tasks_panes[previous]
+		local ok, still = pcall(function()
+			return cx.session:pane(previous)
+		end)
+		if not ok or still == nil then
+			auto_tasks_panes[previous] = nil
+			if type(tab) == "number" then
+				dismissed_tabs[tab] = true
+			end
+		end
+	end
+	if type(pane) == "number" then
+		last_focused_pane = pane
+	end
 	if type(ensure_git_tasks_all_tabs) == "function" then
 		ensure_git_tasks_all_tabs(cx)
 	end
@@ -405,6 +580,9 @@ tern.command({
 			tern.kv.set(PERSIST_TABS_KEY, not enabled)
 		end)
 		if not enabled then
+			for tab in dismissed_tabs do
+				dismissed_tabs[tab] = nil
+			end
 			ensure_git_tasks_all_tabs(cx, true)
 		end
 	end,

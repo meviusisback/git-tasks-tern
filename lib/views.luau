@@ -656,7 +656,7 @@ function views.list(state: any, cx: BlockCx): BlockView
 	}))
 	table.insert(main_children, with_key(ui.node("row", {
 		key = "controls",
-		gap = "sm",
+		gap = "xs",
 		align = "center",
 		wrap = true,
 	}, controls), "controls"))
