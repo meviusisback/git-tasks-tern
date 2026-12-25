@@ -5,8 +5,13 @@
 local MAX_ITEMS = 64
 local MAX_SETTLED = 20
 
+-- Item metadata for the context menu built in event(). Keys are stable item
+-- indices from the last update; values carry only display/action flags.
+local item_info = {}
+
 local function update(ui, model)
 	local items = if type(model) == "table" and type(model.items) == "table" then model.items else {}
+	local info = {}
 	local active_count = if type(model) == "table" then tonumber(model.activeCount) or 0 else 0
 	ui.text("activeCount", tostring(active_count))
 	ui.classes("empty", "ts-empty" .. (if #items > 0 then " ts-hidden" else ""))
@@ -18,6 +23,12 @@ local function update(ui, model)
 			local active = item.active == true
 			local busy = item.busy == true
 			local collapsed = item.collapsed == true
+			info[i] = {
+				kind = if is_group then "group" else "thread",
+				collapsed = collapsed,
+				canSettle = item.canSettle == true,
+				tab = item.tab,
+			}
 			local cls = "ts-item " .. (if is_group then "ts-group" else "ts-thread")
 			if active then
 				cls ..= " is-active"
@@ -95,6 +106,7 @@ local function update(ui, model)
 	local more = if type(settled) == "table" then tonumber(settled.more) or 0 else 0
 	ui.classes("settledMore", "ts-more" .. (if more > 0 then "" else " ts-hidden"))
 	ui.text("settledMore", if more > 0 then "+" .. tostring(more) .. " more" else "")
+	item_info = info
 end
 
 return {
@@ -120,6 +132,7 @@ return {
 			ui.classes(key, "ts-item ts-hidden")
 			ui.attr(key, "type", "button")
 			ui.bind(key, "click")
+			ui.bind(key, "contextmenu")
 			ui.el("chev" .. tostring(i), key, "span")
 			ui.classes("chev" .. tostring(i), "ts-chev")
 			ui.el("dot" .. tostring(i), key, "span")
@@ -173,10 +186,65 @@ return {
 	end,
 	update = update,
 	event = function(ui, ev)
-		if ev.ev ~= "click" then
+		local event_name = tostring(ev.ev or "")
+		local key = tostring(ev.key or "")
+		if event_name == "contextmenu" then
+			local item_index = string.match(key, "^item(%d+)$")
+			if not item_index then
+				return
+			end
+			local index = tonumber(item_index)
+			local info = if index then item_info[index] else nil
+			if type(info) ~= "table" then
+				return
+			end
+			local rows = {}
+			local tab_suffix = if info.tab ~= nil then ":" .. tostring(info.tab) else ""
+			if info.kind == "thread" then
+				if info.canSettle == true then
+					table.insert(rows, {
+						id = "settle:" .. tostring(index) .. tab_suffix,
+						label = "Settle thread",
+					})
+				end
+				table.insert(rows, {
+					id = "close:" .. tostring(index) .. tab_suffix,
+					label = "Close tab",
+					destructive = true,
+				})
+			elseif info.kind == "group" then
+				table.insert(rows, {
+					id = "toggle:" .. tostring(index),
+					label = if info.collapsed == true then "Expand project" else "Collapse project",
+				})
+			end
+			if #rows == 0 then
+				return
+			end
+			ui.menu("root", rows, {
+				x = tonumber(ev.clientX) or 0,
+				y = tonumber(ev.clientY) or 0,
+			})
 			return
 		end
-		local key = tostring(ev.key or "")
+		if event_name == "menu" and key == "root" then
+			local value = tostring(ev.value or "")
+			local action, index_s, tab_s = string.match(value, "^(%a+):(%d+):?(%d*)$")
+			if not action or not index_s then
+				return
+			end
+			if action == "settle" then
+				ui.send("panel", "action", "settleThread:" .. index_s .. ":" .. (tab_s or ""))
+			elseif action == "close" then
+				ui.send("panel", "action", "closeTab:" .. index_s .. ":" .. (tab_s or ""))
+			elseif action == "toggle" then
+				ui.send("panel", "action", "item:" .. index_s)
+			end
+			return
+		end
+		if event_name ~= "click" then
+			return
+		end
 		if key == "settledHead" then
 			ui.send("panel", "action", "toggleSettled")
 			return

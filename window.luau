@@ -1288,7 +1288,7 @@ local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, a
 				end
 			end
 			local closed = 0
-			if type(live_cx.layout) == "table" and type(live_cx.layout.close) == "function" then
+			if live_cx and live_cx.layout ~= nil and type(live_cx.layout.close) == "function" then
 				for _, pane in matched do
 					if type(pane.pane) == "number" then
 						local ok = pcall(function()
@@ -1443,6 +1443,109 @@ local function panel_run_settle(cx: any): ()
 		tern.timer(0, function(cx2: any)
 			if cx2 then
 				panel_refresh(cx2, { force_pr = false })
+			end
+		end)
+	end)
+end
+
+local function thread_toast(live_cx: any, level: string, text: string, sub: string?): ()
+	if live_cx and live_cx.toast ~= nil and type(live_cx.toast) == "function" then
+		pcall(function()
+			live_cx:toast(level, text, sub)
+		end)
+	end
+end
+
+local function thread_run_settle(cx: any, path: any): ()
+	if branch_panel.unloaded or not cx then
+		return
+	end
+	local key = worktree.canonical_path(path)
+	if not worktree.meta_key_ok(key) then
+		thread_toast(cx, "error", "No worktree metadata to settle")
+		return
+	end
+	local matches_branch = type(branch_panel.context) == "table" and branch_panel.context.path == key
+	if matches_branch and branch_panel.busy then
+		return
+	end
+	local meta = worktree.get_meta(key)
+	if type(meta) ~= "table" then
+		thread_toast(cx, "error", "No worktree metadata to settle")
+		return
+	end
+	if meta.settledAt ~= nil then
+		thread_toast(cx, "info", "Thread already settled")
+		return
+	end
+	if matches_branch then
+		branch_panel.busy = true
+		branch_panel.busy_label = "Settling…"
+		panel_clear_notice()
+		panel_publish()
+	end
+	settle_runtime.tried[key] = nil
+	settle_runtime.active_blocked[key] = nil
+	local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
+	settle_one(cx, key, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+		if branch_panel.unloaded then
+			return
+		end
+		if matches_branch then
+			branch_panel.busy = false
+			branch_panel.busy_label = ""
+		end
+		local level = "success"
+		local text = "Thread settled"
+		local sub: string? = "Worktree cleanup queued"
+		if err then
+			level = "error"
+			text = tostring(err)
+			sub = nil
+		elseif result and result.active == true then
+			level = "warning"
+			text = "Thread has active work"
+			sub = "Stop or finish it before settling"
+		elseif result and result.queued == true then
+			level = "success"
+			text = "Thread settled"
+			sub = "Worktree cleanup queued"
+		elseif result and result.deleted == true then
+			level = "success"
+			text = "Thread settled"
+			sub = "Worktree deleted"
+		elseif result and result.settled == true then
+			level = "warning"
+			local note = tostring(result.note or "")
+			text = "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else "")
+			sub = nil
+		else
+			level = "error"
+			text = "Could not settle thread"
+			sub = nil
+		end
+		if matches_branch then
+			local tone = if err then "bad"
+				elseif result and result.active == true then "bad"
+				elseif result and result.settled == true then "ok"
+				else "bad"
+			panel_set_notice(tone, text .. (if sub and sub ~= "" then "; " .. sub else ""))
+		else
+			thread_toast(live_cx or cx, level, text, sub)
+		end
+		load_meta_cache()
+		if matches_branch and panel_publish then
+			panel_publish()
+		end
+		if live_cx and type(thread_refresh) == "function" then
+			thread_refresh(live_cx)
+		end
+		tern.timer(0, function(cx2: any)
+			if cx2 then
+				panel_refresh(cx2, { force_pr = false })
+				if type(thread_refresh) == "function" then
+					thread_refresh(cx2)
+				end
 			end
 		end)
 	end)
@@ -2436,6 +2539,7 @@ local function persist_thread_groups(): ()
 end
 
 local function build_thread_model(cx: any): any
+	load_meta_cache()
 	local tabs: { any } = {}
 	local panes: { any } = {}
 	local ok_tabs, raw_tabs = pcall(function()
@@ -2535,9 +2639,15 @@ local function build_thread_model(cx: any): any
 			if is_active then
 				group.active = true
 			end
+			local settle_path = if type(entry_path) == "string" and worktree.meta_key_ok(entry_path) then entry_path else ""
+			local can_settle = settle_path ~= ""
+				and type(meta) == "table"
+				and meta.settledAt == nil
 			table.insert(group.rows, {
 				tab = tab.id,
 				pane = tab.pane,
+				path = settle_path,
+				canSettle = can_settle,
 				title = title,
 				meta = table.concat(parts, " · "),
 				active = is_active,
@@ -2585,6 +2695,8 @@ local function build_thread_model(cx: any): any
 						kind = "thread",
 						tab = row.tab,
 						pane = row.pane,
+						path = row.path,
+						canSettle = row.canSettle == true,
 						title = row.title,
 						meta = row.meta,
 						active = row.active,
@@ -2632,6 +2744,83 @@ thread_refresh = function(cx: any): ()
 	tern.ui.update(THREAD_MOUNT_ID, model)
 end
 
+local function thread_resolve_item(index_s: any, tab_s: any): any
+	local index = tonumber(index_s)
+	if not index or index < 1 or index ~= math.floor(index) then
+		return nil
+	end
+	local expected = tonumber(tab_s)
+	local item = thread_panel.items[index]
+	if type(item) == "table" and item.kind == "thread"
+		and (expected == nil or tonumber(item.tab) == expected) then
+		return item
+	end
+	if expected ~= nil then
+		for _, candidate in thread_panel.items do
+			if type(candidate) == "table" and candidate.kind == "thread"
+				and tonumber(candidate.tab) == expected then
+				return candidate
+			end
+		end
+	end
+	return nil
+end
+
+local function thread_action_item(value: string, prefix: string): any
+	if string.sub(value, 1, #prefix) ~= prefix then
+		return nil
+	end
+	local index_s, tab_s = string.match(string.sub(value, #prefix + 1), "^(%d+):?(%d*)$")
+	if not index_s then
+		return nil
+	end
+	return thread_resolve_item(index_s, tab_s)
+end
+
+local function thread_close_tab(cx: any, item: any): ()
+	if not cx then
+		return
+	end
+	local pane = tonumber(item.pane)
+	local tab_id = tonumber(item.tab)
+	local focused_ok = false
+	if pane and cx.layout ~= nil and type(cx.layout.focus) == "function" then
+		focused_ok = pcall(function()
+			cx.layout:focus(pane)
+		end)
+	end
+	local closed = false
+	if focused_ok and tab_id ~= nil and active_tab_id(cx) == tab_id
+		and cx.command ~= nil and type(cx.command) == "function" then
+		closed = pcall(function()
+			cx:command("close_tab")
+		end)
+	end
+	if not closed and tab_id ~= nil and cx.layout ~= nil and type(cx.layout.close) == "function" then
+		local ok_panes, panes = pcall(function()
+			return cx.session:panes()
+		end)
+		if ok_panes and type(panes) == "table" then
+			local targets: { number } = {}
+			for _, candidate in panes do
+				if type(candidate) == "table" and candidate.tab == tab_id
+					and type(candidate.pane) == "number" then
+					table.insert(targets, candidate.pane)
+				end
+			end
+			for _, id in targets do
+				pcall(function()
+					cx.layout:close(id)
+				end)
+			end
+			closed = #targets > 0
+		end
+	end
+	if type(schedule_thread_refresh) == "function" then
+		schedule_thread_refresh()
+	end
+end
+
 local function thread_event(ev: any, cx: any): ()
 	if thread_panel.unloaded or type(ev) ~= "table" then
 		return
@@ -2640,6 +2829,21 @@ local function thread_event(ev: any, cx: any): ()
 		return
 	end
 	local value = tostring(ev.value or "")
+	local close_item = thread_action_item(value, "closeTab:")
+	if close_item then
+		thread_close_tab(cx, close_item)
+		return
+	end
+	local settle_item = thread_action_item(value, "settleThread:")
+	if settle_item then
+		local path = tostring(settle_item.path or "")
+		if path ~= "" and worktree.meta_key_ok(path) then
+			thread_run_settle(cx, path)
+		else
+			thread_toast(cx, "error", "No worktree metadata to settle")
+		end
+		return
+	end
 	if value == "toggleSettled" then
 		thread_panel.collapsedSettled = not thread_panel.collapsedSettled
 		pcall(function()
