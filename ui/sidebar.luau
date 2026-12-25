@@ -29,6 +29,7 @@ local function update(ui, model)
 			info[i] = {
 				kind = if is_group then "group" else "thread",
 				collapsed = collapsed,
+				busy = busy,
 				tab = item.tab,
 			}
 			ui.classes(slot, "ts-slot" .. (if active and not is_group then " is-active" else ""))
@@ -50,8 +51,20 @@ local function update(ui, model)
 			else
 				ui.unset(row, "aria-expanded")
 			end
-			ui.classes(settle_btn, "ts-act ts-act-settle" .. (if is_group then " ts-hidden" else ""))
-			ui.classes(close_btn, "ts-act ts-act-close" .. (if is_group then " ts-hidden" else ""))
+			local act_off = busy and not is_group
+			ui.classes(settle_btn, "ts-act ts-act-settle" .. (if is_group then " ts-hidden" else "") .. (if act_off then " is-disabled" else ""))
+			ui.classes(close_btn, "ts-act ts-act-close" .. (if is_group then " ts-hidden" else "") .. (if act_off then " is-disabled" else ""))
+			if act_off then
+				ui.attr(settle_btn, "disabled", "disabled")
+				ui.attr(settle_btn, "aria-disabled", "true")
+				ui.attr(close_btn, "disabled", "disabled")
+				ui.attr(close_btn, "aria-disabled", "true")
+			else
+				ui.unset(settle_btn, "disabled")
+				ui.attr(settle_btn, "aria-disabled", "false")
+				ui.unset(close_btn, "disabled")
+				ui.attr(close_btn, "aria-disabled", "false")
+			end
 			ui.text("chev" .. tostring(i), if is_group then (if collapsed then "▸" else "▾") else "")
 			ui.text("title" .. tostring(i), tostring(item.title or "Thread"))
 			ui.text("meta" .. tostring(i), tostring(item.meta or ""))
@@ -61,6 +74,10 @@ local function update(ui, model)
 			ui.classes(row, "ts-item ts-hidden")
 			ui.classes(settle_btn, "ts-act ts-act-settle ts-hidden")
 			ui.classes(close_btn, "ts-act ts-act-close ts-hidden")
+			ui.attr(settle_btn, "disabled", "disabled")
+			ui.attr(settle_btn, "aria-disabled", "true")
+			ui.attr(close_btn, "disabled", "disabled")
+			ui.attr(close_btn, "aria-disabled", "true")
 			ui.attr(row, "disabled", "disabled")
 			ui.attr(row, "aria-disabled", "true")
 			ui.unset(row, "aria-expanded")
@@ -266,15 +283,23 @@ return {
 			local rows = {}
 			local tab_suffix = if info.tab ~= nil then ":" .. tostring(info.tab) else ""
 			if info.kind == "thread" then
-				table.insert(rows, {
-					id = "settle:" .. tostring(index) .. tab_suffix,
-					label = "Settle thread",
-				})
-				table.insert(rows, {
-					id = "close:" .. tostring(index) .. tab_suffix,
-					label = "Close tab",
-					destructive = true,
-				})
+				if info.busy == true then
+					table.insert(rows, {
+						id = "busy",
+						label = "Agent is working — wait to settle or close",
+						disabled = true,
+					})
+				else
+					table.insert(rows, {
+						id = "settle:" .. tostring(index) .. tab_suffix,
+						label = "Settle thread",
+					})
+					table.insert(rows, {
+						id = "close:" .. tostring(index) .. tab_suffix,
+						label = "Close tab",
+						destructive = true,
+					})
+				end
 			elseif info.kind == "group" then
 				table.insert(rows, {
 					id = "toggle:" .. tostring(index),

@@ -2893,6 +2893,66 @@ local function thread_unsettle(cx: any, index: number): ()
 	end)
 end
 
+local function thread_item_agent_state(cx: any, item: any): string
+	if type(item) ~= "table" then
+		return ""
+	end
+	local tab_id = tonumber(item.tab)
+	local waiting = false
+	if cx and tab_id ~= nil then
+		local ok_get, agents_cx = pcall(function()
+			return cx.agents
+		end)
+		if ok_get and agents_cx ~= nil then
+			local ok, agents = pcall(function()
+				return agents_cx:list()
+			end)
+			if ok and type(agents) == "table" then
+				local pane_tabs: { [any]: any } = {}
+				local ok_p, panes = pcall(function()
+					return cx.session:panes()
+				end)
+				if ok_p and type(panes) == "table" then
+					for _, pane in panes do
+						if type(pane) == "table" and pane.pane ~= nil and pane.tab ~= nil then
+							pane_tabs[pane.pane] = pane.tab
+						end
+					end
+				end
+				for _, agent in agents do
+					if type(agent) == "table"
+						and (agent.state == "working" or agent.state == "waiting_input") then
+						local agent_tab = pane_tabs[agent.pane]
+						if agent_tab ~= nil and agent_tab == tab_id then
+							if agent.state == "working" then
+								return "working"
+							end
+							waiting = true
+						end
+					end
+				end
+			end
+		end
+	end
+	if item.busy == true then
+		return "working"
+	end
+	if waiting then
+		return "waiting_input"
+	end
+	return ""
+end
+
+local function thread_agent_blocks(cx: any, item: any, verb: string): boolean
+	local state = thread_item_agent_state(cx, item)
+	if state == "" then
+		return false
+	end
+	local title = if state == "waiting_input" then "Agent is waiting for input" else "Agent is working"
+	thread_toast(cx, "warning", title, "Wait for the agent to finish before " .. verb)
+	return true
+end
+
 local function thread_event(ev: any, cx: any): ()
 	if thread_panel.unloaded or type(ev) ~= "table" then
 		return
@@ -2911,11 +2971,16 @@ local function thread_event(ev: any, cx: any): ()
 	end
 	local close_item = thread_action_item(value, "closeTab:")
 	if close_item then
-		thread_close_tab(cx, close_item)
+		if not thread_agent_blocks(cx, close_item, "closing the tab") then
+			thread_close_tab(cx, close_item)
+		end
 		return
 	end
 	local settle_item = thread_action_item(value, "settleThread:")
 	if settle_item then
+		if thread_agent_blocks(cx, settle_item, "settling the thread") then
+			return
+		end
 		local path = tostring(settle_item.path or "")
 		local meta = nil
 		if path ~= "" and worktree.meta_key_ok(path) then
