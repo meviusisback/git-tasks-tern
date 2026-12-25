@@ -5,6 +5,7 @@ plugins expect "No repositories selected"
 key n
 plugins expect "New worktree"
 plugins expect "Agent provider"
+plugins expect "Sandboxing"
 plugins expect "Create & open"
 plugins expect "Create only"
 key Tab

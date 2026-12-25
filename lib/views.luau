@@ -1624,16 +1624,34 @@ function views.new_worktree(state: any, _cx: BlockCx): BlockView
 		disabled = state.nwBaseLoading or state.nwBusy or missing_local,
 	}), "nwBase"))
 
+	local provider_base = providers.normalize_base(state.nwProvider)
 	table.insert(main_children, with_key(ui.text({ ui.span("Agent provider", "muted strong") }), "lbl_nwProvider"))
 	table.insert(main_children, with_key(ui.node("select", {
 		variant = "field",
 		size = "sm",
 		aria = "Agent provider",
-		value = providers.normalize_id(state.nwProvider),
-		options = providers.options(),
+		value = provider_base,
+		options = providers.provider_options(),
 		placeholder = "Choose an agent provider",
 		disabled = state.nwCloning or state.nwBusy,
 	}), "nwProvider"))
+	table.insert(main_children, with_key(ui.text({ ui.span("Sandboxing", "muted strong") }), "lbl_nwSandboxed"))
+	table.insert(main_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		aria = "Sandboxing",
+		value = if state.nwSandboxed == false then "plain" else "sandboxed",
+		options = providers.mode_options(),
+		disabled = state.nwCloning or state.nwBusy or provider_base == providers.DEFAULT_ID,
+	}), "nwSandboxed"))
+	table.insert(main_children, with_key(ui.text({
+		ui.span(
+			if provider_base == providers.DEFAULT_ID
+				then "Default uses the configured agent command; pick a provider to choose sandboxed or not sandboxed."
+				else "Every provider runs sandboxed or not sandboxed.",
+			"muted"
+		),
+	}), "nwProviderHint"))
 
 	table.insert(main_children, with_key(ui.text({ ui.span("Starting label / note (optional)", "muted strong") }), "lbl_nwNote"))
 	table.insert(main_children, ui.node("input", {

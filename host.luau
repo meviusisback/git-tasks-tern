@@ -462,6 +462,7 @@ local function adopt_worktree_items(items: any)
 end
 
 local function reload_settled(state: State)
+	worktree.reconcile_settled_archive()
 	state.settledThreads = worktree.read_settled_entries()
 end
 
@@ -1927,7 +1928,9 @@ local function open_new_worktree(state: State)
 	state.mode = "newWorktree"
 	state.returnMode = "list"
 	state.nwNote = ""
-	state.nwProvider = providers.normalize_id(tern.kv.get(NW_PROVIDER_KEY))
+	local provider_base, provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
+	state.nwProvider = provider_base
+	state.nwSandboxed = provider_sandboxed
 	state.nwError = nil
 	state.nwBaseError = nil
 	state.nwBusy = false
@@ -1989,13 +1992,28 @@ local function new_worktree_back(state: State)
 	cx:render()
 end
 
+local function persist_new_worktree_provider(state: State)
+	local combined = providers.combine(state.nwProvider, state.nwSandboxed == true)
+	tern.kv.set(NW_PROVIDER_KEY, if combined == providers.DEFAULT_ID then nil else combined)
+end
+
 local function new_worktree_select_provider(state: State, provider_id: string)
-	if not providers.is_id(provider_id) then
+	if not providers.is_base_id(provider_id) then
 		return
 	end
 	state.nwProvider = provider_id
 	state.nwError = nil
-	tern.kv.set(NW_PROVIDER_KEY, if provider_id == providers.DEFAULT_ID then nil else provider_id)
+	persist_new_worktree_provider(state)
+	state.cx:render()
+end
+
+local function new_worktree_select_sandbox(state: State, value: string)
+	if value ~= "sandboxed" and value ~= "plain" then
+		return
+	end
+	state.nwSandboxed = value == "sandboxed"
+	state.nwError = nil
+	persist_new_worktree_provider(state)
 	state.cx:render()
 end
 
@@ -2212,7 +2230,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 		return
 	end
 	local note = util.trim(state.nwNote or "")
-	local provider = providers.normalize_id(state.nwProvider)
+	local provider = providers.combine(state.nwProvider, state.nwSandboxed == true)
 	state.nwBusy = true
 	state.nwError = nil
 	state.wtCreateGen += 1
@@ -4303,6 +4321,12 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "change" and ev.id == "main.nwSandboxed" then
+		if type(ev.value) == "string" then
+			new_worktree_select_sandbox(state, ev.value)
+		end
+		return
+	end
 	if ev.ev == "change" and ev.id == "main.cleanupDeleteBranch" then
 		if type(ev.value) == "boolean" then
 			state.cleanupDeleteBranch = ev.value
@@ -4499,6 +4523,7 @@ local def: BlockDef<State> = {
 			nwBaseError = nil,
 			nwNote = "",
 			nwProvider = providers.DEFAULT_ID,
+			nwSandboxed = true,
 			nwBusy = false,
 			nwCloning = false,
 			nwError = nil,
@@ -4787,6 +4812,21 @@ tern.block.define("diff", diff_def)
 local cleanup_worker_busy = false
 local cleanup_worker_timer: any = nil
 local cleanup_worker_unloaded = false
+local cleanup_last_refresh = ""
+local function cleanup_worker_live(): boolean
+	return not cleanup_worker_unloaded
+end
+
+local function cleanup_refresh_if_changed(signature: string)
+	if signature == cleanup_last_refresh then
+		return
+	end
+	cleanup_last_refresh = signature
+	pcall(function()
+		tern.chrome.refresh()
+	end)
+end
+
 local function schedule_cleanup_worker(ms: number)
 	if cleanup_worker_unloaded or cleanup_worker_timer then
 		return
@@ -4811,14 +4851,15 @@ local function schedule_cleanup_worker(ms: number)
 			schedule_cleanup_worker(1500)
 			return
 		end
-		local requested_at = requests[path] or os.time()
 		cleanup_worker_busy = true
 		worktree.settle_thread(path, {
-			guard = function(): boolean
-				return not cleanup_worker_unloaded
-			end,
+			guard = cleanup_worker_live,
 			get_panes = function(): any
-				return tern.pane.list()
+				local ok, list = pcall(tern.pane.list)
+				if ok then
+					return list
+				end
+				return nil
 			end,
 		}, function(result: any, _err: string?)
 			cleanup_worker_busy = false
@@ -4826,15 +4867,18 @@ local function schedule_cleanup_worker(ms: number)
 				return
 			end
 			local note = if type(result) == "table" then tostring(result.note or "") else ""
-			local transient = string.find(note, "live pane", 1, true) ~= nil
-				or string.find(note, "could not check live panes", 1, true) ~= nil
-			if not (transient and os.time() - requested_at < 5) then
+			local transient = worktree.cleanup_note_is_transient(note)
+			if not transient then
 				worktree.clear_cleanup_request(path)
 			end
-			pcall(function()
-				tern.chrome.refresh()
-			end)
-			schedule_cleanup_worker(if transient then 500 else 300)
+			cleanup_refresh_if_changed(
+				path
+					.. "|"
+					.. tostring(type(result) == "table" and result.deleted == true)
+					.. "|"
+					.. note
+			)
+			schedule_cleanup_worker(if transient then 2000 else 300)
 		end)
 	end)
 end

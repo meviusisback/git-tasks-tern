@@ -6,6 +6,7 @@ description = "Multi-repo GitHub issues and pull requests in one Tern pane, with
 icon = "list"
 host = "host.luau"
 window = "window.luau"
+styles = ["ui/styles.css"]
 
 [ui.branch]
 entry = "ui/branch.luau"
