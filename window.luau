@@ -2137,7 +2137,7 @@ local function panel_steps_ok(steps: any, ctx: any): { string }?
 	})
 end
 
-local function panel_run_flow(steps: any, ctx: any, st: any): ()
+local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 	if branch_panel.busy or type(ctx) ~= "table" or type(st) ~= "table" then
 		return
 	end
@@ -2260,7 +2260,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any): ()
 			end
 			panel_refresh(cx, { force_pr = branch_panel.force_pr == true })
 		end)
-	end)
+	end, { agentCommand = configured_agent_command(cx) })
 end
 
 local function panel_run_merge(method: any, cx: any): ()
@@ -2440,7 +2440,7 @@ local function panel_action(id: string, cx: any): ()
 		end
 		local kind = tostring(primary.kind or "")
 		if kind == "flow" then
-			panel_run_flow(primary.steps, ctx, st)
+			panel_run_flow(primary.steps, ctx, st, cx)
 		elseif kind == "open-pr" then
 			panel_open_pr(cx)
 		end
@@ -2450,7 +2450,7 @@ local function panel_action(id: string, cx: any): ()
 	if not steps then
 		return
 	end
-	panel_run_flow(steps, ctx, st)
+	panel_run_flow(steps, ctx, st, cx)
 end
 
 local function panel_event(ev: any, cx: any): ()

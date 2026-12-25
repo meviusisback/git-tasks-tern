@@ -4291,7 +4291,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				refresh_item_repo(state, item)
 			end
 			cx:render()
-		end)
+		end, { agentCommand = state.agentCommand })
 	elseif act == "settings.back" then
 		leave_settings(state, cx)
 	elseif act == "settings.save" then

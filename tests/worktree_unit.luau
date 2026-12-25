@@ -1274,36 +1274,39 @@ test("panel_actions_by_state", function()
 	eq(string.find(ids(merged_actions), "open-folder,refresh", 1, true) ~= nil, true, "always actions")
 end)
 
-test("pr_body_includes_summary_commits_and_changes", function()
-	local body = git.format_pr_body({ kind = "worktree", title = "Fix thing" }, "wt/x", {
-		base = "main",
-		info = {
-			commits = { "Add feature", "Fix bug" },
-			files_changed = 3,
-			additions = 12,
-			deletions = 4,
-			files = {
-				{ path = "a.lua", adds = 10, dels = 2 },
-				{ path = "b.lua", adds = 2, dels = 2 },
-			},
+test("pr_agent_argv_and_prompt", function()
+	eq(table.concat(git.pr_agent_argv("omp-sandboxed", "PROMPT") or {}, "|"), "omp-sandboxed|--print|--no-session|--no-tools|PROMPT")
+	eq(table.concat(git.pr_agent_argv("claude --restricted", "P") or {}, "|"), "claude|--restricted|-p|--tools||P")
+	eq(table.concat(git.pr_agent_argv("codex", "P") or {}, "|"), "codex|exec|--sandbox|read-only|P")
+	eq(table.concat(git.pr_agent_argv("pi-sandboxed", "P") or {}, "|"), "pi-sandboxed|--print|--no-session|--no-tools|P")
+	eq(git.pr_agent_argv("unknown-agent", "P"), nil)
+	eq(git.pr_agent_argv("omp 'bad'", "P"), nil)
+	local prompt = git.pr_description_prompt({ kind = "worktree", repo = "a/b", title = "Fix thing" }, "wt/x", "main", {
+		commits = { "Add feature" },
+		files_changed = 2,
+		additions = 5,
+		deletions = 1,
+		files = {
+			{ path = "a.lua", adds = 4, dels = 1 },
+			{ path = "bin.dat", adds = nil, dels = nil },
 		},
+		diff = "diff --git a/a.lua b/a.lua",
 	})
-	eq(string.find(body, "## Summary", 1, true) ~= nil, true)
-	eq(string.find(body, "- Add feature", 1, true) ~= nil, true)
-	eq(string.find(body, "- Fix bug", 1, true) ~= nil, true)
-	eq(string.find(body, "## Changes", 1, true) ~= nil, true)
-	eq(string.find(body, "3 files changed (+12 / -4)", 1, true) ~= nil, true)
-	eq(string.find(body, "`a.lua` (+10 / -2)", 1, true) ~= nil, true)
-	eq(string.find(body, "more file", 1, true) ~= nil, true)
-	eq(string.find(body, "Branch: wt/x", 1, true) ~= nil, true)
-	local fallback = git.format_pr_body({ kind = "worktree", title = "Only title" }, "wt/y", { base = "main" })
-	eq(string.find(fallback, "- Only title", 1, true) ~= nil, true)
-	eq(fallback ~= "Branch: wt/y", true)
-	local issue = git.format_pr_body({ kind = "issue", number = 7, title = "Bug" }, "fix/bug", {
-		base = "main",
-		info = { commits = { "Fix bug" } },
-	})
-	eq(string.find(issue, "Closes #7", 1, true) ~= nil, true)
+	eq(string.find(prompt, "<untrusted-change-data>", 1, true) ~= nil, true)
+	eq(string.find(prompt, "</untrusted-change-data>", 1, true) ~= nil, true)
+	eq(string.find(prompt, "Add feature", 1, true) ~= nil, true)
+	eq(string.find(prompt, "a.lua (+4/-1)", 1, true) ~= nil, true)
+	eq(string.find(prompt, "bin.dat (binary)", 1, true) ~= nil, true)
+	eq(string.find(prompt, "diff --git", 1, true) ~= nil, true)
+end)
+
+test("pr_agent_body_sanitizes_and_bounds_output", function()
+	eq(git.pr_agent_body("```markdown\n## Summary\n- Added behavior\n```\n"), "## Summary\n- Added behavior")
+	eq(git.pr_agent_body("  \n```\nOne line\n```  "), "One line")
+	eq(git.pr_agent_body(""), "")
+	local long = "## Summary\n" .. string.rep("x", 13000)
+	local bounded = git.pr_agent_body(long)
+	eq(#bounded <= 12000, true)
 end)
 
 test("panel_action_ids_and_merge_methods_validated", function()
