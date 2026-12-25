@@ -1063,6 +1063,185 @@ test("gh_normalize_row_sanitizes_title_branch_labels", function()
 	eq(string.find(pr_name, ESC, 1, true), nil)
 end)
 
+test("checkout_state_parses_panel_fields", function()
+	local st = git.parse_checkout_state("exists=1\ngit=1\nbranch=feat/x\ndirty=1\nchanges=4\nuntracked=2\nupstream=origin/feat/x\nahead=1\nbehind=2\nbase=origin/main\nbase_ahead=3\nadds=12\ndels=5\n")
+	eq(st.changes, 4)
+	eq(st.untracked, 2)
+	eq(st.base_ahead, 3)
+	eq(st.ahead, 1)
+	eq(st.behind, 2)
+	local neg = git.parse_checkout_state("changes=-3\nuntracked=-1\nbase_ahead=-9\n")
+	eq(neg.changes, 0)
+	eq(neg.untracked, 0)
+	eq(neg.base_ahead, 0)
+end)
+
+local function panel_state(overrides: any?): any
+	local st: any = {
+		exists = true,
+		isGit = true,
+		error = "",
+		branch = "feat/x",
+		dirty = false,
+		changes = 0,
+		untracked = 0,
+		upstream = "origin/feat/x",
+		ahead = 0,
+		behind = 0,
+		base = "origin/main",
+		base_ahead = 0,
+		adds = 0,
+		dels = 0,
+	}
+	for k, v in (overrides or {}) do
+		st[k] = v
+	end
+	return st
+end
+
+local function flow_steps(action: any): string
+	return table.concat(action.steps or {}, ",")
+end
+
+test("panel_primary_dirty_paths", function()
+	local dirty = panel_state({ dirty = true, changes = 2, untracked = 1 })
+	local a = git.panel_primary(dirty, nil, { canPr = true })
+	eq(a.kind, "flow")
+	eq(a.label, "Commit, push & PR")
+	eq(flow_steps(a), "commit,push,pr")
+	local b = git.panel_primary(dirty, nil, { canPr = false })
+	eq(b.label, "Commit & push")
+	eq(flow_steps(b), "commit,push")
+end)
+
+test("panel_primary_clean_pushed_and_unpushed", function()
+	local unpushed = panel_state({ ahead = 2 })
+	local a = git.panel_primary(unpushed, nil, { canPr = true })
+	eq(a.label, "Push & create PR")
+	eq(flow_steps(a), "push,pr")
+	local b = git.panel_primary(panel_state(), nil, { canPr = true })
+	eq(b.label, "Create PR")
+	eq(flow_steps(b), "pr")
+	local c = git.panel_primary(panel_state(), nil, { canPr = false })
+	eq(c.kind, "unavailable")
+end)
+
+test("panel_primary_open_pr_offers_merge", function()
+	local open = {
+		number = 12,
+		url = "https://github.com/a/b/pull/12",
+		title = "Fix it",
+		state = "OPEN",
+		baseRefName = "main",
+	}
+	local a = git.panel_primary(panel_state(), open, { canPr = true })
+	eq(a.kind, "merge")
+	eq(a.label, "Merge PR #12 into main")
+	eq(a.mergeBase, "main")
+
+	local dirty = panel_state({ dirty = true })
+	local b = git.panel_primary(dirty, open, { canPr = true })
+	eq(b.kind, "flow")
+	eq(b.label, "Commit & push")
+	eq(flow_steps(b), "commit,push")
+
+	local ahead = panel_state({ ahead = 1 })
+	local c = git.panel_primary(ahead, open, { canPr = true })
+	eq(c.kind, "flow")
+	eq(c.label, "Push")
+	eq(flow_steps(c), "push")
+
+	local draft = { number = 12, url = open.url, title = "Fix it", state = "OPEN", isDraft = true, baseRefName = "main" }
+	local d = git.panel_primary(panel_state(), draft, { canPr = true })
+	eq(d.kind, "unavailable")
+	eq(d.label, "Draft PR")
+
+	local conflict = { number = 12, url = open.url, title = "Fix it", state = "OPEN", mergeable = "CONFLICTING", baseRefName = "main" }
+	local e = git.panel_primary(panel_state(), conflict, { canPr = true })
+	eq(e.kind, "unavailable")
+	eq(e.label, "Resolve conflicts")
+end)
+
+test("panel_primary_closed_and_merged_pr", function()
+	local merged = { number = 9, url = "https://github.com/a/b/pull/9", title = "Done", state = "MERGED" }
+	local a = git.panel_primary(panel_state(), merged, { canPr = true })
+	eq(a.kind, "open-pr")
+	eq(a.label, "View merged PR #9")
+	local closed = { number = 8, url = "https://github.com/a/b/pull/8", title = "No", state = "CLOSED" }
+	local b = git.panel_primary(panel_state(), closed, { canPr = true })
+	eq(b.kind, "open-pr")
+	eq(b.label, "View closed PR #8")
+end)
+
+test("panel_primary_unavailable_states", function()
+	local detached = git.panel_primary(panel_state({ branch = "" }), nil, { canPr = true })
+	eq(detached.kind, "unavailable")
+	eq(detached.hint, "Detached HEAD")
+	local notgit = git.panel_primary(panel_state({ isGit = false }), nil, { canPr = true })
+	eq(notgit.kind, "unavailable")
+	local errored = git.panel_primary(panel_state({ error = "checkout state failed" }), nil, { canPr = true })
+	eq(errored.kind, "unavailable")
+	eq(errored.hint, "checkout state failed")
+	local invalid_pr = git.panel_primary(panel_state(), { number = "12", state = "OPEN" }, { canPr = true })
+	eq(invalid_pr.kind, "unavailable")
+end)
+
+test("panel_actions_by_state", function()
+	local function ids(actions: any): string
+		local out = {}
+		for _, a in actions do
+			table.insert(out, tostring(a.id))
+		end
+		return table.concat(out, ",")
+	end
+	local dirty_actions = git.panel_actions(panel_state({ dirty = true }), nil, { canPr = true })
+	eq(string.find(ids(dirty_actions), "commit,commit-push", 1, true) ~= nil, true, "dirty actions")
+	local pushed = git.panel_actions(panel_state(), nil, { canPr = true })
+	eq(string.find(ids(pushed), "pr", 1, true) ~= nil, true, "create PR action")
+	local unpushed = git.panel_actions(panel_state({ ahead = 1 }), nil, { canPr = true })
+	eq(string.find(ids(unpushed), "push,push-pr", 1, true) ~= nil, true, "push actions")
+	local open = {
+		number = 12,
+		url = "https://github.com/a/b/pull/12",
+		title = "Fix it",
+		state = "OPEN",
+		baseRefName = "main",
+	}
+	local open_actions = git.panel_actions(panel_state(), open, { canPr = true })
+	eq(string.find(ids(open_actions), "merge", 1, true) ~= nil, true, "merge action")
+	eq(string.find(ids(open_actions), "open-pr", 1, true) ~= nil, true, "open PR action")
+	local draft_actions = git.panel_actions(panel_state(), {
+		number = 12,
+		url = open.url,
+		title = open.title,
+		state = "OPEN",
+		isDraft = true,
+	}, { canPr = true })
+	eq(string.find(ids(draft_actions), "merge", 1, true) == nil, true, "draft has no merge action")
+	local merged_actions = git.panel_actions(panel_state(), {
+		number = 9,
+		url = "https://github.com/a/b/pull/9",
+		title = "Done",
+		state = "MERGED",
+	}, { canPr = true })
+	eq(string.find(ids(merged_actions), "merge", 1, true) == nil, true, "merged has no merge action")
+	eq(string.find(ids(merged_actions), "open-pr", 1, true) ~= nil, true, "merged can open PR")
+	eq(string.find(ids(merged_actions), "open-folder,refresh", 1, true) ~= nil, true, "always actions")
+end)
+
+test("panel_action_ids_and_merge_methods_validated", function()
+	eq(table.concat(git.panel_steps_for_action("commit") or {}, ","), "commit")
+	eq(table.concat(git.panel_steps_for_action("push-pr") or {}, ","), "push,pr")
+	eq(git.panel_steps_for_action("pr; rm -rf /"), nil)
+	eq(git.panel_steps_for_action(string.rep("a", 40)), nil)
+	eq(git.panel_steps_for_action("merge:squash"), nil)
+	eq(git.panel_merge_method_ok("squash"), true)
+	eq(git.panel_merge_method_ok("merge"), true)
+	eq(git.panel_merge_method_ok("rebase"), true)
+	eq(git.panel_merge_method_ok("squash; rm -rf /"), false)
+	eq(git.panel_merge_method_ok(nil), false)
+end)
+
 -- Runner ---------------------------------------------------------------------
 
 local filter = ...

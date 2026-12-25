@@ -7,6 +7,10 @@ icon = "list"
 host = "host.luau"
 window = "window.luau"
 
+[ui.branch]
+entry = "ui/branch.luau"
+styles = ["ui/branch.css"]
+
 [[blocks]]
 id = "tasks"
 title = "Git Tasks"
