@@ -693,11 +693,25 @@ function worktree.settle_reason_for_pr(pr_state: any): string?
 	return nil
 end
 
+-- Auto-settlement only applies to a thread whose own PR was merged. A closed
+-- PR, missing PR link, or merged PR dismissed after an unsettle must never
+-- auto-settle: changes merged straight to main without a PR keep the thread
+-- active.
 function worktree.auto_settle_reason(meta: any): string?
 	if type(meta) ~= "table" or meta.settledAt ~= nil then
 		return nil
 	end
-	return worktree.settle_reason_for_pr(meta.prState)
+	local number = tonumber(meta.prNumber)
+	if not number or number <= 0 or number > 1000000000 or number ~= math.floor(number) then
+		return nil
+	end
+	if worktree.parse_pr_state(meta.prState) ~= "MERGED" then
+		return nil
+	end
+	if meta.settleDismissedKey == worktree.dismiss_key(number, "MERGED") then
+		return nil
+	end
+	return "pr-merged"
 end
 
 function worktree.is_settled(meta: any): boolean
@@ -812,8 +826,9 @@ end
 
 local META_KEYS = {
 	"repo", "repoRoot", "displayName", "nameSource", "provisionalBranch",
-	"prNumber", "prUrl", "prState", "cleanupDismissedKey", "settledAt",
-	"settledReason", "createdAt", "agentProvider",
+	"prNumber", "prUrl", "prState", "prBranch", "cleanupDismissedKey",
+	"settleDismissedKey", "settledAt", "settledReason", "createdAt",
+	"agentProvider",
 }
 
 local function finite_number(v: any): number?
@@ -927,11 +942,23 @@ function worktree.normalize_meta(raw: any): any
 		end
 		meta.prState = ps
 	end
+	if raw.prBranch ~= nil then
+		if type(raw.prBranch) ~= "string" or not util.branch_ok(raw.prBranch) then
+			return nil
+		end
+		meta.prBranch = raw.prBranch
+	end
 	if raw.cleanupDismissedKey ~= nil then
 		if not valid_dismiss_key(raw.cleanupDismissedKey) then
 			return nil
 		end
 		meta.cleanupDismissedKey = raw.cleanupDismissedKey
+	end
+	if raw.settleDismissedKey ~= nil then
+		if not valid_dismiss_key(raw.settleDismissedKey) then
+			return nil
+		end
+		meta.settleDismissedKey = raw.settleDismissedKey
 	end
 	if raw.agentProvider ~= nil then
 		if not providers.is_worktree_provider(raw.agentProvider) then
@@ -974,8 +1001,14 @@ function worktree.new_meta(opts: any): any
 	if o.prState ~= nil and worktree.parse_pr_state(o.prState) ~= nil then
 		meta.prState = worktree.parse_pr_state(o.prState)
 	end
+	if type(o.prBranch) == "string" and util.branch_ok(o.prBranch) then
+		meta.prBranch = o.prBranch
+	end
 	if valid_dismiss_key(o.cleanupDismissedKey) then
 		meta.cleanupDismissedKey = o.cleanupDismissedKey
+	end
+	if valid_dismiss_key(o.settleDismissedKey) then
+		meta.settleDismissedKey = o.settleDismissedKey
 	end
 	if providers.is_worktree_provider(o.agentProvider) then
 		meta.agentProvider = o.agentProvider
@@ -1066,7 +1099,9 @@ function worktree.ensure_meta(path: any, defaults: any): (any, boolean)
 		prNumber = d.prNumber,
 		prUrl = d.prUrl,
 		prState = d.prState,
+		prBranch = d.prBranch,
 		cleanupDismissedKey = d.cleanupDismissedKey,
+		settleDismissedKey = d.settleDismissedKey,
 		createdAt = d.createdAt,
 	})
 	if not meta then
@@ -1450,12 +1485,41 @@ function worktree.cleanup_note_is_transient(note: any): boolean
 		or string.find(note, "could not check live panes", 1, true) ~= nil
 end
 
+-- Settled worktrees are never deleted immediately: the host cleanup worker
+-- only reaps threads that have been settled for at least this grace period.
+worktree.AUTO_CLEANUP_GRACE_S = 3 * 24 * 60 * 60
+
+function worktree.auto_cleanup_due(meta: any, now: any?, grace_s: any?): boolean
+	if type(meta) ~= "table" or meta.settledAt == nil then
+		return false
+	end
+	local settled = finite_number(meta.settledAt)
+	if settled == nil or settled <= 0 then
+		return false
+	end
+	local t = finite_number(now) or os.time()
+	local grace = finite_number(grace_s)
+	if grace == nil or grace < 0 then
+		grace = worktree.AUTO_CLEANUP_GRACE_S
+	end
+	return t - settled >= grace
+end
+
+function worktree.cleanup_due_paths(now: any?, grace_s: any?): { string }
+	local out: { string } = {}
+	for _, entry in worktree.entries() do
+		if worktree.auto_cleanup_due(entry.meta, now, grace_s) then
+			table.insert(out, entry.path)
+		end
+	end
+	table.sort(out)
+	return out
+end
+
 -- Keeps the settled archive in step with current worktree metadata: refresh
--- changed PR details, drop entries for threads that are no longer settled,
--- and re-queue cleanup for kept worktrees blocked only by live panes.
+-- changed PR details and drop entries for threads that are no longer settled.
 function worktree.reconcile_settled_archive(): ()
 	local metas = worktree.read_meta_map()
-	local requests = worktree.read_cleanup_requests()
 	for _, rec in worktree.read_settled_entries() do
 		local meta = metas[rec.path]
 		if meta ~= nil then
@@ -1468,14 +1532,8 @@ function worktree.reconcile_settled_archive(): ()
 					branchDeleted = rec.branchDeleted,
 					note = rec.note,
 				})
-				local current = rec
 				if updated then
-					current = worktree.upsert_settled(updated) or updated
-				end
-				if current.worktreeDeleted ~= true
-					and worktree.cleanup_note_is_transient(current.note)
-					and requests[rec.path] == nil then
-					worktree.request_cleanup(rec.path)
+					worktree.upsert_settled(updated)
 				end
 			end
 		end
@@ -1550,6 +1608,9 @@ function worktree.apply_pr_sync(path: any, pr: any, guard: (() -> boolean)?): (a
 		-- Unknown/malformed states clear spurious prompt state.
 		updated.prState = worktree.parse_pr_state(pr.state)
 	end
+	if type(pr.headRefName) == "string" and util.branch_ok(pr.headRefName) then
+		updated.prBranch = pr.headRefName
+	end
 	if updated.nameSource ~= "manual" then
 		if type(pr.title) == "string" and util.trim(pr.title) ~= "" then
 			updated.displayName = worktree.pr_display_name(updated.prNumber, pr.title)
@@ -1563,6 +1624,7 @@ function worktree.apply_pr_sync(path: any, pr: any, guard: (() -> boolean)?): (a
 	if reopened then
 		updated.settledAt = nil
 		updated.settledReason = nil
+		updated.settleDismissedKey = nil
 	end
 	if guard and not guard() then
 		return nil, "stale"
@@ -1776,14 +1838,24 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 				merged.displayName = latest.displayName
 				merged.nameSource = "manual"
 			end
-			if merged.prNumber == nil and latest.prNumber ~= nil then
+			local info_branch = if type(info) == "table" and type(info.branch) == "string" then info.branch else ""
+			local latest_branch_ok = info_branch == "" or latest.prBranch == nil
+				or latest.prBranch == "" or latest.prBranch == info_branch
+			if merged.prNumber == nil and latest.prNumber ~= nil and latest_branch_ok then
 				merged.prNumber = latest.prNumber
 				merged.prUrl = latest.prUrl
 				merged.prState = latest.prState
+				if latest.prBranch ~= nil then
+					merged.prBranch = latest.prBranch
+				end
 				if latest.nameSource == "pr" and merged.nameSource ~= "manual" then
 					merged.displayName = latest.displayName
 					merged.nameSource = "pr"
 				end
+			end
+			if merged.settleDismissedKey == nil and latest.settleDismissedKey ~= nil
+				and merged.prNumber == latest.prNumber and merged.prState == latest.prState then
+				merged.settleDismissedKey = latest.settleDismissedKey
 			end
 			if merged.repo == "" and latest.repo ~= "" then
 				merged.repo = latest.repo
@@ -1806,6 +1878,18 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 			return
 		end
 		local new_meta = copy_meta(meta)
+		-- A PR recorded for a different branch is stale (the worktree switched
+		-- branches, e.g. after direct-to-main work). Never let it auto-settle
+		-- the new work; a fresh lookup below can relink a PR for this branch.
+		if new_meta.settledAt == nil and branch ~= ""
+			and type(new_meta.prBranch) == "string" and new_meta.prBranch ~= ""
+			and new_meta.prBranch ~= branch then
+			new_meta.prNumber = nil
+			new_meta.prUrl = nil
+			new_meta.prState = nil
+			new_meta.prBranch = nil
+			new_meta.settleDismissedKey = nil
+		end
 
 		local function after_pr(found_pr: any)
 			if not live() then
@@ -1819,6 +1903,9 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 				end
 				if found_pr.state ~= nil then
 					new_meta.prState = worktree.parse_pr_state(found_pr.state)
+				end
+				if branch ~= "" then
+					new_meta.prBranch = branch
 				end
 				if new_meta.nameSource ~= "manual" then
 					if type(found_pr.title) == "string" and util.trim(found_pr.title) ~= "" then

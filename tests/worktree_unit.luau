@@ -12,6 +12,8 @@ local function test(name: string, fn: () -> ())
 	table.insert(tests, { name = name, fn = fn })
 end
 
+local with_settle_stores: any
+
 local function eq(actual: any, expected: any, label: string?)
 	if actual ~= expected then
 		error(string.format("%s: expected %s, got %s", label or "value", tostring(expected), tostring(actual)), 0)
@@ -396,6 +398,15 @@ test("normalize_meta_sanitizes_and_fails_closed", function()
 	local dismissed = table.clone(base)
 	dismissed.cleanupDismissedKey = "12:MERGED"
 	eq(worktree.normalize_meta(dismissed) ~= nil, true, "valid dismissal key")
+	local linked = table.clone(base)
+	linked.prNumber = 12
+	linked.prState = "MERGED"
+	linked.prBranch = "wt/fix"
+	linked.settleDismissedKey = "12:MERGED"
+	local linked_norm = worktree.normalize_meta(linked)
+	assert(linked_norm ~= nil, "valid PR branch and settle dismissal")
+	eq(linked_norm.prBranch, "wt/fix")
+	eq(linked_norm.settleDismissedKey, "12:MERGED")
 	local dirty = table.clone(base)
 	dirty.displayName = "Bad" .. BIDI .. ESC .. "[31mName"
 	local clean = worktree.normalize_meta(dirty)
@@ -416,7 +427,10 @@ test("normalize_meta_sanitizes_and_fails_closed", function()
 	bad("prNumber", 0)
 	bad("prUrl", "http://evil.example")
 	bad("prState", "WEIRD")
+	bad("prBranch", "bad branch")
+	bad("prBranch", 12)
 	bad("cleanupDismissedKey", "bad")
+	bad("settleDismissedKey", "bad")
 	bad("prNumber", 1e300)
 	eq(worktree.meta_key_ok("/"), false, "/ key rejected")
 	eq(worktree.meta_key_ok("/tmp/repo/.worktrees/x"), true)
@@ -1025,6 +1039,77 @@ test("inspect_rename_refuses_pr_link_after_branch_exists", function()
 	eq(rename_calls, 0, "PR link appearing after branch_exists must refuse branch -m")
 end)
 
+test("inspect_clears_stale_pr_when_branch_changes", function()
+	local path = "/tmp/root/.worktrees/w1"
+	local function stub_git(branch: string, fn: () -> ())
+		with_git_stubs({
+			branch_and_upstream = function(_p: string, cb: any) cb(branch, nil, nil) end,
+			count_ahead = function(_p: string, _ref: string, cb: any) cb(0, nil) end,
+			status_entries = function(_p: string, cb: any) cb({}, nil) end,
+			branch_exists = function(_p: string, _branch: string, cb: any) cb(false) end,
+		}, fn)
+	end
+	-- Merged PR recorded on another branch must be dropped when the worktree
+	-- switches branches, so direct-to-main work never auto-settles.
+	local stale = {
+		[path] = valid_meta({
+			provisionalBranch = false,
+			prNumber = 15,
+			prState = "MERGED",
+			prBranch = "fix/old",
+			settleDismissedKey = "15:MERGED",
+		}),
+	}
+	with_settle_stores(stale, function()
+		stub_git("feat/new", function()
+			local meta, err
+			worktree.inspect_and_update(path, {
+				base_ref = "origin/main",
+				check_pr = false,
+				guard = function() return true end,
+			}, function(m: any, e: any)
+				meta, err = m, e
+			end)
+			eq(err, nil)
+			assert(meta ~= nil)
+			eq(meta.prNumber, nil, "stale PR number cleared")
+			eq(meta.prState, nil, "stale PR state cleared")
+			eq(meta.prBranch, nil, "stale PR branch cleared")
+			eq(meta.settleDismissedKey, nil, "stale dismissal cleared")
+			eq(worktree.auto_settle_reason(meta), nil, "must not auto-settle")
+		end)
+	end)
+	-- A dismissal on the matching branch survives inspection and blocks
+	-- re-settlement of the same merged PR.
+	local dismissed = {
+		[path] = valid_meta({
+			provisionalBranch = false,
+			prNumber = 15,
+			prState = "MERGED",
+			prBranch = "wt/fresh",
+			settleDismissedKey = "15:MERGED",
+		}),
+	}
+	with_settle_stores(dismissed, function()
+		stub_git("wt/fresh", function()
+			local meta, err
+			worktree.inspect_and_update(path, {
+				base_ref = "origin/main",
+				check_pr = false,
+				guard = function() return true end,
+			}, function(m: any, e: any)
+				meta, err = m, e
+			end)
+			eq(err, nil)
+			assert(meta ~= nil)
+			eq(meta.prNumber, 15)
+			eq(meta.prBranch, "wt/fresh")
+			eq(meta.settleDismissedKey, "15:MERGED")
+			eq(worktree.auto_settle_reason(meta), nil, "dismissed merged PR stays active")
+		end)
+	end)
+end)
+
 test("create_isolated_worktree_cancel_guard", function()
 	local result_path, result_err = "unset", "unset"
 	git.create_isolated_worktree("/tmp/root", {
@@ -1411,7 +1496,7 @@ end)
 
 -- Settled threads / archive ---------------------------------------------------
 
-local function with_settle_stores(meta_store: { [string]: any }, fn: (any, any) -> ())
+with_settle_stores = function(meta_store: { [string]: any }, fn: (any, any) -> ())
 	local archive: { [string]: any } = {}
 	local cleanup: { [string]: number } = {}
 	local saved = {
@@ -1512,12 +1597,24 @@ local function with_settle_stores(meta_store: { [string]: any }, fn: (any, any) 
 end
 
 test("settle_reasons_and_auto_detection", function()
-	eq(worktree.auto_settle_reason({ prState = "MERGED" }), "pr-merged")
-	eq(worktree.auto_settle_reason({ prState = "CLOSED" }), "pr-closed")
-	eq(worktree.auto_settle_reason({ prState = "OPEN" }), nil)
-	eq(worktree.auto_settle_reason({ prState = "MERGED", settledAt = 1, settledReason = "pr-merged" }), nil)
+	eq(worktree.auto_settle_reason({ prNumber = 12, prState = "MERGED" }), "pr-merged")
+	eq(worktree.auto_settle_reason({ prState = "MERGED" }), nil, "merged state without a linked PR must not settle")
+	eq(worktree.auto_settle_reason({ prNumber = 12, prState = "CLOSED" }), nil, "closed PR must not auto-settle")
+	eq(worktree.auto_settle_reason({ prNumber = 12, prState = "OPEN" }), nil)
+	eq(worktree.auto_settle_reason({ prNumber = 12, prState = "MERGED", settledAt = 1, settledReason = "pr-merged" }), nil)
+	eq(worktree.auto_settle_reason({
+		prNumber = 12,
+		prState = "MERGED",
+		settleDismissedKey = "12:MERGED",
+	}), nil, "dismissed merged PR must not re-settle")
+	eq(worktree.auto_settle_reason({
+		prNumber = 12,
+		prState = "MERGED",
+		settleDismissedKey = "12:OPEN",
+	}), "pr-merged", "dismissal for another state does not block")
 	eq(worktree.parse_settle_reason("manual"), "manual")
 	eq(worktree.parse_settle_reason("pr-merged"), "pr-merged")
+	eq(worktree.parse_settle_reason("pr-closed"), "pr-closed")
 	eq(worktree.parse_settle_reason("evil"), nil)
 	eq(worktree.is_settled({ settledAt = 10, settledReason = "manual" }), true)
 	eq(worktree.is_settled({ settledAt = 10 }), false)
@@ -1846,6 +1943,8 @@ test("apply_pr_sync_unsettles_reused_or_reopened_threads", function()
 			prNumber = 9,
 			prUrl = "https://github.com/a/b/pull/9",
 			prState = "MERGED",
+			prBranch = "wt/w1",
+			settleDismissedKey = "9:MERGED",
 			settledAt = 100,
 			settledReason = "pr-merged",
 			displayName = "#9 old title",
@@ -1870,6 +1969,7 @@ test("apply_pr_sync_unsettles_reused_or_reopened_threads", function()
 		eq(updated.prState, "OPEN")
 		eq(updated.settledAt, nil)
 		eq(updated.settledReason, nil)
+		eq(updated.settleDismissedKey, nil, "new PR clears old settlement dismissal")
 		eq(archive[path], nil, "old archive removed")
 		eq(cleanup[path], nil, "old cleanup request cleared")
 		-- Re-opening the same PR also clears settlement.
@@ -1885,13 +1985,31 @@ test("apply_pr_sync_unsettles_reused_or_reopened_threads", function()
 		-- Re-syncing the same merged PR keeps settlement.
 		meta_store[path].settledAt = 300
 		meta_store[path].settledReason = "pr-merged"
+		meta_store[path].settleDismissedKey = "10:OPEN"
 		local same = worktree.apply_pr_sync(path, {
 			number = 10,
 			url = "https://github.com/a/b/pull/10",
 			state = "MERGED",
+			headRefName = "wt/fix",
 			title = "new title",
 		})
 		assert(same ~= nil and same.settledAt == 300, "same merged PR stays settled")
+		eq(same.prBranch, "wt/fix")
+		eq(same.settleDismissedKey, "10:OPEN", "same PR keeps prior dismissal state")
+		-- A manual unsettle dismissal survives a later sync and blocks
+		-- auto-settlement until the PR reopens or a new PR is linked.
+		meta_store[path].settledAt = nil
+		meta_store[path].settledReason = nil
+		meta_store[path].settleDismissedKey = "10:MERGED"
+		local dismissed = worktree.apply_pr_sync(path, {
+			number = 10,
+			url = "https://github.com/a/b/pull/10",
+			state = "MERGED",
+			headRefName = "wt/fix",
+			title = "new title",
+		})
+		assert(dismissed ~= nil and dismissed.settleDismissedKey == "10:MERGED")
+		eq(worktree.auto_settle_reason(dismissed), nil, "dismissed merged PR does not settle")
 	end)
 end)
 
@@ -1926,7 +2044,7 @@ test("reconcile_settled_archive_refreshes_retries_and_removes", function()
 		eq(entries[1].prNumber, 10)
 		eq(entries[1].displayName, "#10 new title")
 		assert(string.find(entries[1].note, "live pane", 1, true) ~= nil)
-		assert(cleanup[path] ~= nil, "live-pane record queues cleanup retry")
+		assert(cleanup[path] == nil, "reconcile must not queue immediate deletion")
 		-- Once the thread is no longer settled, reconcile drops its archive.
 		archive[path].worktreeDeleted = false
 		meta_store[path].settledAt = nil
@@ -1988,6 +2106,33 @@ test("cleanup_requests_validate_queue_prune_and_clear", function()
 	if not ok then
 		error(err, 0)
 	end
+end)
+
+test("auto_cleanup_waits_for_grace_period", function()
+	local now = 1_800_000_000
+	local grace = worktree.AUTO_CLEANUP_GRACE_S
+	eq(grace, 3 * 24 * 60 * 60)
+	eq(worktree.auto_cleanup_due({ settledAt = now - grace }, now), true, "at grace boundary")
+	eq(worktree.auto_cleanup_due({ settledAt = now - grace + 1 }, now), false, "younger than grace")
+	eq(worktree.auto_cleanup_due({ settledAt = now - grace - 10 }, now), true)
+	eq(worktree.auto_cleanup_due({ created = now - grace - 10 }, now), false, "unsettled never due")
+	eq(worktree.auto_cleanup_due(nil, now), false)
+	eq(worktree.auto_cleanup_due({ settledAt = now - 100 }, now, 50), true, "custom grace")
+	eq(worktree.auto_cleanup_due({ settledAt = now - 100 }, now, 500), false, "custom grace blocks")
+	local old_path = "/tmp/root/.worktrees/old"
+	local fresh_path = "/tmp/root/.worktrees/fresh"
+	local active_path = "/tmp/root/.worktrees/active"
+	local store = {
+		[old_path] = valid_meta({ settledAt = now - grace - 5, settledReason = "pr-merged" }),
+		[fresh_path] = valid_meta({ settledAt = now - 60, settledReason = "pr-merged" }),
+		[active_path] = valid_meta({ createdAt = now - grace - 5 }),
+	}
+	with_settle_stores(store, function()
+		local due = worktree.cleanup_due_paths(now)
+		eq(#due, 1)
+		eq(due[1], old_path)
+		eq(#worktree.cleanup_due_paths(now, 30), 2, "shorter grace makes fresh thread due")
+	end)
 end)
 
 test("active_items_hide_settled_worktrees", function()

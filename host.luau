@@ -4299,6 +4299,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 							url = pr_url,
 							title = git.commit_title(item, st.branch),
 							state = "OPEN",
+							headRefName = st.branch,
 						}, function(): boolean
 							return alive(state)
 						end)
@@ -4887,13 +4888,18 @@ local diff_def: BlockDef<State> = {
 
 tern.block.define("diff", diff_def)
 
--- Background cleanup for settled threads: the window half closes idle panes
--- and queues the path; the host owns `tern.pane.list` and performs the safe,
--- non-force deletion once no live pane uses the worktree.
+-- Background cleanup for settled threads: a periodic scan reaps worktrees that
+-- have stayed settled past the grace period (AUTO_CLEANUP_GRACE_S), performing
+-- the same safe, non-force deletion once no live pane uses them. Recently
+-- settled threads are left untouched until a later scan finds them old enough.
+local CLEANUP_SCAN_MS = 10 * 60 * 1000
+local CLEANUP_RETRY_TRANSIENT_S = 60 * 60
+local CLEANUP_RETRY_KEPT_S = 6 * 60 * 60
 local cleanup_worker_busy = false
 local cleanup_worker_timer: any = nil
 local cleanup_worker_unloaded = false
 local cleanup_last_refresh = ""
+local cleanup_defer_until: { [string]: number } = {}
 local function cleanup_worker_live(): boolean
 	return not cleanup_worker_unloaded
 end
@@ -4930,15 +4936,34 @@ local function schedule_cleanup_worker(ms: number, force: boolean?)
 			schedule_cleanup_worker(300)
 			return
 		end
-		local requests = worktree.read_cleanup_requests()
+		local now = os.time()
+		local due = worktree.cleanup_due_paths(now)
+		local due_set: { [string]: boolean } = {}
+		for _, p in due do
+			due_set[p] = true
+		end
+		for p in cleanup_defer_until do
+			if not due_set[p] then
+				cleanup_defer_until[p] = nil
+			end
+		end
 		local path: string? = nil
-		for candidate, at in requests do
-			if path == nil or at < (requests[path] or math.huge) then
-				path = candidate
+		local next_defer: number? = nil
+		for _, p in due do
+			local until_ts = cleanup_defer_until[p] or 0
+			if until_ts <= now then
+				path = p
+				break
+			elseif next_defer == nil or until_ts < next_defer then
+				next_defer = until_ts
 			end
 		end
 		if not path then
-			schedule_cleanup_worker(1500)
+			local wait_ms = CLEANUP_SCAN_MS
+			if next_defer ~= nil then
+				wait_ms = math.max(1000, math.min(CLEANUP_SCAN_MS, (next_defer - now) * 1000))
+			end
+			schedule_cleanup_worker(wait_ms)
 			return
 		end
 		cleanup_worker_busy = true
@@ -4951,37 +4976,32 @@ local function schedule_cleanup_worker(ms: number, force: boolean?)
 				end
 				return nil
 			end,
-		}, function(result: any, _err: string?)
+		}, function(result: any, err: string?)
 			cleanup_worker_busy = false
 			if cleanup_worker_unloaded then
 				return
 			end
-			local note = if type(result) == "table" then tostring(result.note or "") else ""
-			local transient = worktree.cleanup_note_is_transient(note)
-			if not transient then
-				worktree.clear_cleanup_request(path)
-			end
+			local deleted = type(result) == "table" and result.deleted == true
+			local note = if type(result) == "table" then tostring(result.note or "") else tostring(err or "")
+			worktree.clear_cleanup_request(path)
 			cleanup_refresh_if_changed(
 				path
 					.. "|"
-					.. tostring(type(result) == "table" and result.deleted == true)
+					.. tostring(deleted)
 					.. "|"
 					.. note
 			)
-			schedule_cleanup_worker(if transient then 10000 else 300)
+			if deleted then
+				cleanup_defer_until[path] = nil
+			else
+				local transient = worktree.cleanup_note_is_transient(note)
+				cleanup_defer_until[path] = os.time()
+					+ (if transient then CLEANUP_RETRY_TRANSIENT_S else CLEANUP_RETRY_KEPT_S)
+			end
+			schedule_cleanup_worker(300)
 		end)
 	end)
 	cleanup_worker_timer = handle
 end
 
-local function wake_cleanup_worker()
-	if cleanup_worker_unloaded or cleanup_worker_busy then
-		return
-	end
-	if next(worktree.read_cleanup_requests()) ~= nil then
-		schedule_cleanup_worker(150, true)
-	end
-end
-tern.on("cwd", wake_cleanup_worker)
-tern.on("pane_exited", wake_cleanup_worker)
-schedule_cleanup_worker(1200)
+schedule_cleanup_worker(5000)

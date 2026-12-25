@@ -1015,7 +1015,7 @@ local function panel_meta_pr(meta: any): any
 		state = state,
 		isDraft = false,
 		baseRefName = "",
-		headRefName = "",
+		headRefName = if type(meta.prBranch) == "string" then meta.prBranch else "",
 		mergeable = "",
 		reviewDecision = "",
 		checks = {},
@@ -1032,6 +1032,9 @@ local function panel_sync_meta(ctx: any, pr: any): ()
 	local payload: any = { number = pr.number, state = pr.state, title = pr.title }
 	if type(pr.url) == "string" and util.external_url_ok(pr.url) then
 		payload.url = pr.url
+	end
+	if type(pr.headRefName) == "string" and util.branch_ok(pr.headRefName) then
+		payload.headRefName = pr.headRefName
 	end
 	pcall(function()
 		worktree.apply_pr_sync(ctx.path, payload, function(): boolean
@@ -1223,8 +1226,9 @@ local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, a
 					finish(nil, serr or "could not settle thread", live_cx)
 					return
 				end
-				worktree.request_cleanup(path)
-				result.queued = true
+				-- Worktree deletion is deferred to the host's periodic cleanup
+				-- worker once the thread has been settled past the grace period.
+				result.cleanupScheduled = true
 				result.closedPanes = closed
 				result.deleted = false
 				finish(result, nil, live_cx)
@@ -1327,8 +1331,8 @@ local function panel_run_settle(cx: any): ()
 			panel_set_notice("bad", tostring(err))
 		elseif result and result.active == true then
 			panel_set_notice("bad", "Thread has active work; stop or finish it before settling")
-		elseif result and result.queued == true then
-			panel_set_notice("ok", "Thread settled; worktree cleanup queued")
+		elseif result and result.cleanupScheduled == true then
+			panel_set_notice("ok", "Thread settled; cleanup runs after a few days")
 		elseif result and result.deleted == true then
 			panel_set_notice("ok", "Thread settled; worktree deleted")
 		elseif result and result.settled == true then
@@ -1337,9 +1341,9 @@ local function panel_run_settle(cx: any): ()
 		else
 			panel_set_notice("bad", "Could not settle thread")
 		end
-		if result and result.queued == true and live_cx then
+		if result and result.cleanupScheduled == true and live_cx then
 			pcall(function()
-				live_cx:toast("success", "Thread settled", "Worktree cleanup queued")
+				live_cx:toast("success", "Thread settled", "Cleanup runs after a few days")
 			end)
 		end
 		load_meta_cache()
@@ -1443,7 +1447,7 @@ local function thread_run_settle(cx: any, path: any): ()
 		end
 		local level = "success"
 		local text = "Thread settled"
-		local sub: string? = "Worktree cleanup queued"
+		local sub: string? = "Cleanup runs after a few days"
 		if err then
 			level = "error"
 			text = tostring(err)
@@ -1452,10 +1456,10 @@ local function thread_run_settle(cx: any, path: any): ()
 			level = "warning"
 			text = "Thread has active work"
 			sub = "Stop or finish it before settling"
-		elseif result and result.queued == true then
+		elseif result and result.cleanupScheduled == true then
 			level = "success"
 			text = "Thread settled"
-			sub = "Worktree cleanup queued"
+			sub = "Cleanup runs after a few days"
 		elseif result and result.deleted == true then
 			level = "success"
 			text = "Thread settled"
@@ -2037,7 +2041,12 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 				-- the bottom of the card instead of dropping the section.
 				local next_pr = pr
 				if next_pr == nil then
-					next_pr = panel_meta_pr(ctx.meta)
+					local stored = panel_meta_pr(ctx.meta)
+					local meta_branch = if type(ctx.meta) == "table" and type(ctx.meta.prBranch) == "string"
+						then ctx.meta.prBranch else ""
+					if stored and (meta_branch == "" or meta_branch == branch) then
+						next_pr = stored
+					end
 				end
 				branch_panel.pr = next_pr
 				branch_panel.pr_cache[pr_key] = { at = os.time(), pr = next_pr, err = nil }
@@ -2334,6 +2343,9 @@ local function panel_run_merge(method: any, cx: any): ()
 					merged[k] = v
 				end
 				merged.state = "MERGED"
+				if type(merged.headRefName) ~= "string" or merged.headRefName == "" then
+					merged.headRefName = tostring(st.branch or "")
+				end
 				branch_panel.pr = merged
 				if branch_panel.pr_key ~= "" then
 					branch_panel.pr_cache[branch_panel.pr_key] = { at = os.time(), pr = merged, err = nil }
@@ -2345,6 +2357,7 @@ local function panel_run_merge(method: any, cx: any): ()
 					url = pr_url,
 					title = pr_title,
 					state = "MERGED",
+					headRefName = tostring(st.branch or ""),
 				})
 			end
 			if same then
@@ -2635,6 +2648,11 @@ local function reconcile_threads(cx: any): ()
 					local updated = worktree.update_meta(path, nil, function(m: any): any
 						m.settledAt = nil
 						m.settledReason = nil
+						local n = tonumber(m.prNumber)
+						local st = worktree.parse_pr_state(m.prState)
+						if n and n > 0 and st then
+							m.settleDismissedKey = worktree.dismiss_key(n, st)
+						end
 						return m
 					end)
 					if type(updated) == "table" then
@@ -3043,11 +3061,16 @@ local function thread_unsettle(cx: any, index: number): ()
 		local updated = worktree.update_meta(path, nil, function(m: any): any
 			m.settledAt = nil
 			m.settledReason = nil
+			-- A manually unsettled PR must not auto-settle again on reload or
+			-- poll; only a reopened PR clears this dismissal.
+			local n = tonumber(m.prNumber)
+			local st = worktree.parse_pr_state(m.prState)
+			if n and n > 0 and st then
+				m.settleDismissedKey = worktree.dismiss_key(n, st)
+			end
 			return m
 		end)
 		if type(updated) == "table" then
-			-- Keep the same merged/closed PR from being auto-settled again
-			-- immediately; a reopened PR (different state) still re-settles.
 			settle_runtime.tried[path] = "0::" .. tostring(updated.prState or "")
 			settle_runtime.active_blocked[path] = nil
 		end
