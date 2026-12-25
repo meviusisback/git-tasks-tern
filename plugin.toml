@@ -12,6 +12,10 @@ styles = ["ui/styles.css"]
 entry = "ui/branch.luau"
 styles = ["ui/branch.css"]
 
+[ui.settled]
+entry = "ui/settled.luau"
+styles = ["ui/settled.css"]
+
 [[blocks]]
 id = "tasks"
 title = "Git Tasks"
