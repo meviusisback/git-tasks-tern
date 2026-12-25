@@ -61,3 +61,16 @@
 	padding-top: 0;
 	padding-bottom: 1.5px;
 }
+
+/* Git Tasks owns the sidebar body: replace the native vertical tab list and
+   filter with the project header, active thread groups, and Settled section. */
+html.tabs-v #sidebar > nav.tn-vt.turn,
+html.tabs-v #sidebar > .tn-vt-find,
+html.tabs-v #sidebar > .tn-vt-grip,
+html.tabs-v #sidebar > .tn-vt-ghosts {
+	display: none !important;
+}
+
+html.tabs-v #sidebar {
+	gap: 8px;
+}

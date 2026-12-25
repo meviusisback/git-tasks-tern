@@ -12,17 +12,22 @@ local providers = require("./lib/providers")
 
 local KIND = "git-tasks.tasks"
 local PREFIX = "tern-git-tasks://"
-local SETTLED_MOUNT_ID = "settled"
-local SETTLED_UI_ENTRY = "settled"
-local SETTLED_MAX_ROWS = 20
-local settled_panel = {
+local THREAD_MOUNT_ID = "threads"
+local THREAD_UI_ENTRY = "sidebar"
+local THREAD_MAX_ITEMS = 64
+local THREAD_MAX_SETTLED = 20
+local thread_panel = {
 	mounted = false,
 	unloaded = false,
-	collapsed = true,
+	collapsedSettled = true,
+	collapsedGroups = {},
 	records = {},
+	items = {},
 	model_sig = "",
 }
-local settled_refresh: any = nil
+local thread_refresh: any = nil
+local schedule_thread_refresh: any = nil
+local thread_refresh_pending = false
 local ensure_git_tasks_all_tabs: any = nil
 local ensure_git_tasks_in_tab: any = nil
 local TASKS_TARGET_COLS = 70
@@ -213,6 +218,19 @@ local meta_timer: any = nil
 local unloaded = false
 local settle_scan: any = nil
 
+schedule_thread_refresh = function(): ()
+	if thread_refresh_pending or thread_panel.unloaded or not thread_panel.mounted then
+		return
+	end
+	thread_refresh_pending = true
+	tern.timer(0, function(cx: WindowCx?)
+		thread_refresh_pending = false
+		if cx and not thread_panel.unloaded and type(thread_refresh) == "function" then
+			thread_refresh(cx)
+		end
+	end)
+end
+
 local function load_meta_cache(): boolean
 	local ok, raw = pcall(function()
 		return tern.kv.get("worktreeMeta")
@@ -314,8 +332,8 @@ local function schedule_meta_poll()
 		if cx and settle_scan then
 			settle_scan(cx, {})
 		end
-		if type(settled_refresh) == "function" then
-			settled_refresh()
+		if cx and type(thread_refresh) == "function" then
+			thread_refresh(cx)
 		end
 		schedule_meta_poll()
 	end)
@@ -1347,8 +1365,8 @@ settle_scan = function(cx: any, opts: any): ()
 							if live_cx and load_meta_cache() then
 								sync_open_tabs(live_cx)
 							end
-							if type(settled_refresh) == "function" then
-								settled_refresh()
+							if live_cx and type(thread_refresh) == "function" then
+								thread_refresh(live_cx)
 							end
 							tern.timer(0, function(cx2: any)
 								if cx2 then
@@ -1419,8 +1437,8 @@ local function panel_run_settle(cx: any): ()
 		end
 		load_meta_cache()
 		panel_publish()
-		if type(settled_refresh) == "function" then
-			settled_refresh()
+		if live_cx and type(thread_refresh) == "function" then
+			thread_refresh(live_cx)
 		end
 		tern.timer(0, function(cx2: any)
 			if cx2 then
@@ -1428,6 +1446,20 @@ local function panel_run_settle(cx: any): ()
 			end
 		end)
 	end)
+end
+
+local function panel_clean_cwd(raw: any): string?
+	if type(raw) ~= "string" or raw == "" or #raw > 4096 then
+		return nil
+	end
+	if string.find(raw, "[%z\1-\31\127]") or worktree.has_dotdot(raw) then
+		return nil
+	end
+	local clean = worktree.canonical_path(raw)
+	if clean == "" or not worktree.meta_key_ok(clean) then
+		return nil
+	end
+	return clean
 end
 
 local function panel_focused_cwd(cx: any): string?
@@ -1443,18 +1475,43 @@ local function panel_focused_cwd(cx: any): string?
 	if not ok2 or type(pane) ~= "table" then
 		return nil
 	end
-	local cwd = pane.cwd
-	if type(cwd) ~= "string" or cwd == "" or #cwd > 4096 then
+	local direct = panel_clean_cwd(pane.cwd)
+	if direct then
+		return direct
+	end
+	-- A focused Git Tasks/plugin block may have no cwd; the tab's agent or
+	-- terminal pane still identifies the repository the thread is working in.
+	local tab_id = pane.tab
+	if type(tab_id) ~= "number" then
+		local ok_tab, mapped = pcall(function()
+			return cx.session:tab_of(id)
+		end)
+		if ok_tab and type(mapped) == "number" then
+			tab_id = mapped
+		end
+	end
+	if type(tab_id) ~= "number" then
 		return nil
 	end
-	if string.find(cwd, "[%z\1-\31\127]") or worktree.has_dotdot(cwd) then
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok_panes or type(panes) ~= "table" then
 		return nil
 	end
-	local clean = worktree.canonical_path(cwd)
-	if clean == "" or not worktree.meta_key_ok(clean) then
-		return nil
+	local fallback: string? = nil
+	for _, candidate in panes do
+		if type(candidate) == "table" and candidate.tab == tab_id and candidate.pane ~= id then
+			local clean = panel_clean_cwd(candidate.cwd)
+			if clean then
+				if candidate.kind == "agent" then
+					return clean
+				end
+				fallback = fallback or clean
+			end
+		end
 	end
-	return clean
+	return fallback
 end
 
 local function panel_context_for(cwd: string, cb: (any) -> ()): ()
@@ -1721,6 +1778,9 @@ panel_publish = function(): ()
 	end
 	branch_panel.model_sig = key
 	tern.ui.update(PANEL_MOUNT_ID, model)
+	if type(schedule_thread_refresh) == "function" then
+		schedule_thread_refresh()
+	end
 end
 
 local function panel_schedule_poll(): ()
@@ -2295,56 +2355,338 @@ local function settled_model_row(rec: any): any
 	}
 end
 
-settled_refresh = function(): ()
-	if settled_panel.unloaded or not settled_panel.mounted then
-		return
+local function thread_canonical_cwd(raw: any): string
+	if type(raw) ~= "string" or raw == "" or #raw > 4096 then
+		return ""
 	end
+	if string.find(raw, "[%z\1-\31\127]") or worktree.has_dotdot(raw) then
+		return ""
+	end
+	return worktree.canonical_path(raw)
+end
+
+local function thread_tab_cwd(tab: any, panes: { any }): string
+	local direct = thread_canonical_cwd(tab.cwd)
+	if direct ~= "" then
+		return direct
+	end
+	local fallback = ""
+	for _, pane in panes do
+		if type(pane) == "table" and pane.tab == tab.id and pane.pane ~= tab.pane then
+			local cwd = thread_canonical_cwd(pane.cwd)
+			if cwd ~= "" then
+				if pane.kind == "agent" or pane.kind == "terminal" then
+					return cwd
+				end
+				fallback = fallback ~= "" and fallback or cwd
+			end
+		end
+	end
+	return fallback
+end
+
+local function thread_match_project(cwd: string, entries_sorted: { any }): (string?, any?, string)
+	if cwd == "" then
+		return nil, nil, ""
+	end
+	local path, meta = lookup_worktree(cwd)
+	if meta then
+		local key = tostring(meta.repo or "")
+		if key == "" then
+			key = "path:" .. tostring(path or cwd)
+		end
+		return path, meta, key
+	end
+	for _, entry in entries_sorted do
+		local repo_root = tostring(entry.meta.repoRoot or "")
+		if repo_root ~= "" and (cwd == repo_root or string.sub(cwd, 1, #repo_root + 1) == repo_root .. "/") then
+			local key = tostring(entry.meta.repo or "")
+			if key == "" then
+				key = "path:" .. repo_root
+			end
+			return nil, entry.meta, key
+		end
+	end
+	return nil, nil, ""
+end
+
+local function thread_group_label(key: string, meta: any): string
+	if key == "~none" then
+		return "No project"
+	end
+	if type(meta) == "table" and type(meta.repo) == "string" and meta.repo ~= "" then
+		return worktree.safe_text(meta.repo, 80)
+	end
+	if string.sub(key, 1, 5) == "path:" then
+		return worktree.safe_text(util.basename(string.sub(key, 6)), 80)
+	end
+	return worktree.safe_text(key, 80)
+end
+
+local function persist_thread_groups(): ()
+	local out: { [string]: boolean } = {}
+	for key, value in thread_panel.collapsedGroups do
+		if type(key) == "string" and #key <= 200 and value == true then
+			out[key] = true
+		end
+	end
+	pcall(function()
+		tern.kv.set("threadSidebarCollapsedGroups", out)
+	end)
+end
+
+local function build_thread_model(cx: any): any
+	local tabs: { any } = {}
+	local panes: { any } = {}
+	local ok_tabs, raw_tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if ok_tabs and type(raw_tabs) == "table" then
+		tabs = raw_tabs
+	end
+	local ok_panes, raw_panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_panes and type(raw_panes) == "table" then
+		panes = raw_panes
+	end
+	local active_tab = active_tab_id(cx)
+	local entries = worktree.entries()
+	local entries_sorted = table.clone(entries)
+	table.sort(entries_sorted, function(a, b)
+		return #a.path > #b.path
+	end)
+	local focused_repo = ""
+	if branch_panel.context then
+		focused_repo = tostring(branch_panel.context.repo or "")
+	end
+	local groups: { [string]: any } = {}
+	local group_list: { any } = {}
+	for _, tab in tabs do
+		if type(tab) == "table" and type(tab.id) == "number" then
+			local cwd = thread_tab_cwd(tab, panes)
+			local entry_path, meta, key = thread_match_project(cwd, entries_sorted)
+			local context = branch_panel.context
+			if key == "" and type(context) == "table" and type(context.repo) == "string" and context.repo ~= "" then
+				local ctx_path = tostring(context.path or "")
+				if tab.id == active_tab
+					or (ctx_path ~= "" and cwd ~= "" and (cwd == ctx_path or string.sub(cwd, 1, #ctx_path + 1) == ctx_path .. "/")) then
+					key = context.repo
+					meta = meta or context.meta
+					entry_path = entry_path or ctx_path
+				end
+			end
+			if key == "" then
+				key = "~none"
+			end
+			local tab_name = if type(tab.name) == "string" then worktree.safe_text(tab.name, 80) else ""
+			local meta_name = if type(meta) == "table" and type(meta.displayName) == "string"
+				then worktree.safe_text(meta.displayName, 80)
+				else ""
+			local title = tab_name
+			if title == "" then
+				title = meta_name
+			end
+			if title == "" then
+				title = worktree.safe_text(tab.title or "Thread", 80)
+			end
+			if title == "" then
+				title = "Thread"
+			end
+			local parts: { string } = {}
+			if type(meta) == "table" and meta.prNumber then
+				local pr_state = string.lower(tostring(meta.prState or ""))
+				table.insert(parts, "PR #" .. tostring(meta.prNumber) .. (if pr_state ~= "" then " " .. pr_state else ""))
+			end
+			if tab.id == active_tab and branch_panel.state and type(branch_panel.state.branch) == "string"
+				and branch_panel.state.branch ~= "" then
+				table.insert(parts, worktree.safe_text(branch_panel.state.branch, 60))
+			end
+			if #parts == 0 and entry_path ~= nil and entry_path ~= "" then
+				local base = worktree.safe_text(util.basename(entry_path), 40)
+				if base ~= "" and base ~= title then
+					table.insert(parts, base)
+				end
+			end
+			if #parts == 0 and cwd ~= "" then
+				local base = worktree.safe_text(util.basename(cwd), 40)
+				if base ~= "" then
+					table.insert(parts, base)
+				end
+			end
+			if tab.busy == true then
+				table.insert(parts, "working")
+			end
+			if #parts == 0 and type(tab.program) == "string" and tab.program ~= "" then
+				table.insert(parts, worktree.safe_text(util.basename(tab.program), 40))
+			end
+			local group = groups[key]
+			if not group then
+				group = {
+					key = key,
+					label = thread_group_label(key, meta),
+					rows = {},
+					active = false,
+				}
+				groups[key] = group
+				table.insert(group_list, group)
+			end
+			local is_active = tab.id == active_tab
+			if is_active then
+				group.active = true
+			end
+			table.insert(group.rows, {
+				tab = tab.id,
+				pane = tab.pane,
+				title = title,
+				meta = table.concat(parts, " · "),
+				active = is_active,
+				busy = tab.busy == true,
+			})
+		end
+	end
+	table.sort(group_list, function(a, b)
+		local a_focus = focused_repo ~= "" and a.label == focused_repo
+		local b_focus = focused_repo ~= "" and b.label == focused_repo
+		if a_focus ~= b_focus then
+			return a_focus
+		end
+		local a_none = a.key == "~none"
+		local b_none = b.key == "~none"
+		if a_none ~= b_none then
+			return not a_none
+		end
+		if a.active ~= b.active then
+			return a.active
+		end
+		return a.label < b.label
+	end)
+	local items: { any } = {}
+	local shown_threads = 0
+	local total_threads = 0
+	for _, group in group_list do
+		local collapsed = thread_panel.collapsedGroups[group.key] == true
+		if #items < THREAD_MAX_ITEMS then
+			table.insert(items, {
+				kind = "group",
+				key = group.key,
+				title = group.label,
+				tail = tostring(#group.rows),
+				active = group.active,
+				collapsed = collapsed,
+			})
+		end
+		if not collapsed then
+			for _, row in group.rows do
+				total_threads += 1
+				if #items < THREAD_MAX_ITEMS then
+					shown_threads += 1
+					table.insert(items, {
+						kind = "thread",
+						tab = row.tab,
+						pane = row.pane,
+						title = row.title,
+						meta = row.meta,
+						active = row.active,
+						busy = row.busy,
+					})
+				end
+			end
+		end
+	end
+	thread_panel.items = items
 	local entries = worktree.read_settled_entries()
-	settled_panel.records = entries
+	thread_panel.records = entries
 	local records: { any } = {}
 	local shown = 0
 	for i, rec in entries do
-		if i <= SETTLED_MAX_ROWS then
+		if i <= THREAD_MAX_SETTLED then
 			shown += 1
 			table.insert(records, settled_model_row(rec))
 		end
 	end
-	local model = {
-		collapsed = settled_panel.collapsed == true,
-		count = #entries,
-		records = records,
-		more = math.max(0, #entries - shown),
+	return {
+		items = items,
+		itemsMore = math.max(0, total_threads - shown_threads),
+		activeCount = #tabs,
+		settled = {
+			collapsed = thread_panel.collapsedSettled == true,
+			count = #entries,
+			records = records,
+			more = math.max(0, #entries - shown),
+		},
 	}
-	local ok, sig = pcall(tern.json.encode, model)
-	local key = if ok and type(sig) == "string" then sig else ""
-	if key ~= "" and key == settled_panel.model_sig then
-		return
-	end
-	settled_panel.model_sig = key
-	tern.ui.update(SETTLED_MOUNT_ID, model)
 end
 
-local function settled_event(ev: any, cx: any): ()
-	if settled_panel.unloaded or type(ev) ~= "table" then
+thread_refresh = function(cx: any): ()
+	if thread_panel.unloaded or not thread_panel.mounted or not cx then
+		return
+	end
+	local model = build_thread_model(cx)
+	local ok, sig = pcall(tern.json.encode, model)
+	local key = if ok and type(sig) == "string" then sig else ""
+	if key ~= "" and key == thread_panel.model_sig then
+		return
+	end
+	thread_panel.model_sig = key
+	tern.ui.update(THREAD_MOUNT_ID, model)
+end
+
+local function thread_event(ev: any, cx: any): ()
+	if thread_panel.unloaded or type(ev) ~= "table" then
 		return
 	end
 	if tostring(ev.ev or "") ~= "action" or tostring(ev.key or "") ~= "panel" then
 		return
 	end
 	local value = tostring(ev.value or "")
-	if value == "toggle" then
-		settled_panel.collapsed = not settled_panel.collapsed
+	if value == "toggleSettled" then
+		thread_panel.collapsedSettled = not thread_panel.collapsedSettled
 		pcall(function()
-			tern.kv.set("settledPanelCollapsed", settled_panel.collapsed == true)
+			tern.kv.set("settledPanelCollapsed", thread_panel.collapsedSettled == true)
 		end)
-		settled_panel.model_sig = ""
-		settled_refresh()
+		thread_panel.model_sig = ""
+		if cx then
+			thread_refresh(cx)
+		end
+		return
+	end
+	local item_prefix = "item:"
+	if string.sub(value, 1, #item_prefix) == item_prefix then
+		local index = tonumber(string.sub(value, #item_prefix + 1))
+		local item = if index and index >= 1 and index == math.floor(index) then thread_panel.items[index] else nil
+		if type(item) ~= "table" then
+			return
+		end
+		if item.kind == "group" then
+			local key = tostring(item.key or "")
+			if key == "" then
+				return
+			end
+			if thread_panel.collapsedGroups[key] == true then
+				thread_panel.collapsedGroups[key] = nil
+			else
+				thread_panel.collapsedGroups[key] = true
+			end
+			persist_thread_groups()
+			thread_panel.model_sig = ""
+			if cx then
+				thread_refresh(cx)
+			end
+		elseif item.kind == "thread" then
+			local pane = tonumber(item.pane)
+			if pane and cx and type(cx.layout) == "table" and type(cx.layout.focus) == "function" then
+				pcall(function()
+					cx.layout:focus(pane)
+				end)
+			end
+		end
 		return
 	end
 	local prefix = "openPr:"
 	if string.sub(value, 1, #prefix) == prefix then
 		local index = tonumber(string.sub(value, #prefix + 1))
-		local rec = if index and index >= 1 and index == math.floor(index) then settled_panel.records[index] else nil
+		local rec = if index and index >= 1 and index == math.floor(index) then thread_panel.records[index] else nil
 		local target = util.external_url(if type(rec) == "table" then rec.prUrl else nil)
 		if target and cx and type(cx.open) == "function" then
 			cx:open(target)
@@ -2374,20 +2716,40 @@ if panel_available() then
 	local ok_settled_collapsed, saved_settled_collapsed = pcall(function()
 		return tern.kv.get("settledPanelCollapsed")
 	end)
-	settled_panel.collapsed = if ok_settled_collapsed and type(saved_settled_collapsed) == "boolean"
+	thread_panel.collapsedSettled = if ok_settled_collapsed and type(saved_settled_collapsed) == "boolean"
 		then saved_settled_collapsed
 		else true
-	settled_panel.mounted = true
-	tern.ui.mount(SETTLED_MOUNT_ID, {
-		ui = SETTLED_UI_ENTRY,
+	local ok_groups, saved_groups = pcall(function()
+		return tern.kv.get("threadSidebarCollapsedGroups")
+	end)
+	if ok_groups and type(saved_groups) == "table" then
+		for key, value in saved_groups do
+			if type(key) == "string" and #key <= 200 and value == true then
+				thread_panel.collapsedGroups[key] = true
+			end
+		end
+	end
+	thread_panel.mounted = true
+	tern.ui.mount(THREAD_MOUNT_ID, {
+		ui = THREAD_UI_ENTRY,
 		slot = "sidebar.panel",
-		model = { collapsed = settled_panel.collapsed, count = 0, records = {}, more = 0 },
+		model = {
+			items = {},
+			itemsMore = 0,
+			activeCount = 0,
+			settled = {
+				collapsed = thread_panel.collapsedSettled == true,
+				count = 0,
+				records = {},
+				more = 0,
+			},
+		},
 		event = function(ev: any, cx: any)
-			settled_event(ev, cx)
+			thread_event(ev, cx)
 		end,
 		closed = function(reason: string, _err: string?, _cx: any)
 			if reason == "failed" or reason == "detached" then
-				settled_panel.mounted = false
+				thread_panel.mounted = false
 			end
 		end,
 	})
@@ -2395,12 +2757,13 @@ if panel_available() then
 		if branch_panel.unloaded then
 			return
 		end
-		settled_refresh()
 		if cx then
+			thread_refresh(cx)
 			panel_refresh(cx, { force_pr = false })
 		else
 			tern.timer(100, function(cx2: any)
 				if not branch_panel.unloaded and cx2 then
+					thread_refresh(cx2)
 					panel_refresh(cx2, { force_pr = false })
 				end
 			end)
@@ -2408,47 +2771,54 @@ if panel_available() then
 	end)
 	tern.on("focus", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("cwd", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 	end)
 	tern.on("pane_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 	end)
 	tern.on("pane_closed", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("tab_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
+	end)
+	tern.on("tab_closed", function(_ev: any, cx: any)
+		panel_refresh(cx, { force_pr = false })
+		thread_refresh(cx)
+	end)
+	tern.on("title", function(_ev: any, cx: any)
+		thread_refresh(cx)
 	end)
 	tern.on("agent_finished", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("window_start", function(cx: any)
 		panel_refresh(cx, { force_pr = false })
-		settled_refresh()
+		thread_refresh(cx)
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
 	end)
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
-		settled_panel.unloaded = true
+		thread_panel.unloaded = true
 		if branch_panel.poll_timer then
 			branch_panel.poll_timer:cancel()
 			branch_panel.poll_timer = nil

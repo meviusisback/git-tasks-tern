@@ -12,9 +12,9 @@ styles = ["ui/styles.css"]
 entry = "ui/branch.luau"
 styles = ["ui/branch.css"]
 
-[ui.settled]
-entry = "ui/settled.luau"
-styles = ["ui/settled.css"]
+[ui.sidebar]
+entry = "ui/sidebar.luau"
+styles = ["ui/sidebar.css"]
 
 [[blocks]]
 id = "tasks"

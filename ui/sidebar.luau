@@ -1,0 +1,200 @@
+-- T3-style sidebar thread list UI bundle: active tabs grouped by repository,
+-- plus the collapsible Settled archive. It renders the model and sends
+-- validated actions back to the window half; it does no I/O itself.
+
+local MAX_ITEMS = 64
+local MAX_SETTLED = 20
+
+local function update(ui, model)
+	local items = if type(model) == "table" and type(model.items) == "table" then model.items else {}
+	local active_count = if type(model) == "table" then tonumber(model.activeCount) or 0 else 0
+	ui.text("activeCount", tostring(active_count))
+	ui.classes("empty", "ts-empty" .. (if #items > 0 then " ts-hidden" else ""))
+	for i = 1, MAX_ITEMS do
+		local key = "item" .. tostring(i)
+		local item = items[i]
+		if type(item) == "table" then
+			local is_group = item.kind == "group"
+			local active = item.active == true
+			local busy = item.busy == true
+			local collapsed = item.collapsed == true
+			local cls = "ts-item " .. (if is_group then "ts-group" else "ts-thread")
+			if active then
+				cls ..= " is-active"
+			end
+			if busy then
+				cls ..= " is-busy"
+			end
+			if collapsed then
+				cls ..= " is-collapsed"
+			end
+			ui.classes(key, cls)
+			ui.unset(key, "disabled")
+			ui.attr(key, "aria-disabled", "false")
+			if is_group then
+				ui.attr(key, "aria-expanded", if collapsed then "false" else "true")
+			else
+				ui.unset(key, "aria-expanded")
+			end
+			ui.text("chev" .. tostring(i), if is_group then (if collapsed then "▸" else "▾") else "")
+			ui.text("title" .. tostring(i), tostring(item.title or "Thread"))
+			ui.text("meta" .. tostring(i), tostring(item.meta or ""))
+			ui.text("tail" .. tostring(i), tostring(item.tail or ""))
+		else
+			ui.classes(key, "ts-item ts-hidden")
+			ui.attr(key, "disabled", "disabled")
+			ui.attr(key, "aria-disabled", "true")
+			ui.unset(key, "aria-expanded")
+			ui.text("chev" .. tostring(i), "")
+			ui.text("title" .. tostring(i), "")
+			ui.text("meta" .. tostring(i), "")
+			ui.text("tail" .. tostring(i), "")
+		end
+	end
+	local items_more = if type(model) == "table" then tonumber(model.itemsMore) or 0 else 0
+	ui.classes("activeMore", "ts-more" .. (if items_more > 0 then "" else " ts-hidden"))
+	ui.text("activeMore", if items_more > 0 then "+" .. tostring(items_more) .. " more threads" else "")
+
+	local settled = if type(model) == "table" and type(model.settled) == "table" then model.settled else {}
+	local records = if type(settled.records) == "table" then settled.records else {}
+	local collapsed = settled.collapsed == true
+	local count = if type(settled) == "table" then tonumber(settled.count) or #records else #records
+	local empty = #records == 0
+	ui.classes(
+		"settledSection",
+		"ts-section ts-settled"
+			.. (if empty then " ts-settled-empty" else "")
+			.. (if collapsed then " is-collapsed" else "")
+	)
+	ui.attr("settledHead", "aria-expanded", if collapsed then "false" else "true")
+	ui.text("settledChev", if collapsed then "▸" else "▾")
+	ui.text("settledCount", tostring(count))
+	for i = 1, MAX_SETTLED do
+		local key = "srow" .. tostring(i)
+		local rec = records[i]
+		if type(rec) == "table" then
+			local open = rec.open == true
+			ui.classes(key, "ts-settled-row" .. (if open then "" else " ts-no-open"))
+			ui.text("stitle" .. tostring(i), tostring(rec.title or "Settled thread"))
+			ui.text("smeta" .. tostring(i), tostring(rec.meta or ""))
+			if open then
+				ui.unset(key, "disabled")
+				ui.attr(key, "aria-disabled", "false")
+			else
+				ui.attr(key, "disabled", "disabled")
+				ui.attr(key, "aria-disabled", "true")
+			end
+		else
+			ui.classes(key, "ts-settled-row ts-hidden")
+			ui.text("stitle" .. tostring(i), "")
+			ui.text("smeta" .. tostring(i), "")
+			ui.attr(key, "disabled", "disabled")
+			ui.attr(key, "aria-disabled", "true")
+		end
+	end
+	local more = if type(settled) == "table" then tonumber(settled.more) or 0 else 0
+	ui.classes("settledMore", "ts-more" .. (if more > 0 then "" else " ts-hidden"))
+	ui.text("settledMore", if more > 0 then "+" .. tostring(more) .. " more" else "")
+end
+
+return {
+	mount = function(ui, model)
+		ui.el("root", "", "section")
+		ui.classes("root", "ts-root")
+		ui.attr("root", "aria-label", "Threads")
+
+		ui.el("activeSection", "root", "section")
+		ui.classes("activeSection", "ts-section ts-active")
+		ui.el("activeHead", "activeSection", "div")
+		ui.classes("activeHead", "ts-section-head")
+		ui.el("activeLabel", "activeHead", "span")
+		ui.classes("activeLabel", "ts-label")
+		ui.text("activeLabel", "Active")
+		ui.el("activeCount", "activeHead", "span")
+		ui.classes("activeCount", "ts-count")
+		ui.el("items", "activeSection", "div")
+		ui.classes("items", "ts-items")
+		for i = 1, MAX_ITEMS do
+			local key = "item" .. tostring(i)
+			ui.el(key, "items", "button")
+			ui.classes(key, "ts-item ts-hidden")
+			ui.attr(key, "type", "button")
+			ui.bind(key, "click")
+			ui.el("chev" .. tostring(i), key, "span")
+			ui.classes("chev" .. tostring(i), "ts-chev")
+			ui.el("dot" .. tostring(i), key, "span")
+			ui.classes("dot" .. tostring(i), "ts-dot")
+			ui.el("body" .. tostring(i), key, "span")
+			ui.classes("body" .. tostring(i), "ts-item-body")
+			ui.el("title" .. tostring(i), "body" .. tostring(i), "span")
+			ui.classes("title" .. tostring(i), "ts-title")
+			ui.el("meta" .. tostring(i), "body" .. tostring(i), "span")
+			ui.classes("meta" .. tostring(i), "ts-meta")
+			ui.el("tail" .. tostring(i), key, "span")
+			ui.classes("tail" .. tostring(i), "ts-tail")
+		end
+		ui.el("activeMore", "activeSection", "div")
+		ui.classes("activeMore", "ts-more ts-hidden")
+		ui.el("empty", "activeSection", "div")
+		ui.classes("empty", "ts-empty")
+		ui.text("empty", "No open threads")
+
+		ui.el("settledSection", "root", "section")
+		ui.classes("settledSection", "ts-section ts-settled")
+		ui.el("settledHead", "settledSection", "button")
+		ui.classes("settledHead", "ts-section-head ts-settled-head")
+		ui.attr("settledHead", "type", "button")
+		ui.attr("settledHead", "aria-expanded", "true")
+		ui.bind("settledHead", "click")
+		ui.el("settledChev", "settledHead", "span")
+		ui.classes("settledChev", "ts-chev")
+		ui.el("settledLabel", "settledHead", "span")
+		ui.classes("settledLabel", "ts-label")
+		ui.text("settledLabel", "Settled")
+		ui.el("settledCount", "settledHead", "span")
+		ui.classes("settledCount", "ts-count")
+		ui.el("settledBody", "settledSection", "div")
+		ui.classes("settledBody", "ts-settled-body")
+		for i = 1, MAX_SETTLED do
+			local key = "srow" .. tostring(i)
+			ui.el(key, "settledBody", "button")
+			ui.classes(key, "ts-settled-row")
+			ui.attr(key, "type", "button")
+			ui.bind(key, "click")
+			ui.el("stitle" .. tostring(i), key, "span")
+			ui.classes("stitle" .. tostring(i), "ts-title")
+			ui.el("smeta" .. tostring(i), key, "span")
+			ui.classes("smeta" .. tostring(i), "ts-meta")
+		end
+		ui.el("settledMore", "settledBody", "div")
+		ui.classes("settledMore", "ts-more")
+
+		update(ui, model)
+	end,
+	update = update,
+	event = function(ui, ev)
+		if ev.ev ~= "click" then
+			return
+		end
+		local key = tostring(ev.key or "")
+		if key == "settledHead" then
+			ui.send("panel", "action", "toggleSettled")
+			return
+		end
+		local item_index = string.match(key, "^item(%d+)$")
+		if item_index then
+			local index = tonumber(item_index)
+			if index and index >= 1 and index <= MAX_ITEMS then
+				ui.send("panel", "action", "item:" .. tostring(index))
+			end
+			return
+		end
+		local settled_index = string.match(key, "^srow(%d+)$")
+		if settled_index then
+			local index = tonumber(settled_index)
+			if index and index >= 1 and index <= MAX_SETTLED then
+				ui.send("panel", "action", "openPr:" .. tostring(index))
+			end
+		end
+	end,
+}
