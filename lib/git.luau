@@ -388,7 +388,7 @@ function git.status_entries(path: string, cb: ({ { status: string, path: string 
 		cb({}, "invalid worktree path")
 		return
 	end
-	run({ "git", "-C", path, "status", "--porcelain" }, 20000, function(result: any)
+	run({ "git", "-C", path, "status", "--porcelain", "--ignore-submodules=all" }, 20000, function(result: any)
 		if result.spawn_error or result.timed_out or result.status ~= 0 then
 			cb({}, err_text(result))
 			return
@@ -815,7 +815,7 @@ function git.checkout_dirty(path: string, cb: (boolean) -> ()): ()
 		cb(false)
 		return
 	end
-	run({ "git", "-C", path, "status", "--porcelain" }, 10000, function(result: any)
+	run({ "git", "-C", path, "status", "--porcelain", "--ignore-submodules=all" }, 10000, function(result: any)
 		if type(result) ~= "table" or result.spawn_error or result.timed_out
 			or (tonumber(result.status) or 1) ~= 0 then
 			cb(false)
@@ -854,7 +854,7 @@ if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo git=
 echo git=1
 b=$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)
 echo "branch=$b"
-s=$(git -C "$d" status --porcelain 2>/dev/null || true)
+s=$(git -C "$d" status --porcelain --ignore-submodules=all 2>/dev/null || true)
 if [ -n "$s" ]; then echo dirty=1; else echo dirty=0; fi
 echo "changes=$(printf '%s\n' "$s" | awk 'NF { n++ } END { print n+0 }')"
 echo "untracked=$(printf '%s\n' "$s" | awk 'substr($0,1,2)=="??" { n++ } END { print n+0 }')"
@@ -1313,12 +1313,18 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					fail("git add failed: " .. err_text(add))
 					return
 				end
-				run({ "git", "-C", path, "commit", "-m", title }, 60000, function(commit: any)
-					if commit.spawn_error or commit.timed_out or commit.status ~= 0 then
-						fail("git commit failed: " .. err_text(commit))
+				run({ "git", "-C", path, "diff", "--cached", "--quiet" }, 15000, function(staged: any)
+					if not staged.spawn_error and not staged.timed_out and staged.status == 0 then
+						fail("nothing to commit: no staged changes (nested repositories or gitlinks are ignored)")
 						return
 					end
-					next_step()
+					run({ "git", "-C", path, "commit", "-m", title }, 60000, function(commit: any)
+						if commit.spawn_error or commit.timed_out or commit.status ~= 0 then
+							fail("git commit failed: " .. err_text(commit))
+							return
+						end
+						next_step()
+					end)
 				end)
 			end)
 		elseif step == "push" then
