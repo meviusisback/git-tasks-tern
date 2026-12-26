@@ -19,6 +19,9 @@ local THREAD_MAX_SETTLED = 20
 local THREAD_DIRTY_TTL_S = 12
 local thread_dirty_cache: { [string]: { dirty: boolean, at: number } } = {}
 local thread_dirty_inflight: { [string]: boolean } = {}
+local THREAD_PROJECT_MISS_TTL_S = 60
+local thread_project_cache: { [string]: { repo: string, root: string, at: number } } = {}
+local thread_project_inflight: { [string]: boolean } = {}
 local thread_panel = {
 	mounted = false,
 	unloaded = false,
@@ -2565,6 +2568,49 @@ local function thread_tab_cwd(tab: any, panes: { any }): string
 	return fallback
 end
 
+-- Resolves a project for tabs whose checkout has no worktree metadata (for
+-- example an agent opened in the repository's main checkout). Cached per cwd
+-- and refreshed asynchronously once git identifies the repo.
+local function thread_resolve_project(cwd: string): { repo: string, root: string }?
+	if cwd == "" or cwd == "/" then
+		return nil
+	end
+	local cached = thread_project_cache[cwd]
+	local now = os.time()
+	if cached then
+		if cached.repo ~= "" then
+			return cached
+		end
+		if now - cached.at < THREAD_PROJECT_MISS_TTL_S then
+			return nil
+		end
+	end
+	if thread_project_inflight[cwd] then
+		return nil
+	end
+	thread_project_inflight[cwd] = true
+	git.toplevel(cwd, function(root: string?, err: string?)
+		if err or not root then
+			thread_project_inflight[cwd] = nil
+			thread_project_cache[cwd] = { repo = "", root = "", at = os.time() }
+			return
+		end
+		local key = worktree.canonical_path(root)
+		git.detect_repo(key, function(repo: string?)
+			thread_project_inflight[cwd] = nil
+			local r = if type(repo) == "string" and repo ~= "" then worktree.safe_text(repo, 200) else ""
+			if r == "" and key ~= "" then
+				r = worktree.safe_text(util.basename(key), 200)
+			end
+			thread_project_cache[cwd] = { repo = r, root = key, at = os.time() }
+			if r ~= "" and type(schedule_thread_refresh) == "function" then
+				schedule_thread_refresh()
+			end
+		end)
+	end)
+	return nil
+end
+
 local function thread_match_project(cwd: string, entries_sorted: { any }): (string?, any?, string)
 	if cwd == "" then
 		return nil, nil, ""
@@ -2586,6 +2632,10 @@ local function thread_match_project(cwd: string, entries_sorted: { any }): (stri
 			end
 			return nil, entry.meta, key
 		end
+	end
+	local resolved = thread_resolve_project(cwd)
+	if resolved and resolved.repo ~= "" then
+		return nil, { repo = resolved.repo }, resolved.repo
 	end
 	return nil, nil, ""
 end
