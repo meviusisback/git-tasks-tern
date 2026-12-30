@@ -2229,6 +2229,50 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 	return { main = ui.col(main_children) }
 end
 
+function views.start(state: any, _cx: BlockCx): BlockView
+	local repos = if type(state.repos) == "table" then state.repos else {}
+	local repo_children: { Node } = {}
+	if #repos == 0 then
+		table.insert(repo_children, with_key(ui.text({
+			ui.span("No repositories followed yet. Add repositories or pick from GitHub to see issues and PRs.", "muted"),
+		}), "start_norepos"))
+	else
+		local chips: { Node } = {}
+		for i, repo in repos do
+			table.insert(chips, ui.badge(worktree.safe_text(repo, 60), "muted"))
+		end
+		table.insert(repo_children, with_key(ui.node("row", {
+			gap = "xs",
+			align = "center",
+			wrap = true,
+		}, chips), "start_repo_chips"))
+	end
+	table.insert(repo_children, with_key(ui.node("row", { gap = "xs", align = "center", wrap = true }, {
+		button("Settings", "openSettings", { size = "sm", icon = "sliders" }),
+		button("New worktree", "newWorktree", { size = "sm", icon = "branch" }),
+		button("New repo", "newRepo", { size = "sm", icon = "folder" }),
+	}), "start_repo_actions"))
+
+	local main_children: { Node } = {
+		with_key(ui.text({ ui.span("What should we work on?", "strong") }), "start_title"),
+		with_key(ui.text({ ui.span("No active threads. Pick how to start a new one — Git Tasks creates the worktree and opens the agent.", "muted") }), "start_subtitle"),
+		section_card("start_actions", "Start a thread", "sparkle", {
+			with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, {
+				button("From a PR or issue", "start.list", { variant = "primary", size = "sm", icon = "list" }),
+				button("New worktree", "newWorktree", { size = "sm", icon = "branch" }),
+				button("New repo", "newRepo", { size = "sm", icon = "folder" }),
+			}), "start_choices"),
+		}),
+		section_card("start_repos", "Repositories", "folder", repo_children),
+	}
+	return {
+		main = ui.col(main_children),
+		dock = ui.col({
+			ui.text({ ui.span("Pick how to start a new thread", "dim") }),
+		}),
+	}
+end
+
 function views.render(state: any, cx: BlockCx): BlockView
 	if state.mode == "detail" then
 		return views.detail(state, cx)
@@ -2248,6 +2292,8 @@ function views.render(state: any, cx: BlockCx): BlockView
 		return views.rename_worktree(state, cx)
 	elseif state.mode == "cleanup" then
 		return views.cleanup(state, cx)
+	elseif state.mode == "start" then
+		return views.start(state, cx)
 	end
 	return views.list(state, cx)
 end

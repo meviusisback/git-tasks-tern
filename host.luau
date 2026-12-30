@@ -4394,6 +4394,13 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 
 	if act == "refresh" then
 		refresh_list(state, false, true)
+	elseif act == "start.list" then
+		state.mode = "list"
+		state.focus = nil
+		sync_selection(state)
+		cx:render()
+		refresh_list(state, false, true)
+		arm_poll(state, POLL_MS)
 	elseif act == "newWorktree" then
 		open_new_worktree(state)
 	elseif act == "newWorktree.back" then
@@ -4969,6 +4976,9 @@ local function block_key(state: State, key: Key, cx: BlockCx): boolean?
 	if state.focus then
 		return handle_focus_key(state, key, cx)
 	end
+	if state.mode == "start" then
+		return false
+	end
 	if state.mode == "diff" then
 		return diff_handle_key(state, key, cx)
 	end
@@ -4994,17 +5004,18 @@ end
 
 local def: BlockDef<State> = {
 	font = "sans",
-	init = function(cx: BlockCx, _args: { string }, saved: any): State
+	init = function(cx: BlockCx, args: { string }, saved: any): State
 		local previous = running[cx.pane]
 		if previous then
 			retire(previous)
 		end
+		local start_mode = type(args) == "table" and args[1] == "start"
 		local repos, roots, filter, look, agentCommand = load_config()
 		local state: State = {
 			cx = cx,
 			pane = cx.pane,
 			retired = false,
-			mode = "list",
+			mode = if start_mode then "start" else "list",
 			returnMode = "list",
 			repos = repos,
 			cloneRoots = roots,
@@ -5133,6 +5144,10 @@ local def: BlockDef<State> = {
 		local allowed_repos = allowed_repo_set(state.repos)
 		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
 		reconcile_settled()
+		if start_mode then
+			cx:render()
+			return state
+		end
 		local bucket = current_bucket(state)
 		local cached = find_cached_bucket(state, bucket)
 		if cached then
@@ -5154,6 +5169,9 @@ local def: BlockDef<State> = {
 	end,
 
 	title = function(state: State): string?
+		if state.mode == "start" then
+			return "Git Tasks · start"
+		end
 		if state.mode == "diff" then
 			local name = worktree.safe_text(state.diffDisplayName, 60)
 			return "Git Tasks · diff" .. (if name ~= "" then " " .. name else "")

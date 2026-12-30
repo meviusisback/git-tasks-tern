@@ -37,6 +37,7 @@ local thread_refresh: any = nil
 local schedule_thread_refresh: any = nil
 local schedule_worktree_title_sync: any = nil
 local thread_close_tab: any = nil
+local focus_after_settle: any = nil
 local thread_refresh_pending = false
 local ensure_git_tasks_all_tabs: any = nil
 local ensure_git_tasks_in_tab: any = nil
@@ -235,6 +236,17 @@ local last_meta_sig = ""
 local meta_loaded = false
 local meta_timer: any = nil
 local unloaded = false
+
+local function schedule_focus_after_settle(cx: any)
+	if not focus_after_settle or not cx then
+		return
+	end
+	tern.timer(0, function(next_cx: any?)
+		if next_cx and not unloaded and focus_after_settle then
+			focus_after_settle(next_cx)
+		end
+	end)
+end
 local settle_scan: any = nil
 
 schedule_thread_refresh = function(): ()
@@ -1704,27 +1716,31 @@ local function panel_run_settle(cx: any): ()
 	panel_publish()
 	settle_runtime.tried[path] = nil
 	settle_runtime.active_blocked[path] = nil
-	local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
-	settle_one(cx, path, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
-		if branch_panel.unloaded then
-			return
-		end
-		branch_panel.busy = false
-		branch_panel.busy_label = ""
-		if err then
-			panel_set_notice("bad", tostring(err))
-		elseif result and result.active == true then
-			panel_set_notice("bad", "Thread has active work; stop or finish it before settling")
-		elseif result and result.cleanupScheduled == true then
-			panel_set_notice("ok", "Thread settled; cleanup runs after a few days")
-		elseif result and result.deleted == true then
-			panel_set_notice("ok", "Thread settled; worktree deleted")
-		elseif result and result.settled == true then
-			local note = tostring(result.note or "")
-			panel_set_notice("warn", "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else ""))
-		else
-			panel_set_notice("bad", "Could not settle thread")
-		end
+		local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
+		settle_one(cx, path, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+			if branch_panel.unloaded then
+				return
+			end
+			branch_panel.busy = false
+			branch_panel.busy_label = ""
+			local settled_ok = false
+			if err then
+				panel_set_notice("bad", tostring(err))
+			elseif result and result.active == true then
+				panel_set_notice("bad", "Thread has active work; stop or finish it before settling")
+			elseif result and result.cleanupScheduled == true then
+				settled_ok = true
+				panel_set_notice("ok", "Thread settled; cleanup runs after a few days")
+			elseif result and result.deleted == true then
+				settled_ok = true
+				panel_set_notice("ok", "Thread settled; worktree deleted")
+			elseif result and result.settled == true then
+				settled_ok = true
+				local note = tostring(result.note or "")
+				panel_set_notice("warn", "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else ""))
+			else
+				panel_set_notice("bad", "Could not settle thread")
+			end
 		if result and result.cleanupScheduled == true and live_cx then
 			pcall(function()
 				live_cx:toast("success", "Thread settled", "Cleanup runs after a few days")
@@ -1740,6 +1756,9 @@ local function panel_run_settle(cx: any): ()
 				panel_refresh(cx2, { force_pr = false })
 			end
 		end)
+		if settled_ok then
+			schedule_focus_after_settle(live_cx or cx)
+		end
 	end)
 end
 
@@ -1776,6 +1795,7 @@ local function thread_settle_plain(cx: any, item: any): ()
 	end
 	thread_close_tab(cx, item)
 	thread_toast(cx, "success", "Thread settled")
+	schedule_focus_after_settle(cx)
 	thread_panel.model_sig = ""
 	if type(schedule_thread_refresh) == "function" then
 		schedule_thread_refresh()
@@ -1820,6 +1840,7 @@ local function thread_run_settle(cx: any, path: any): ()
 		local level = "success"
 		local text = "Thread settled"
 		local sub: string? = "Cleanup runs after a few days"
+		local settled_ok = false
 		if err then
 			level = "error"
 			text = tostring(err)
@@ -1829,14 +1850,17 @@ local function thread_run_settle(cx: any, path: any): ()
 			text = "Thread has active work"
 			sub = "Stop or finish it before settling"
 		elseif result and result.cleanupScheduled == true then
+			settled_ok = true
 			level = "success"
 			text = "Thread settled"
 			sub = "Cleanup runs after a few days"
 		elseif result and result.deleted == true then
+			settled_ok = true
 			level = "success"
 			text = "Thread settled"
 			sub = "Worktree deleted"
 		elseif result and result.settled == true then
+			settled_ok = true
 			level = "warning"
 			local note = tostring(result.note or "")
 			text = "Thread settled; worktree kept" .. (if note ~= "" then ": " .. note else "")
@@ -1870,6 +1894,9 @@ local function thread_run_settle(cx: any, path: any): ()
 				end
 			end
 		end)
+		if settled_ok then
+			schedule_focus_after_settle(live_cx or cx)
+		end
 	end)
 end
 
@@ -3937,6 +3964,72 @@ thread_refresh = function(cx: any): ()
 	end
 	thread_panel.model_sig = key
 	tern.ui.update(THREAD_MOUNT_ID, model)
+end
+
+-- After a manual settle: focus the first active thread in the sidebar list;
+-- when no thread remains, show the start page in its own tab.
+focus_after_settle = function(cx: any): ()
+	if not cx or unloaded then
+		return
+	end
+	if type(thread_refresh) == "function" and thread_panel.mounted and not thread_panel.unloaded then
+		thread_refresh(cx)
+	end
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok_panes or type(panes) ~= "table" then
+		return
+	end
+	local pane_by_tab: { [number]: number } = {}
+	for _, pane in panes do
+		if type(pane) == "table" and type(pane.pane) == "number" and type(pane.tab) == "number" then
+			if pane.kind == "terminal" or pane.kind == "agent" then
+				if pane_by_tab[pane.tab] == nil then
+					pane_by_tab[pane.tab] = pane.pane
+				end
+			end
+		end
+	end
+	local target: number? = nil
+	for _, item in thread_panel.items do
+		if type(item) == "table" and item.kind == "thread" then
+			local tab = tonumber(item.tab)
+			if tab ~= nil and pane_by_tab[tab] ~= nil then
+				target = pane_by_tab[tab]
+				break
+			end
+		end
+	end
+	if target == nil then
+		-- A collapsed group still has threads; never show the start page while
+		-- any terminal/agent pane remains.
+		for _, pane in panes do
+			if type(pane) == "table" and type(pane.pane) == "number"
+				and (pane.kind == "terminal" or pane.kind == "agent") then
+				target = pane.pane
+				break
+			end
+		end
+	end
+	if target ~= nil then
+		pcall(function()
+			cx.layout:focus(target)
+		end)
+		return
+	end
+	for _, pane in panes do
+		if type(pane) == "table" and type(pane.pane) == "number"
+			and tostring(pane.title or "") == "Git Tasks · start" then
+			pcall(function()
+				cx.layout:focus(pane.pane)
+			end)
+			return
+		end
+	end
+	pcall(function()
+		cx.layout:new_tab({ block = "git-tasks.tasks", args = { "start" } })
+	end)
 end
 
 local function thread_resolve_item(index_s: any, tab_s: any): any
