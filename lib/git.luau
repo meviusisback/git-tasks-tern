@@ -423,7 +423,15 @@ function git.status_entries(path: string, cb: ({ { status: string, path: string 
 				local status = string.sub(line, 1, 2)
 				local raw = util.trim(string.sub(line, 4))
 				local artifact = string.match(raw, "%-> (.*)$") or raw
-				if artifact ~= "" then
+				local nested_untracked = false
+				if status == "??" then
+					local clean = string.gsub(raw, "/+$", "")
+					if clean ~= "" then
+						local ok_exists, exists = pcall(tern.fs.exists, path .. "/" .. clean .. "/.git")
+						nested_untracked = ok_exists and exists == true
+					end
+				end
+				if artifact ~= "" and not nested_untracked then
 					table.insert(entries, { status = status, path = artifact })
 				end
 			end
@@ -903,13 +911,26 @@ function git.checkout_dirty(path: string, cb: (boolean) -> ()): ()
 		cb(false)
 		return
 	end
-	run({ "git", "-C", path, "status", "--porcelain", "--ignore-submodules=all" }, 10000, function(result: any)
-		if type(result) ~= "table" or result.spawn_error or result.timed_out
-			or (tonumber(result.status) or 1) ~= 0 then
+	local script = [[
+d="$1"
+s=$(git -C "$d" status --porcelain --ignore-submodules=all 2>/dev/null | while IFS= read -r line; do
+  case "$line" in
+    '?? '*)
+      p=${line#?? }
+      p=${p%/}
+      if [ -e "$d/$p/.git" ]; then continue; fi
+      ;;
+  esac
+  printf '%s\n' "$line"
+done)
+[ -n "$s" ] || exit 1
+]]
+	run({ "sh", "-c", script, "sh", path }, 10000, function(result: any)
+		if type(result) ~= "table" or result.spawn_error or result.timed_out then
 			cb(false)
 			return
 		end
-		cb(util.trim(tostring(result.stdout or "")) ~= "")
+		cb((tonumber(result.status) or 1) == 0)
 	end)
 end
 
@@ -943,7 +964,16 @@ echo git=1
 b=$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)
 echo "branch=$b"
 echo "head_oid=$(git -C "$d" rev-parse HEAD 2>/dev/null || true)"
-s=$(git -C "$d" status --porcelain --ignore-submodules=all 2>/dev/null || true)
+s=$(git -C "$d" status --porcelain --ignore-submodules=all 2>/dev/null | while IFS= read -r line; do
+  case "$line" in
+    '?? '*)
+      p=${line#?? }
+      p=${p%/}
+      if [ -e "$d/$p/.git" ]; then continue; fi
+      ;;
+  esac
+  printf '%s\n' "$line"
+done)
 if [ -n "$s" ]; then echo dirty=1; else echo dirty=0; fi
 echo "changes=$(printf '%s\n' "$s" | awk 'NF { n++ } END { print n+0 }')"
 echo "untracked=$(printf '%s\n' "$s" | awk 'substr($0,1,2)=="??" { n++ } END { print n+0 }')"
