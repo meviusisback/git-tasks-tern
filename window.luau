@@ -3833,10 +3833,14 @@ local function build_thread_model(cx: any): any
 			local hook_name = live_meta_name(hook_meta)
 			local agent_pane_title = ""
 			local terminal_pane_title = ""
+			local has_agent_pane = false
 			local is_start_tab = false
 			if type(panes) == "table" then
 				for _, pane in panes do
 					if type(pane) == "table" and pane.tab == tab.id then
+						if pane.kind == "agent" then
+							has_agent_pane = true
+						end
 						if pane.kind == "plugin" then
 							local block_kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind or pane.program
 							if block_kind == "git-tasks.start" or tostring(pane.title or "") == "Git Tasks · start" then
@@ -3915,9 +3919,6 @@ local function build_thread_model(cx: any): any
 				group.active = true
 			end
 			local settle_path = if type(entry_path) == "string" and worktree.meta_key_ok(entry_path) then entry_path else ""
-			local can_settle = settle_path ~= ""
-				and type(meta) == "table"
-				and meta.settledAt == nil
 			local dirty_path = settle_path
 			if dirty_path == "" and type(meta) == "table" and cwd ~= "" and worktree.meta_key_ok(cwd) then
 				dirty_path = cwd
@@ -3948,6 +3949,7 @@ local function build_thread_model(cx: any): any
 				active = is_active,
 				busy = tab_busy,
 				agentState = agent_state,
+				hasAgent = has_agent_pane,
 				canMove = can_move,
 				dirty = dirty,
 				startTab = is_start_tab,
@@ -4021,7 +4023,7 @@ local function build_thread_model(cx: any): any
 						prNumber = row.prNumber,
 						prState = row.prState,
 						prUrl = row.prUrl,
-						canSettle = row.canSettle == true,
+						hasAgent = row.hasAgent == true,
 						title = row.title,
 						meta = row.meta,
 						active = row.active,
@@ -5103,11 +5105,14 @@ local function thread_event(ev: any, cx: any): ()
 		thread_move_do(cx, source_item, tab_id, { repo = repo_label, root = target_root })
 		return
 	end
-	local settle_item = thread_action_item(value, "settleThread:")
-	if settle_item then
-		if thread_agent_blocks(cx, settle_item, "settling the thread") then
-			return
-		end
+		local settle_item = thread_action_item(value, "settleThread:")
+		if settle_item then
+			if settle_item.hasAgent ~= true then
+				return
+			end
+			if thread_agent_blocks(cx, settle_item, "settling the thread") then
+				return
+			end
 		local path = tostring(settle_item.path or "")
 		local meta = nil
 		if path ~= "" and worktree.meta_key_ok(path) then
