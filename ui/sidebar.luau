@@ -36,15 +36,15 @@ end
 
 -- Layout in CSS px inside the zoomed region, mirrored from sidebar.css:
 -- heights are pinned there so this sum stays exact.
-local DROP_HEAD_H = 36.5 -- .ts-section-head height
+local DROP_HEAD_H = 41 -- .ts-section-head height
 local DROP_SECTION_GAP = 4 -- .ts-section gap
 local DROP_ITEMS_GAP = 4 -- .ts-items gap
 local DROP_ROOT_GAP = 8 -- .ts-root gap
 local DROP_SETTLED_EXTRA = 4 -- .ts-settled margin-top
-local DROP_H_GROUP = 26 -- .ts-group height
-local DROP_H_THREAD = 52.5 -- .ts-thread height
-local DROP_H_MORE = 23 -- .ts-more height
-local DROP_H_EMPTY = 28.5 -- .ts-empty height
+local DROP_H_GROUP = 30 -- .ts-group height
+local DROP_H_THREAD = 61 -- .ts-thread height
+local DROP_H_MORE = 27 -- .ts-more height
+local DROP_H_EMPTY = 33 -- .ts-empty height
 
 local function settled_top_css(model)
 	local items = if type(model) == "table" and type(model.items) == "table" then model.items else {}
