@@ -2405,7 +2405,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 			title = cleaned
 		end
 	end
-	local item: any = { kind = "worktree", number = 0, repo = ctx.repo, title = title }
+	local item: any = { kind = "worktree", number = 0, repo = ctx.repo, title = title, nameSource = if type(ctx.meta) == "table" then ctx.meta.nameSource else nil }
 	local action: any = { steps = safe_steps }
 	local want_pr = false
 	for _, step in safe_steps do

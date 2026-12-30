@@ -49,7 +49,7 @@ local ALLOWED_STATES: { [string]: boolean } = { OPEN = true, CLOSED = true, MERG
 -- the detail view.
 local PR_GRAPHQL_FIELDS = [[
 	number title state isDraft author { login } createdAt updatedAt
-	labels(first: 10) { nodes { name } } url reviewDecision headRefName baseRefName isCrossRepository
+	labels(first: 10) { nodes { name } } url reviewDecision headRefName headRefOid baseRefName isCrossRepository
 	commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
 ]]
 local ISSUE_GRAPHQL_FIELDS = [[
@@ -257,6 +257,7 @@ function gh.normalize_row(repo: string, row: any, kind: string): any
 		statusCheckRollup = checks,
 		checks = checks,
 		headRefName = safe_str(row.headRefName, 200),
+		headRefOid = safe_str(row.headRefOid, 80),
 		baseRefName = safe_str(row.baseRefName, 200),
 		isCrossRepository = row.isCrossRepository == true,
 	}
@@ -375,6 +376,7 @@ local function graphql_row(node: any, kind: string): any
 	if kind == "pr" then
 		row.reviewDecision = safe_str(node.reviewDecision, 40)
 		row.headRefName = safe_str(node.headRefName, 200)
+		row.headRefOid = safe_str(node.headRefOid, 80)
 		row.baseRefName = safe_str(node.baseRefName, 200)
 		row.isCrossRepository = node.isCrossRepository == true
 		row.statusCheckRollup = rollup_checks(node)
@@ -657,7 +659,7 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 	end
 	local entity = if item.kind == "pr" then "pr" else "issue"
 	local fields = if item.kind == "pr"
-		then "number,title,body,state,isDraft,author,createdAt,updatedAt,url,labels,assignees,comments,reviewDecision,statusCheckRollup,baseRefName,headRefName,isCrossRepository,mergeable,closedAt,reviewRequests"
+		then "number,title,body,state,isDraft,author,createdAt,updatedAt,url,labels,assignees,comments,reviewDecision,statusCheckRollup,baseRefName,headRefName,headRefOid,isCrossRepository,mergeable,closedAt,reviewRequests"
 		else "number,title,body,state,author,createdAt,updatedAt,url,labels,assignees,comments,closedAt"
 	local args = {
 		entity, "view", tostring(item.number), "--repo", item.repo,
@@ -741,6 +743,7 @@ function gh.view_item(item: any, cb: (any, string?) -> ()): ()
 				checks = normalize_checks(data.statusCheckRollup),
 				baseRefName = safe_str(data.baseRefName or item.baseRefName, 200),
 				headRefName = safe_str(data.headRefName or item.headRefName, 200),
+				headRefOid = safe_str(data.headRefOid or item.headRefOid, 80),
 				isCrossRepository = data.isCrossRepository == true or item.isCrossRepository == true,
 				mergeable = string.upper(safe_str(data.mergeable, 20)),
 				closedAt = safe_str(data.closedAt, 40),
@@ -887,7 +890,7 @@ function gh.pr_summary_for_branch(repo: string, branch: string, cb: (any, string
 	gh.run({
 		"pr", "list", "--repo", repo, "--head", branch,
 		"--state", "all", "--limit", "10",
-		"--json", "number,url,title,state,isDraft,baseRefName,headRefName,mergeable,reviewDecision,statusCheckRollup,updatedAt,createdAt",
+		"--json", "number,url,title,state,isDraft,baseRefName,headRefName,headRefOid,mergeable,reviewDecision,statusCheckRollup,updatedAt,createdAt",
 	}, nil, function(result: any)
 		gh_json(result, function(data: any, err: string?)
 			if err then
@@ -913,6 +916,7 @@ function gh.pr_summary_for_branch(repo: string, branch: string, cb: (any, string
 				isDraft = best.isDraft == true,
 				baseRefName = safe_str(best.baseRefName, 200),
 				headRefName = safe_str(best.headRefName, 200),
+				headRefOid = safe_str(best.headRefOid, 80),
 				mergeable = string.upper(safe_str(best.mergeable, 20)),
 				reviewDecision = string.upper(safe_str(best.reviewDecision, 40)),
 				statusCheckRollup = checks,
