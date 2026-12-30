@@ -11,7 +11,7 @@
 	margin: 0 4px 8px;
 	color: var(--t1);
 	font-family: var(--ui-font, sans-serif);
-	font-size: 14px;
+	font-size: 15px;
 	line-height: 1.35;
 }
 
@@ -28,14 +28,14 @@
 	gap: 8px;
 	width: 100%;
 	min-width: 0;
-	height: 36.5px; /* pinned: mirrored by DROP_HEAD_H in sidebar.luau */
+	height: 41px; /* pinned: mirrored by DROP_HEAD_H in sidebar.luau */
 	margin: 0;
 	padding: 8px 8px 4px;
 	border: 0;
 	background: none;
 	color: var(--t3);
 	font: inherit;
-	font-size: 13px;
+	font-size: 15px;
 	font-weight: 600;
 	letter-spacing: 0;
 	text-align: left;
@@ -61,9 +61,9 @@ button.ts-section-head:focus-visible,
 
 .ts-chev {
 	flex: none;
-	width: 10px;
+	width: 14px;
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	line-height: 1;
 	text-align: center;
 }
@@ -78,12 +78,12 @@ button.ts-section-head:focus-visible,
 
 .ts-count {
 	flex: none;
-	min-width: 18px;
+	min-width: 22px;
 	padding: 4px 8px;
 	border-radius: 999px;
 	background: var(--fill-2, rgba(127, 127, 127, 0.12));
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	font-variant-numeric: tabular-nums;
 	font-weight: 600;
 	letter-spacing: 0;
@@ -146,8 +146,8 @@ button.ts-section-head:focus-visible,
 	align-self: center;
 	align-items: center;
 	justify-content: center;
-	width: 22px;
-	height: 24px;
+	width: 24px;
+	height: 26px;
 	margin: 0;
 	padding: 0;
 	border: 0;
@@ -155,7 +155,7 @@ button.ts-section-head:focus-visible,
 	background: none;
 	color: var(--t3);
 	font: inherit;
-	font-size: 15px;
+	font-size: 17px;
 	line-height: 1;
 	cursor: pointer;
 	opacity: 0;
@@ -199,10 +199,10 @@ button.ts-section-head:focus-visible,
 
 .ts-group {
 	align-items: center;
-	height: 26px; /* pinned: mirrored by DROP_H_GROUP in sidebar.luau */
+	height: 30px; /* pinned: mirrored by DROP_H_GROUP in sidebar.luau */
 	padding: 4px 8px;
 	color: var(--t2);
-	font-size: 13px;
+	font-size: 15px;
 	font-weight: 600;
 }
 
@@ -244,12 +244,12 @@ button.ts-section-head:focus-visible,
 	flex: none;
 	align-items: center;
 	justify-content: center;
-	width: 18px;
-	height: 18px;
+	width: 22px;
+	height: 22px;
 	border-radius: 4px;
 	background: var(--accent-tint, var(--fill-2, rgba(127, 127, 127, 0.12)));
 	color: var(--accent-ink, var(--accent, #3d6fff));
-	font-size: 12px;
+	font-size: 14px;
 	font-weight: 700;
 	line-height: 1;
 	overflow: hidden;
@@ -257,19 +257,19 @@ button.ts-section-head:focus-visible,
 
 .ts-group .ts-title {
 	color: var(--t1);
-	font-size: 13px;
+	font-size: 15px;
 	font-weight: 600;
 }
 
 .ts-group .ts-tail {
 	margin-left: auto;
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	font-weight: 500;
 }
 
 .ts-thread {
-	height: 52.5px; /* pinned: mirrored by DROP_H_THREAD in sidebar.luau */
+	height: 61px; /* pinned: mirrored by DROP_H_THREAD in sidebar.luau */
 	overflow: hidden;
 	padding-left: 16px;
 	cursor: grab;
@@ -293,7 +293,7 @@ button.ts-section-head:focus-visible,
 	flex: none;
 	width: 6px;
 	height: 6px;
-	margin-top: 4px;
+	margin-top: 8px;
 	border-radius: 999px;
 	background: var(--t4, var(--t3));
 	opacity: 0.65;
@@ -337,7 +337,7 @@ button.ts-section-head:focus-visible,
 	display: block;
 	overflow: hidden;
 	color: var(--t1);
-	font-size: 14px;
+	font-size: 16px;
 	font-weight: 500;
 	letter-spacing: -0.005em;
 	text-overflow: ellipsis;
@@ -348,7 +348,7 @@ button.ts-section-head:focus-visible,
 	display: block;
 	overflow: hidden;
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	text-overflow: ellipsis;
 	white-space: nowrap;
 }
@@ -363,7 +363,7 @@ button.ts-section-head:focus-visible,
 	border-radius: 999px;
 	background: var(--fill-2, rgba(127, 127, 127, 0.12));
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	font-variant-numeric: tabular-nums;
 	font-weight: 600;
 	line-height: 1.45;
@@ -388,7 +388,7 @@ button.ts-section-head:focus-visible,
 .ts-tail {
 	flex: none;
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 	font-variant-numeric: tabular-nums;
 	white-space: nowrap;
 }
@@ -398,22 +398,22 @@ button.ts-section-head:focus-visible,
 	align-self: center;
 	margin-left: 4px;
 	color: var(--warn, #d98a0b);
-	font-size: 13px;
+	font-size: 15px;
 	line-height: 1;
 }
 
 .ts-more {
-	height: 23px; /* pinned: mirrored by DROP_H_MORE in sidebar.luau */
+	height: 27px; /* pinned: mirrored by DROP_H_MORE in sidebar.luau */
 	padding: 4px 8px;
 	color: var(--t3);
-	font-size: 12px;
+	font-size: 14px;
 }
 
 .ts-empty {
-	height: 28.5px; /* pinned: mirrored by DROP_H_EMPTY in sidebar.luau */
+	height: 33px; /* pinned: mirrored by DROP_H_EMPTY in sidebar.luau */
 	padding: 4px 8px 8px;
 	color: var(--t3);
-	font-size: 13px;
+	font-size: 15px;
 }
 
 .ts-settled {
