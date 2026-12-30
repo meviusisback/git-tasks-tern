@@ -810,6 +810,7 @@ function git.parse_checkout_state(stdout: string?): any
 		behind = 0,
 		base = "",
 		base_ahead = 0,
+		head_oid = "",
 		adds = 0,
 		dels = 0,
 	}
@@ -822,7 +823,7 @@ function git.parse_checkout_state(stdout: string?): any
 				out.isGit = value == "1"
 			elseif key == "dirty" then
 				out.dirty = value == "1"
-			elseif key == "branch" or key == "upstream" or key == "base" then
+			elseif key == "branch" or key == "upstream" or key == "base" or key == "head_oid" then
 				out[key] = value
 			elseif key == "ahead" or key == "behind" or key == "adds" or key == "dels"
 				or key == "changes" or key == "untracked" or key == "base_ahead" then
@@ -878,6 +879,7 @@ if ! git -C "$d" rev-parse --is-inside-work-tree >/dev/null 2>&1; then echo git=
 echo git=1
 b=$(git -C "$d" symbolic-ref --short -q HEAD 2>/dev/null || true)
 echo "branch=$b"
+echo "head_oid=$(git -C "$d" rev-parse HEAD 2>/dev/null || true)"
 s=$(git -C "$d" status --porcelain --ignore-submodules=all 2>/dev/null || true)
 if [ -n "$s" ]; then echo dirty=1; else echo dirty=0; fi
 echo "changes=$(printf '%s\n' "$s" | awk 'NF { n++ } END { print n+0 }')"
@@ -919,7 +921,11 @@ fi
 end
 
 function git.commit_title(item: any, branch: string?): string
-	local raw = if item and item.title and item.title ~= "" then item.title else string.gsub(tostring(branch or ""), "[/_%-]+", " ")
+	local meta_source = if type(item) == "table" and type(item.meta) == "table" then item.meta.nameSource else nil
+	local summary_title = type(item) == "table" and item.nameSource ~= "manual" and meta_source ~= "manual"
+		and item.nameSource ~= "pr" and meta_source ~= "pr"
+		and (item.nameSource == "summary" or meta_source == "summary" or util.is_file_summary_name(item.title))
+	local raw = if item and item.title and item.title ~= "" and not summary_title then item.title else string.gsub(tostring(branch or ""), "[/_%-]+", " ")
 	raw = string.gsub(tostring(raw or ""), "[%c]+", " ")
 	raw = util.trim(string.gsub(raw, "%s+", " "))
 	if #raw > 72 then
@@ -1088,7 +1094,7 @@ function git.pr_description_prompt(item: any, branch: string?, base: string?, in
 	local i = type(info) == "table" and info or {}
 	local lines: { string } = {
 		"Write a concise GitHub pull request description for the changes below.",
-		"Return ONLY the Markdown body (no code fences, no preamble). Use short sections such as ## Summary and ## Changes. Describe what changed and why, and mention notable files or user-visible effects. Do not invent tests, commands, or results that are not supported by the data.",
+		"Return ONLY the Markdown body (no code fences, no preamble) preceded by one title line: first line exactly `Title: <one-line summary of the change itself, at most 72 characters, never a list of file names>`, then a blank line, then the body. Use short sections such as ## Summary and ## Changes. Describe what changed and why, and mention notable files or user-visible effects. Do not invent tests, commands, or results that are not supported by the data.",
 		"",
 		"Repository: " .. util.safe_text(tostring(if type(item) == "table" then item.repo or "" else ""), 80),
 		"Title: " .. util.safe_text(tostring(if type(item) == "table" then item.title or "" else ""), 120),
@@ -1149,9 +1155,34 @@ function git.pr_agent_body(raw: any): string
 	return text
 end
 
+-- Splits the agent's optional leading `Title:` line from its Markdown body.
+-- Returns (title, body); title is "" when the output carries no title line,
+-- in which case body is the cleaned full text.
+function git.pr_agent_result(raw: any): (string, string)
+	local text = git.pr_agent_body(raw)
+	local first_end = string.find(text, "\n", 1, true)
+	if not first_end then
+		return "", text
+	end
+	local first = util.trim(string.sub(text, 1, first_end - 1))
+	local label, title = string.match(first, "^([%a]+):%s*(.+)$")
+	if not label or string.lower(label) ~= "title" then
+		return "", text
+	end
+	local body = util.trim(string.sub(text, first_end + 1))
+	if body == "" then
+		return "", text
+	end
+	title = util.trim(string.gsub(util.safe_text(title, true), "%s+", " "))
+	if #title > 120 then
+		title = util.trim(util.truncate_utf8(title, 120))
+	end
+	return title, body
+end
+
 -- Asks the configured agent (in print mode, without tools where supported)
--- to write the PR description. cb receives (body?, error?).
-function git.agent_pr_description(path: string, branch: string?, base: string?, item: any, opts: any?, cb: (string?, string?) -> ()): ()
+-- to write the PR description. cb receives (body?, error?, title?).
+function git.agent_pr_description(path: string, branch: string?, base: string?, item: any, opts: any?, cb: (string?, string?, string?) -> ()): ()
 	local o = type(opts) == "table" and opts or {}
 	local function run(info: any)
 		local command = util.clean_agent_command(o.agentCommand)
@@ -1168,12 +1199,12 @@ function git.agent_pr_description(path: string, branch: string?, base: string?, 
 			return
 		end
 		local done = false
-		local function finish(body: string?, err: string?)
+		local function finish(body: string?, err: string?, title: string?)
 			if done then
 				return
 			end
 			done = true
-			cb(body, err)
+			cb(body, err, title)
 		end
 		local ok, run_err = pcall(function()
 			tern.process.run(argv, {
@@ -1193,12 +1224,12 @@ function git.agent_pr_description(path: string, branch: string?, base: string?, 
 					finish(nil, "PR description agent failed" .. (if detail ~= "" then ": " .. detail else ""))
 					return
 				end
-				local text = git.pr_agent_body(result.stdout)
+				local agent_title, text = git.pr_agent_result(result.stdout)
 				if text == "" then
 					finish(nil, "PR description agent returned no text")
 					return
 				end
-				finish(text, nil)
+				finish(text, nil, agent_title)
 			end)
 		end)
 		if not ok then
@@ -1373,10 +1404,11 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 				fail("cannot create a pull request from the base branch " .. base .. "; push directly instead")
 				return
 			end
-			local function create_pr(body: string)
+			local function create_pr(body: string, agent_title: string?)
+				local pr_title = if agent_title and agent_title ~= "" then agent_title else title
 				local args = {
 					"pr", "create", "--repo", repo, "--head", branch,
-					"--title", title, "--body", body,
+					"--title", pr_title, "--body", body,
 				}
 				if base ~= "" and util.branch_ok(base) then
 					table.insert(args, "--base")
@@ -1399,12 +1431,12 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					git.agent_pr_description(path, branch, base, item, {
 						info = info,
 						agentCommand = o.agentCommand,
-					}, function(body: string?, err: string?)
+					}, function(body: string?, err: string?, agent_title: string?)
 						if err or not body or body == "" then
 							fail(err or "PR description agent failed")
 							return
 						end
-						create_pr(body)
+						create_pr(body, agent_title)
 					end)
 				end)
 			end
@@ -1492,6 +1524,16 @@ function git.is_base_branch(state: any): boolean
 	return branch ~= "" and base ~= "" and branch == base
 end
 
+-- True when HEAD is exactly the historical PR's head commit. A squash or
+-- rebase merge lands fresh commits on the base, so base_ahead stays > 0 for
+-- the merged branch forever and cannot tell merged work from new work;
+-- head equality can. Missing data keeps the base_ahead fallback.
+local function panel_pr_head_current(state: any, pr: any): boolean
+	local head = util.trim(tostring(if type(state) == "table" then state.head_oid or "" else ""))
+	local pr_head = util.trim(tostring(if type(pr) == "table" then pr.headRefOid or "" else ""))
+	return head ~= "" and pr_head ~= "" and head == pr_head
+end
+
 -- The single next action a branch panel offers for the current checkout and
 -- PR state. Pure: callers render it and validate the returned steps.
 function git.panel_primary(state: any, pr: any, opts: any?): any
@@ -1528,7 +1570,7 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 			local upstream_delta = has_upstream and (ahead > 0 or behind > 0)
 			local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
 			local base_known = type(st.base) == "string" and st.base ~= ""
-			local new_commits = base_ahead > 0 or not base_known
+			local new_commits = (base_ahead > 0 or not base_known) and not panel_pr_head_current(st, pr)
 			local new_flow = git.flow_for_state(st, { pr = nil, canPr = can_pr })
 			if dirty or upstream_delta or (unpushed and new_commits) or (new_commits and can_pr) then
 				if new_flow.kind == "unavailable" then
@@ -1602,7 +1644,7 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 		local can_new_pr = can_pr and (not has_pr or pr_done)
 		local base_ahead = math.max(0, tonumber(st.base_ahead) or 0)
 		local base_known = type(st.base) == "string" and st.base ~= ""
-		local has_new_commits = base_ahead > 0 or not base_known
+		local has_new_commits = (base_ahead > 0 or not base_known) and not panel_pr_head_current(st, pr)
 		local merge_blocked = pr_open and (pr.isDraft == true
 			or string.upper(tostring(pr.mergeable or "")) == "CONFLICTING")
 		if dirty then

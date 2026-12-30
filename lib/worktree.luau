@@ -156,11 +156,22 @@ function worktree.is_placeholder_name(meta: any): boolean
 	if meta.nameSource == "manual" or meta.nameSource == "pr" then
 		return false
 	end
+	if meta.nameSource == "summary" then
+		return true
+	end
 	local name = worktree.safe_text(meta.displayName, 80)
 	if name == "" then
 		return true
 	end
+	if util.is_file_summary_name(name) then
+		return true
+	end
 	return name == worktree.fallback_display(meta.repo)
+end
+
+-- Shape check for changed-files names (see util.is_file_summary_name).
+function worktree.is_file_summary_name(name: any): boolean
+	return util.is_file_summary_name(name)
 end
 
 function worktree.initial_display_name(note: any, repo: any): string
@@ -649,7 +660,9 @@ function worktree.compute_display_name(input: any): { displayName: string, nameS
 	if (ahead == nil or ahead == 0) and type(changes) == "table" and #changes > 0 then
 		local summary = worktree.summarize_changes(changes)
 		if summary then
-			return { displayName = summary, nameSource = "auto" }
+			-- A changed-files list is a placeholder, not a title: mark its
+			-- provenance so commit/PR titles and pane titles never promote it.
+			return { displayName = summary, nameSource = "summary" }
 		end
 	end
 	local note = worktree.clean_text(o.starting_note, 80)
@@ -1012,7 +1025,7 @@ function worktree.normalize_meta(raw: any): any
 	if nameSource == nil then
 		nameSource = "auto"
 	end
-	if type(nameSource) ~= "string" or (nameSource ~= "auto" and nameSource ~= "manual" and nameSource ~= "pr") then
+	if type(nameSource) ~= "string" or (nameSource ~= "auto" and nameSource ~= "manual" and nameSource ~= "pr" and nameSource ~= "summary") then
 		return nil
 	end
 	local provisional = raw.provisionalBranch

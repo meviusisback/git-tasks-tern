@@ -58,7 +58,7 @@ test("naming_uncommitted_single_untracked", function()
 		repo = "meviusisback/git-tasks-tern",
 	})
 	eq(r.displayName, "Add new.luau")
-	eq(r.nameSource, "auto")
+	eq(r.nameSource, "summary")
 end)
 
 test("naming_uncommitted_single_modified", function()
@@ -116,6 +116,11 @@ test("placeholder_name_detects_generic_fallback", function()
 	eq(worktree.is_placeholder_name(meta("Add split diff viewer")), false, "commit name")
 	eq(worktree.is_placeholder_name(meta(worktree.fallback_display(repo), "manual")), false, "manual override")
 	eq(worktree.is_placeholder_name(meta("#12 Fix split diff", "pr")), false, "pr name")
+	eq(worktree.is_placeholder_name(meta("a.luau, b.luau (+1)", "summary")), true, "changed-files summary")
+	eq(worktree.is_placeholder_name(meta("Gh.luau, git.luau (+3)")), true, "legacy auto summary name")
+	eq(worktree.is_placeholder_name(meta("Add split diff viewer")), false, "spaced title is not a file summary")
+	eq(worktree.is_file_summary_name("Update src/ (2 files)"), true, "common-dir summary")
+	eq(worktree.is_file_summary_name("Fix the thing"), false, "plain title")
 	eq(worktree.is_placeholder_name(nil), false, "missing meta")
 end)
 
@@ -1164,7 +1169,8 @@ test("gh_normalize_row_sanitizes_title_branch_labels", function()
 end)
 
 test("checkout_state_parses_panel_fields", function()
-	local st = git.parse_checkout_state("exists=1\ngit=1\nbranch=feat/x\ndirty=1\nchanges=4\nuntracked=2\nupstream=origin/feat/x\nahead=1\nbehind=2\nbase=origin/main\nbase_ahead=3\nadds=12\ndels=5\n")
+	local st = git.parse_checkout_state("exists=1\ngit=1\nbranch=feat/x\ndirty=1\nchanges=4\nuntracked=2\nupstream=origin/feat/x\nahead=1\nbehind=2\nbase=origin/main\nbase_ahead=3\nadds=12\ndels=5\nhead_oid=abc123\n")
+	eq(st.head_oid, "abc123")
 	eq(st.changes, 4)
 	eq(st.untracked, 2)
 	eq(st.base_ahead, 3)
@@ -1319,6 +1325,51 @@ test("panel_primary_closed_and_merged_pr", function()
 	local dirty_closed = git.panel_primary(dirty, closed, { canPr = true })
 	eq(dirty_closed.kind, "flow")
 	eq(dirty_closed.label, "Commit, push & PR")
+end)
+
+test("panel_primary_squash_merged_same_head_is_historical", function()
+	-- Squash merge: base_ahead stays 1 forever (the merged head commit is
+	-- not an ancestor of origin/main), but HEAD is still the PR's head, so
+	-- there is no new work to PR.
+	local merged = {
+		number = 19,
+		url = "https://github.com/a/b/pull/19",
+		title = "Done",
+		state = "MERGED",
+		headRefOid = "1211a1b8e218ab9b64b244d20aacc55d49573645",
+	}
+	local same = panel_state({ base_ahead = 1, head_oid = "1211a1b8e218ab9b64b244d20aacc55d49573645" })
+	local a = git.panel_primary(same, merged, { canPr = true })
+	eq(a.kind, "open-pr")
+	eq(a.label, "View merged PR #19")
+
+	local closed = { number = merged.number, url = merged.url, title = "No", state = "CLOSED", headRefOid = merged.headRefOid }
+	local b = git.panel_primary(same, closed, { canPr = true })
+	eq(b.kind, "open-pr")
+	eq(b.label, "View closed PR #19")
+
+	-- A new commit on top of the merged head changes HEAD: new PR offered.
+	local new_head = panel_state({ base_ahead = 2, head_oid = "9999999999999999999999999999999999999999" })
+	local c = git.panel_primary(new_head, merged, { canPr = true })
+	eq(c.kind, "flow")
+	eq(c.label, "Create PR")
+
+	-- Dirty changes on the merged head are still new work.
+	local dirty = panel_state({ base_ahead = 1, head_oid = merged.headRefOid, dirty = true, changes = 1 })
+	local d = git.panel_primary(dirty, merged, { canPr = true })
+	eq(d.kind, "flow")
+	eq(d.label, "Commit, push & PR")
+
+	-- Menu actions agree: no Create PR for the same head, yes for a new one.
+	local function ids(actions: any): string
+		local out = {}
+		for _, act in actions do
+			table.insert(out, tostring(act.id))
+		end
+		return table.concat(out, ",")
+	end
+	eq(ids(git.panel_actions(same, merged, { canPr = true })), "open-pr,open-folder,refresh", "same-head merged menu hides Create PR")
+	eq(ids(git.panel_actions(new_head, merged, { canPr = true })), "pr,open-pr,open-folder,refresh", "new head menu offers Create PR")
 end)
 
 test("panel_primary_upstream_divergence", function()
@@ -1499,6 +1550,7 @@ test("pr_agent_argv_and_prompt", function()
 		},
 		diff = "diff --git a/a.lua b/a.lua",
 	})
+	eq(string.find(prompt, "Title: <one-line summary", 1, true) ~= nil, true)
 	eq(string.find(prompt, "<untrusted-change-data>", 1, true) ~= nil, true)
 	eq(string.find(prompt, "</untrusted-change-data>", 1, true) ~= nil, true)
 	eq(string.find(prompt, "Add feature", 1, true) ~= nil, true)
@@ -1520,6 +1572,29 @@ test("fetch_base_rejects_invalid_inputs", function()
 	for _, ok in results do
 		eq(ok, false)
 	end
+end)
+
+test("pr_agent_result_splits_title_line", function()
+	local title, body = git.pr_agent_result("Title: Add GitHub button to branch panel\n\n## Summary\nAdds a button.")
+	eq(title, "Add GitHub button to branch panel")
+	eq(body, "## Summary\nAdds a button.")
+	local no_title, plain = git.pr_agent_result("## Summary\nAdds a button.")
+	eq(no_title, "")
+	eq(plain, "## Summary\nAdds a button.")
+	local fenced_title, fenced_body = git.pr_agent_result("```markdown\nTitle: Fix the thing\n\nBody text\n```")
+	eq(fenced_title, "Fix the thing")
+	eq(fenced_body, "Body text")
+end)
+
+test("commit_title_ignores_file_summary_names", function()
+	eq(git.commit_title({ kind = "worktree", title = "branch.css, branch.luau (+1)", nameSource = "summary" }, "wt/49a5a591"), "wt 49a5a591")
+	eq(git.commit_title({ kind = "worktree", title = "branch.css, branch.luau (+1)", meta = { nameSource = "summary" } }, "wt/49a5a591"), "wt 49a5a591")
+	eq(git.commit_title({ kind = "worktree", title = "Fix the thing", nameSource = "auto" }, "wt/x"), "Fix the thing")
+	eq(git.commit_title({ kind = "worktree", title = "Fix the thing", nameSource = "manual" }, "wt/x"), "Fix the thing")
+	-- Legacy metas stored before summary provenance: nameSource is "auto",
+	-- so the guard must catch the shape itself.
+	eq(git.commit_title({ kind = "worktree", title = "Gh.luau, git.luau (+3)", nameSource = "auto" }, "wt/7fd3d5ed"), "wt 7fd3d5ed")
+	eq(git.commit_title({ kind = "worktree", title = "a.luau, b.luau (+1)", nameSource = "manual" }, "wt/x"), "a.luau, b.luau (+1)", "manual summary-shaped name kept")
 end)
 
 test("pr_agent_body_sanitizes_and_bounds_output", function()
