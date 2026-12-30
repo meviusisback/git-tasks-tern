@@ -4002,6 +4002,8 @@ local function build_thread_model(cx: any): any
 				table.insert(parts, "working")
 			elseif agent_state == "waiting_input" then
 				table.insert(parts, "waiting")
+			elseif not has_agent_pane and has_terminal_pane and not is_start_tab then
+				table.insert(parts, "terminal")
 			end
 			if #parts == 0 and type(tab.program) == "string" and tab.program ~= "" then
 				table.insert(parts, worktree.safe_text(util.basename(tab.program), 40))
@@ -4060,18 +4062,23 @@ local function build_thread_model(cx: any): any
 				dirty = dirty,
 				startTab = is_start_tab,
 			}
+			-- Never collapse two live tabs (e.g. an agent thread and a terminal
+			-- tab opened in the same worktree): only deduplicate orphan
+			-- plugin-only tabs against a real tab sharing the worktree.
+			local has_live_pane = has_agent_pane or has_terminal_pane
 			local dedupe_key = if type(entry_path) == "string" and entry_path ~= "" then entry_path else ""
-			if dedupe_key ~= "" and seen_threads[dedupe_key] then
-				if is_active then
-					local previous = seen_threads[dedupe_key]
-					previous.group.rows[previous.index] = row
-					previous.group.active = previous.group.active or is_active
-				end
+			local prev = if dedupe_key ~= "" then seen_threads[dedupe_key] else nil
+			if prev and not has_live_pane then
+				-- Skip orphan plugin-only duplicate.
+			elseif prev and not prev.has_live_pane then
+				prev.group.rows[prev.index] = row
+				prev.group.active = prev.group.active or is_active
+				prev.has_live_pane = true
 			else
 				local index = #group.rows + 1
 				table.insert(group.rows, row)
-				if dedupe_key ~= "" then
-					seen_threads[dedupe_key] = { group = group, index = index }
+				if dedupe_key ~= "" and (not prev or not prev.has_live_pane) then
+					seen_threads[dedupe_key] = { group = group, index = index, has_live_pane = has_live_pane }
 				end
 			end
 			end
