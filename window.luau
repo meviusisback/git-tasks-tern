@@ -33,6 +33,7 @@ local thread_panel = {
 }
 local thread_refresh: any = nil
 local schedule_thread_refresh: any = nil
+local schedule_worktree_title_sync: any = nil
 local thread_close_tab: any = nil
 local thread_refresh_pending = false
 local ensure_git_tasks_all_tabs: any = nil
@@ -200,6 +201,7 @@ local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, 
 end
 
 local meta_cache: { [string]: any } = {}
+local meta_aliases: { [string]: string } = {}
 local auto_tab_names: { [number]: string } = {}
 local last_meta_sig = ""
 local meta_loaded = false
@@ -319,6 +321,7 @@ local function load_meta_cache(): boolean
 	local sig = table.concat(parts, "|")
 	local changed = not meta_loaded or sig ~= last_meta_sig
 	meta_cache = cache
+	meta_aliases = worktree.read_alias_map()
 	last_meta_sig = sig
 	meta_loaded = true
 	return changed
@@ -329,7 +332,7 @@ local function lookup_worktree(cwd: any): (string?, any?)
 	if raw == "" or raw == "/" then
 		return nil, nil
 	end
-	local current = worktree.canonical_path(raw)
+	local current = worktree.resolve_alias_path(worktree.canonical_path(raw), meta_aliases)
 	while current ~= "" and current ~= "/" do
 		local meta = meta_cache[current]
 		if meta then
@@ -418,6 +421,9 @@ local function schedule_meta_poll()
 		if cx and type(thread_refresh) == "function" then
 			thread_refresh(cx)
 		end
+		if cx and type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 		schedule_meta_poll()
 	end)
 end
@@ -436,6 +442,9 @@ end)
 tern.on("window_start", function(cx: WindowCx)
 	refresh_window_titles(cx)
 	schedule_meta_poll()
+	if type(schedule_worktree_title_sync) == "function" then
+		schedule_worktree_title_sync()
+	end
 	if type(ensure_git_tasks_all_tabs) == "function" then
 		ensure_git_tasks_all_tabs(cx)
 	end
@@ -443,10 +452,16 @@ end)
 
 tern.on("agent_finished", function(_ev: any, cx: WindowCx)
 	refresh_window_titles(cx)
+	if type(schedule_worktree_title_sync) == "function" then
+		schedule_worktree_title_sync()
+	end
 end)
 
 tern.on("tab_created", function(ev: any, cx: WindowCx)
 	refresh_window_titles(cx)
+	if type(schedule_worktree_title_sync) == "function" then
+		schedule_worktree_title_sync()
+	end
 	if type(ensure_git_tasks_in_tab) == "function" then
 		ensure_git_tasks_in_tab(cx, if type(ev) == "table" then ev.tab else nil)
 	end
@@ -455,6 +470,9 @@ end)
 tern.on("cwd", function(_ev: any, cx: WindowCx)
 	if load_meta_cache() then
 		sync_open_tabs(cx)
+	end
+	if type(schedule_worktree_title_sync) == "function" then
+		schedule_worktree_title_sync()
 	end
 	if type(ensure_git_tasks_all_tabs) == "function" then
 		ensure_git_tasks_all_tabs(cx)
@@ -2484,6 +2502,8 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 		end
 	end
 	local busy_label = if want_pr then "Creating PR…"
+		elseif safe_steps[#safe_steps] == "rebase" then "Rebasing…"
+		elseif safe_steps[#safe_steps] == "pull-merge" then "Merging upstream…"
 		elseif safe_steps[#safe_steps] == "pull" then "Pulling…"
 		elseif safe_steps[#safe_steps] == "push" then "Pushing…"
 		elseif safe_steps[#safe_steps] == "commit" then "Committing…"
@@ -2528,7 +2548,7 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 					st.ahead = 0
 					st.behind = 0
 				end
-				if panel_has_step(safe_steps, "pull") then
+				if panel_has_step(safe_steps, "pull") or panel_has_step(safe_steps, "rebase") or panel_has_step(safe_steps, "pull-merge") then
 					st.behind = 0
 				end
 				thread_note_dirty(path, st.dirty == true)
@@ -2565,6 +2585,10 @@ local function panel_run_flow(steps: any, ctx: any, st: any, cx: any): ()
 					panel_set_notice("ok", "Created PR #" .. tostring(number) .. " — choose merge method")
 				elseif pr_url then
 					panel_set_notice("ok", "Pull request created")
+				elseif panel_has_step(safe_steps, "rebase") then
+					panel_set_notice("ok", "Rebased onto upstream")
+				elseif panel_has_step(safe_steps, "pull-merge") then
+					panel_set_notice("ok", "Merged upstream into branch")
 				else
 					panel_set_notice("ok", "Checkout updated")
 				end
@@ -2861,6 +2885,243 @@ end
 
 local function thread_tab_cwd(tab: any, panes: { any }): string
 	return worktree.thread_tab_cwd(tab, panes)
+end
+
+-- The tab's live pane title (agent pane first, then terminal), the exact
+-- string the pane header shows.
+local function thread_tab_pane_title(panes: any, tab_id: number): string
+	if type(panes) ~= "table" then
+		return ""
+	end
+	local agent_title = ""
+	local terminal_title = ""
+	for _, pane in panes do
+		if type(pane) == "table" and pane.tab == tab_id and type(pane.title) == "string" then
+			local text = worktree.safe_text(pane.title, 80)
+			if text ~= "" and pane.kind == "agent" and agent_title == "" then
+				agent_title = text
+			elseif text ~= "" and pane.kind == "terminal" and terminal_title == "" then
+				terminal_title = text
+			end
+		end
+	end
+	return if agent_title ~= "" then agent_title else terminal_title
+end
+
+local function worktree_titles_for_window(cx: any): { [string]: { title: string, rank: number } }
+	local out: { [string]: { title: string, rank: number } } = {}
+	local ok_tabs, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok_tabs or type(tabs) ~= "table" then
+		return out
+	end
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok_panes or type(panes) ~= "table" then
+		panes = {}
+	end
+	local active = active_tab_id(cx)
+	for _, tab in tabs do
+		if type(tab) == "table" and type(tab.id) == "number" then
+			local cwd = thread_tab_cwd(tab, panes)
+			local path, meta = lookup_worktree(cwd)
+			if path and type(meta) == "table" and meta.settledAt == nil then
+				local raw = thread_tab_pane_title(panes, tab.id)
+				local title = worktree.clean_pane_title(raw, 80)
+				if title ~= "" and string.find(title, "[%w]") ~= nil then
+					local rank = if tab.id == active then 2 else 0
+					local cur = out[path]
+					if not cur or rank > cur.rank then
+						out[path] = { title = title, rank = rank }
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
+local title_sync_busy: { [string]: boolean } = {}
+local title_sync_pending = false
+
+local function sync_worktree_folder(path: string, meta: any, title: string): ()
+	if title_sync_busy[path] then
+		return
+	end
+	local repo_root = if type(meta.repoRoot) == "string" then meta.repoRoot else ""
+	if repo_root == "" then
+		return
+	end
+	local current_name = util.basename(path)
+	local slug = worktree.folder_slug(title, 40)
+	if slug == "" or slug == current_name then
+		return
+	end
+	local allowed = worktree.folder_rename_allowed(meta, { oldName = current_name, newName = slug, fileExists = false })
+	if not allowed then
+		return
+	end
+	title_sync_busy[path] = true
+	local function done()
+		title_sync_busy[path] = nil
+	end
+	git.branch_and_upstream(path, function(_branch: string, upstream: string?, err: string?)
+		if unloaded or err then
+			done()
+			return
+		end
+		if (upstream or "") ~= "" then
+			-- Pushed worktrees keep a stable folder from here on.
+			local updated = worktree.update_meta(path, nil, function(m: any)
+				m.autoFolder = false
+				return m
+			end)
+			if updated then
+				meta_cache[path] = updated
+			end
+			done()
+			return
+		end
+		local fresh = worktree.get_meta(path)
+		local ok_now = worktree.folder_rename_allowed(fresh or meta, {
+			oldName = current_name,
+			newName = slug,
+			upstream = upstream or "",
+			fileExists = false,
+		})
+		if not ok_now then
+			done()
+			return
+		end
+		local dir = repo_root .. "/.worktrees"
+		local names: { [string]: boolean } = {}
+		local listed = pcall(function()
+			for _, entry in tern.fs.list(dir) do
+				if type(entry) == "string" then
+					names[entry] = true
+				end
+			end
+		end)
+		if not listed then
+			done()
+			return
+		end
+		local new_name = slug
+		local n = 2
+		while names[new_name] and new_name ~= current_name and n < 100 do
+			new_name = slug .. "-" .. tostring(n)
+			n += 1
+		end
+		if new_name == current_name or names[new_name] then
+			done()
+			return
+		end
+		local new_path = dir .. "/" .. new_name
+		local old_path = path
+		git.move_worktree(repo_root, old_path, new_path, function(move_err: string?)
+			if unloaded or move_err then
+				done()
+				return
+			end
+			git.make_symlink(new_name, old_path, function(link_err: string?)
+				if link_err then
+					git.move_worktree(repo_root, new_path, old_path, function(_err: string?)
+						done()
+					end)
+					return
+				end
+				local moved, _rel_err = worktree.relocate_meta(old_path, new_path, function(m: any)
+					m.autoFolder = true
+					return m
+				end)
+				if not moved then
+					pcall(function()
+						tern.fs.remove(old_path)
+					end)
+					git.move_worktree(repo_root, new_path, old_path, function(_err: string?)
+						done()
+					end)
+					return
+				end
+				done()
+				load_meta_cache()
+				if thread_dirty_cache[old_path] ~= nil then
+					thread_dirty_cache[new_path] = thread_dirty_cache[old_path]
+					thread_dirty_cache[old_path] = nil
+				end
+				if type(branch_panel.context) == "table" and branch_panel.context.path == old_path then
+					branch_panel.context.path = new_path
+					branch_panel.context.meta = moved
+				end
+				thread_panel.model_sig = ""
+				tern.timer(0, function(live_cx: WindowCx?)
+					if live_cx and not unloaded then
+						if type(thread_refresh) == "function" then
+							thread_refresh(live_cx)
+						end
+						if type(panel_refresh) == "function" then
+							panel_refresh(live_cx, { force_pr = false })
+						end
+						if type(schedule_worktree_title_sync) == "function" then
+							schedule_worktree_title_sync()
+						end
+					end
+				end)
+			end)
+		end)
+	end)
+end
+
+local function sync_worktree_titles(cx: any): ()
+	if unloaded or cx == nil then
+		return
+	end
+	load_meta_cache()
+	local desired = worktree_titles_for_window(cx)
+	local changed = false
+	for path, want in desired do
+		local meta = meta_cache[path]
+		if type(meta) == "table" and meta.nameSource ~= "manual" then
+			local title = want.title
+			local can_name = meta.nameSource ~= "pr"
+			if meta.threadTitle ~= title or (can_name and meta.displayName ~= title) then
+				local updated = worktree.update_meta(path, nil, function(m: any)
+					m.threadTitle = title
+					if m.nameSource ~= "manual" and m.nameSource ~= "pr" then
+						m.displayName = title
+						m.nameSource = "auto"
+					end
+					return m
+				end)
+				if updated then
+					meta_cache[path] = updated
+					meta = updated
+					changed = true
+				end
+			end
+			if meta.nameSource == "auto" then
+				sync_worktree_folder(path, meta, title)
+			end
+		end
+	end
+	if changed then
+		refresh_window_titles(cx)
+	end
+end
+
+schedule_worktree_title_sync = function(): ()
+	if title_sync_pending or unloaded then
+		return
+	end
+	title_sync_pending = true
+	tern.timer(0, function(cx: WindowCx?)
+		title_sync_pending = false
+		if cx and not unloaded then
+			sync_worktree_titles(cx)
+		end
+	end)
 end
 
 -- Resolves a project for tabs whose checkout has no worktree metadata (for
@@ -3486,8 +3747,11 @@ local function thread_unsettle(cx: any, index: number): ()
 	if ok_tabs and type(tabs) == "table" and ok_panes and type(panes) == "table" then
 		for _, tab in tabs do
 			local tab_matches = false
+			local tab_cwd = if type(tab) == "table"
+				then worktree.resolve_alias_path(worktree.canonical_path(thread_tab_cwd(tab, panes)), meta_aliases)
+				else ""
 			if type(tab) == "table" and type(tab.id) == "number" and (restored ~= "" or restored_placeholder)
-				and thread_tab_cwd(tab, panes) == path then
+				and tab_cwd == path then
 				local tab_name = if type(tab.name) == "string" then worktree.safe_text(tab.name, 80) else ""
 				local tab_title = if type(tab.title) == "string" then worktree.safe_text(tab.title, 80) else ""
 				tab_matches = restored_placeholder or tab_name == restored or (tab_name == "" and tab_title == restored)
@@ -3843,11 +4107,17 @@ if panel_available() then
 		if cx then
 			thread_refresh(cx)
 			panel_refresh(cx, { force_pr = false })
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
 		else
 			tern.timer(100, function(cx2: any)
 				if not branch_panel.unloaded and cx2 then
 					thread_refresh(cx2)
 					panel_refresh(cx2, { force_pr = false })
+					if type(schedule_worktree_title_sync) == "function" then
+						schedule_worktree_title_sync()
+					end
 				end
 			end)
 		end
@@ -3855,6 +4125,9 @@ if panel_available() then
 	tern.on("focus", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
@@ -3862,10 +4135,16 @@ if panel_available() then
 	tern.on("cwd", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 	end)
 	tern.on("pane_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 	end)
 	tern.on("pane_closed", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
@@ -3877,6 +4156,9 @@ if panel_available() then
 	tern.on("tab_created", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 	end)
 	tern.on("tab_closed", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
@@ -3884,10 +4166,16 @@ if panel_available() then
 	end)
 	tern.on("title", function(_ev: any, cx: any)
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 	end)
 	tern.on("agent_finished", function(_ev: any, cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
@@ -3899,6 +4187,9 @@ if panel_available() then
 	tern.on("window_start", function(cx: any)
 		panel_refresh(cx, { force_pr = false })
 		thread_refresh(cx)
+		if type(schedule_worktree_title_sync) == "function" then
+			schedule_worktree_title_sync()
+		end
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end

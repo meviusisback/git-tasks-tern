@@ -724,6 +724,69 @@ function git.rename_branch(path: string, old_branch: string, new_branch: string,
 	end)
 end
 
+-- Moves a registered worktree to a new path (`git worktree move`), updating
+-- git's own bookkeeping; the caller migrates metadata and pane aliases.
+function git.move_worktree(repo_root: string, old_path: string, new_path: string, cb: (string?) -> ()): ()
+	if not repo_root or repo_root == "" or not old_path or old_path == "" or not new_path or new_path == "" then
+		cb("missing repository or worktree path")
+		return
+	end
+	if string.find(repo_root, "[%z\r\n]") or string.find(old_path, "[%z\r\n]") or string.find(new_path, "[%z\r\n]") then
+		cb("invalid worktree path")
+		return
+	end
+	if string.sub(old_path, 1, 1) ~= "/" or string.sub(new_path, 1, 1) ~= "/" then
+		cb("worktree path must be absolute")
+		return
+	end
+	run({ "git", "-C", repo_root, "worktree", "move", "--", old_path, new_path }, 30000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
+-- Creates a directory symlink `link_path` -> `target` (same directory names).
+function git.make_symlink(target: string, link_path: string, cb: (string?) -> ()): ()
+	if not target or target == "" or not link_path or link_path == "" then
+		cb("missing symlink target")
+		return
+	end
+	if string.find(target, "[%z\r\n/]") or string.find(link_path, "[%z\r\n]") or string.sub(link_path, 1, 1) ~= "/" then
+		cb("invalid symlink path")
+		return
+	end
+	run({ "ln", "-s", target, link_path }, 10000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
+-- Removes a file or symlink (never a directory), such as a retired alias.
+function git.remove_path_file(path: string, cb: ((string?) -> ())?): ()
+	if not path or path == "" or string.find(path, "[%z\r\n]") or string.sub(path, 1, 1) ~= "/" then
+		if cb then
+			cb("invalid path")
+		end
+		return
+	end
+	run({ "rm", "-f", "--", path }, 10000, function(result: any)
+		if not cb then
+			return
+		end
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb(err_text(result))
+			return
+		end
+		cb(nil)
+	end)
+end
+
 -- Removes a worktree; the caller must run the strict deletion guard first.
 function git.remove_worktree_raw(repo_root: string, worktree_path: string, force: boolean, cb: (string?) -> ()): ()
 	if not repo_root or repo_root == "" or not worktree_path or worktree_path == "" then
@@ -1284,10 +1347,10 @@ function git.flow_for_state(state: any, opts: any?): any
 	end
 	if diverged then
 		return {
-			kind = "unavailable",
-			label = "Diverged from upstream",
-			hint = "Local and " .. upstream_label .. " both have commits; pull or rebase before pushing.",
-			steps = {},
+			kind = "flow",
+			label = "Rebase onto " .. upstream,
+			hint = "Local and " .. upstream_label .. " both have commits; rebase or merge upstream, then push.",
+			steps = { "rebase" },
 		}
 	end
 	if behind_only then
@@ -1362,6 +1425,49 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 				end
 				next_step()
 			end)
+		elseif step == "rebase" or step == "pull-merge" then
+			local upstream = util.trim(tostring(state and state.upstream or ""))
+			if not util.branch_ok(upstream) then
+				fail("No upstream branch configured")
+				return
+			end
+			local function failed(text: string, abort_args: { string }, action_label: string)
+				local lower = string.lower(text)
+				if string.find(lower, "conflict", 1, true) then
+					run({ "git", "-C", path, abort_args[1], abort_args[2] }, 15000, function()
+						fail(action_label .. " onto " .. upstream .. " hit conflicts and was aborted; resolve them in a terminal and retry.")
+					end)
+					return
+				end
+				fail(action_label .. " failed: " .. text)
+			end
+			local function run_rebase()
+				run({ "git", "-C", path, "rebase", upstream }, 120000, function(res: any)
+					if res.spawn_error or res.timed_out or res.status ~= 0 then
+						failed(err_text(res), { "rebase", "--abort" }, "git rebase")
+						return
+					end
+					next_step()
+				end)
+			end
+			if step == "pull-merge" then
+				run({ "git", "-C", path, "pull", "--no-rebase", "--no-edit" }, 120000, function(res: any)
+					if res.spawn_error or res.timed_out or res.status ~= 0 then
+						failed(err_text(res), { "merge", "--abort" }, "git pull --no-rebase")
+						return
+					end
+					next_step()
+				end)
+			else
+				local remote = string.match(upstream, "^([^/]+)/")
+				if remote and util.branch_ok(remote) then
+					run({ "git", "-C", path, "fetch", remote }, 60000, function()
+						run_rebase()
+					end)
+				else
+					run_rebase()
+				end
+			end
 		elseif step == "commit" then
 			run({ "git", "-C", path, "add", "-A" }, 60000, function(add: any)
 				if add.spawn_error or add.timed_out or add.status ~= 0 then
@@ -1576,7 +1682,7 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 				if new_flow.kind == "unavailable" then
 					return { kind = "unavailable", label = new_flow.label, hint = new_flow.hint, steps = {} }
 				end
-				return { kind = "flow", label = new_flow.label, steps = new_flow.steps }
+				return { kind = "flow", label = new_flow.label, hint = new_flow.hint, steps = new_flow.steps }
 			end
 			local label = if pstate == "MERGED" then "View merged PR #" .. pnum else "View closed PR #" .. pnum
 			return { kind = "open-pr", label = label, url = pr.url or "", prNumber = pnum, steps = {} }
@@ -1586,7 +1692,7 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 		end
 		local with_pr = git.flow_for_state(st, { pr = pr, canPr = can_pr })
 		if type(with_pr.steps) == "table" and #with_pr.steps > 0 then
-			return { kind = "flow", label = with_pr.label, steps = with_pr.steps, prNumber = pnum }
+			return { kind = "flow", label = with_pr.label, hint = with_pr.hint, steps = with_pr.steps, prNumber = pnum }
 		end
 		if with_pr.kind == "view-pr" then
 			if pr.isDraft == true then
@@ -1615,7 +1721,7 @@ function git.panel_primary(state: any, pr: any, opts: any?): any
 	if flow.kind == "unavailable" then
 		return { kind = "unavailable", label = flow.label, hint = flow.hint, steps = {} }
 	end
-	return { kind = "flow", label = flow.label, steps = flow.steps }
+	return { kind = "flow", label = flow.label, hint = flow.hint, steps = flow.steps }
 end
 
 -- The secondary actions valid in the current state, in menu order.
@@ -1658,7 +1764,11 @@ function git.panel_actions(state: any, pr: any, opts: any?): { any }
 		elseif behind_only then
 			table.insert(out, { id = "pull", label = "Pull " .. tostring(behind) .. (if behind == 1 then " commit" else " commits") })
 		elseif diverged then
-			-- Diverged branches need an explicit pull/rebase; no push or PR.
+			-- Diverged branches need an explicit choice: replay local commits on
+			-- top of upstream (rebase) or merge upstream into the branch.
+			local upstream_name = tostring(st.upstream or "")
+			table.insert(out, { id = "rebase", label = "Rebase onto " .. upstream_name })
+			table.insert(out, { id = "pull-merge", label = "Merge " .. upstream_name .. " into " .. tostring(st.branch or "") })
 		elseif unpushed then
 			table.insert(out, { id = "push", label = "Push" })
 			if can_new_pr and has_new_commits then
@@ -1691,6 +1801,8 @@ local PANEL_ACTION_STEPS: { [string]: { string } } = {
 	["push-pr"] = { "push", "pr" },
 	pr = { "pr" },
 	pull = { "pull" },
+	rebase = { "rebase" },
+	["pull-merge"] = { "pull-merge" },
 }
 
 -- Validates panel flow steps. A `pr` step is allowed when there is no live PR
@@ -1707,11 +1819,11 @@ function git.panel_steps_valid(steps: any, opts: any?): { string }?
 	for i, step in steps do
 		if step == "commit" or step == "push" then
 			copy[i] = step
-		elseif step == "pull" then
+		elseif step == "pull" or step == "rebase" or step == "pull-merge" then
 			if #steps ~= 1 then
 				return nil
 			end
-			copy[i] = "pull"
+			copy[i] = step
 		elseif step == "pr" then
 			if o.canPr ~= true or o.repoOk ~= true
 				or (type(pr) == "table" and not pr_historical) then

@@ -174,6 +174,85 @@ function worktree.is_file_summary_name(name: any): boolean
 	return util.is_file_summary_name(name)
 end
 
+-- Pane titles start with a status/icon glyph (e.g. "󰌹 LINK: ..."): drop a
+-- leading run of non-ASCII bytes and spaces so the worktree name and folder
+-- slug carry the readable text. Titles with no ASCII word left stay whole.
+function worktree.clean_pane_title(raw: any, max_len: number?): string
+	local full = util.trim(worktree.safe_text(raw, max_len or 80))
+	if full == "" then
+		return ""
+	end
+	local i = 1
+	local n = #full
+	while i <= n and string.byte(full, i) >= 128 do
+		i += 1
+	end
+	local stripped = util.trim(string.sub(full, i))
+	if i > 1 and stripped ~= "" and string.find(stripped, "[%w]") then
+		return worktree.safe_text(stripped, max_len or 80)
+	end
+	return worktree.safe_text(full, max_len or 80)
+end
+
+-- Folder slug derived from a pane title ("LINK: Add GitHub repo link" ->
+-- "link-add-github-repo-link"); empty when the title has no ASCII word.
+function worktree.folder_slug(title: any, max_len: number?): string
+	return worktree.slugify(worktree.clean_pane_title(title, max_len or 80), max_len or 40)
+end
+
+local function folder_name_ok(name: any): boolean
+	if type(name) ~= "string" or name == "" or name == "." or name == ".." then
+		return false
+	end
+	if not string.match(name, "^[a-z0-9][a-z0-9-]*$") then
+		return false
+	end
+	if string.find(name, "%-%-", 1, false) then
+		return false
+	end
+	return #name <= 48
+end
+
+-- Auto folder rename guard: follows the thread title while the worktree is
+-- active, auto-named, not linked to a PR and not pushed (no upstream).
+function worktree.folder_rename_allowed(meta: any, info: any): (boolean, string?)
+	if type(meta) ~= "table" then
+		return false, "missing metadata"
+	end
+	if meta.settledAt ~= nil then
+		return false, "settled"
+	end
+	if meta.nameSource == "manual" or meta.nameSource == "pr" then
+		return false, "fixed name"
+	end
+	if meta.prNumber ~= nil or meta.prState ~= nil then
+		return false, "linked PR"
+	end
+	if meta.autoFolder ~= true then
+		return false, "not auto-managed"
+	end
+	local i = info or {}
+	local upstream = util.trim(tostring(i.upstream or ""))
+	if upstream ~= "" then
+		return false, "has upstream"
+	end
+	local old_name = tostring(i.oldName or "")
+	if not folder_name_ok(old_name) and not string.match(old_name, "^[A-Za-z0-9][A-Za-z0-9_-]*$") then
+		return false, "invalid current folder"
+	end
+	local new_name = tostring(i.newName or "")
+	if not folder_name_ok(new_name) then
+		return false, "invalid folder name"
+	end
+	if new_name == old_name then
+		return false, "unchanged"
+	end
+	if i.fileExists == true then
+		return false, "folder exists"
+	end
+	return true, nil
+end
+
 function worktree.initial_display_name(note: any, repo: any): string
 	local clean = worktree.clean_text(note, 80)
 	if clean ~= "" then
@@ -651,6 +730,10 @@ function worktree.compute_display_name(input: any): { displayName: string, nameS
 	if type(pr) == "table" and tonumber(pr.number) then
 		return { displayName = worktree.pr_display_name(pr.number, pr.title), nameSource = "pr" }
 	end
+	local thread_title = if type(o.thread_title) == "string" then worktree.clean_pane_title(o.thread_title, 80) else ""
+	if thread_title ~= "" then
+		return { displayName = thread_title, nameSource = "auto" }
+	end
 	local ahead = tonumber(o.ahead)
 	local subject = util.trim(tostring(o.commit_subject or ""))
 	if (ahead == nil or ahead > 0) and subject ~= "" then
@@ -957,7 +1040,7 @@ local META_KEYS = {
 	"repo", "repoRoot", "displayName", "nameSource", "provisionalBranch",
 	"prNumber", "prUrl", "prState", "prBranch", "cleanupDismissedKey",
 	"settleDismissedKey", "settledAt", "settledReason", "createdAt",
-	"agentProvider", "agentModel",
+	"agentProvider", "agentModel", "threadTitle", "autoFolder",
 }
 
 local function finite_number(v: any): number?
@@ -1028,6 +1111,15 @@ function worktree.normalize_meta(raw: any): any
 	if type(nameSource) ~= "string" or (nameSource ~= "auto" and nameSource ~= "manual" and nameSource ~= "pr" and nameSource ~= "summary") then
 		return nil
 	end
+	local threadTitleRaw = raw.threadTitle
+	if threadTitleRaw ~= nil and type(threadTitleRaw) ~= "string" then
+		return nil
+	end
+	local threadTitle = if type(threadTitleRaw) == "string" then worktree.safe_text(threadTitleRaw, 80) else ""
+	local autoFolderRaw = raw.autoFolder
+	if autoFolderRaw ~= nil and type(autoFolderRaw) ~= "boolean" then
+		return nil
+	end
 	local provisional = raw.provisionalBranch
 	if provisional == nil then
 		provisional = false
@@ -1051,6 +1143,9 @@ function worktree.normalize_meta(raw: any): any
 		provisionalBranch = provisional,
 		createdAt = created,
 	}
+	if threadTitle ~= "" then
+		meta.threadTitle = threadTitle
+	end
 	if raw.prNumber ~= nil then
 		local n = finite_number(raw.prNumber)
 		if n == nil or n <= 0 or n > 1000000000 or n ~= math.floor(n) then
@@ -1117,6 +1212,9 @@ function worktree.normalize_meta(raw: any): any
 		meta.settledAt = settled_at
 		meta.settledReason = settled_reason
 	end
+	meta.autoFolder = if type(autoFolderRaw) == "boolean"
+		then autoFolderRaw
+		else (nameSource ~= "manual" and meta.prNumber == nil and meta.settledAt == nil)
 	return meta
 end
 
@@ -1155,6 +1253,15 @@ function worktree.new_meta(opts: any): any
 		if model ~= "" then
 			meta.agentModel = model
 		end
+	end
+	if type(o.threadTitle) == "string" then
+		local cleaned = worktree.safe_text(o.threadTitle, 80)
+		if cleaned ~= "" then
+			meta.threadTitle = cleaned
+		end
+	end
+	if o.autoFolder ~= nil then
+		meta.autoFolder = o.autoFolder == true
 	end
 	if o.settledAt ~= nil and worktree.parse_settle_reason(o.settledReason) ~= nil then
 		meta.settledAt = o.settledAt
@@ -1202,8 +1309,147 @@ function worktree.write_meta_map(map: any): boolean
 	return ok
 end
 
+-- Former worktree paths kept as symlinks after title-driven folder renames:
+-- old path -> current path. Panes keep reporting the old cwd string, so
+-- lookups and git checks follow the alias chain.
+function worktree.read_alias_map(): { [string]: string }
+	local ok, raw = pcall(function()
+		return tern.kv.get("worktreeAliases")
+	end)
+	local out: { [string]: string } = {}
+	if not ok or type(raw) ~= "table" then
+		return out
+	end
+	for old, new in raw do
+		if type(old) == "string" and type(new) == "string" then
+			local old_key = worktree.canonical_path(old)
+			local new_key = worktree.canonical_path(new)
+			if valid_meta_key(old_key) and valid_meta_key(new_key) and old_key ~= new_key then
+				out[old_key] = new_key
+			end
+		end
+	end
+	return out
+end
+
+function worktree.write_alias_map(map: any): boolean
+	local ok = pcall(function()
+		tern.kv.set("worktreeAliases", map)
+	end)
+	return ok
+end
+
+-- Rewrites a path (or any path under a former worktree folder) to its
+-- current location, following alias chains up to a bounded depth.
+function worktree.resolve_alias_path(path: any, aliases: { [string]: string }?): string
+	local cur = worktree.canonical_path(path)
+	if cur == "" or type(aliases) ~= "table" then
+		return cur
+	end
+	for _ = 1, 8 do
+		local best = ""
+		local best_new = ""
+		for old, new in aliases do
+			if type(old) == "string" and type(new) == "string"
+				and (cur == old or string.sub(cur, 1, #old + 1) == old .. "/")
+				and #old > #best then
+				best = old
+				best_new = new
+			end
+		end
+		if best == "" then
+			break
+		end
+		cur = if cur == best then best_new else best_new .. string.sub(cur, #best + 1)
+	end
+	return cur
+end
+
+local function resolve_key_aliases(key: string): string
+	if key == "" then
+		return ""
+	end
+	local aliases = worktree.read_alias_map()
+	if next(aliases) == nil then
+		return key
+	end
+	return worktree.resolve_alias_path(key, aliases)
+end
+
+-- Moves KV metadata from a renamed worktree folder to its new path, records
+-- the old path as an alias and migrates any deferred cleanup request.
+function worktree.relocate_meta(old_path: any, new_path: any, fn: ((any) -> any)?): (any, string?)
+	local old_key = worktree.canonical_path(old_path)
+	local new_key = worktree.canonical_path(new_path)
+	if old_key == "" or new_key == "" or old_key == new_key or not valid_meta_key(old_key) or not valid_meta_key(new_key) then
+		return nil, "invalid paths"
+	end
+	local map = worktree.read_meta_map()
+	local old = map[old_key]
+	if not old then
+		return nil, "missing metadata"
+	end
+	if map[new_key] ~= nil then
+		return nil, "target metadata exists"
+	end
+	local moved = copy_meta(old)
+	if fn then
+		moved = fn(moved)
+	end
+	local norm = worktree.normalize_meta(moved)
+	if not norm then
+		return nil, "invalid metadata"
+	end
+	map[old_key] = nil
+	map[new_key] = norm
+	if not worktree.write_meta_map(map) then
+		return nil, "could not write metadata"
+	end
+	local aliases = worktree.read_alias_map()
+	aliases[new_key] = nil
+	aliases[old_key] = new_key
+	worktree.write_alias_map(aliases)
+	local req = worktree.read_cleanup_requests()
+	if req[old_key] ~= nil then
+		req[new_key] = req[old_key]
+		req[old_key] = nil
+		worktree.write_cleanup_requests(req)
+	end
+	return norm, nil
+end
+
+-- Drops aliases whose chain resolves to a deleted worktree and removes their
+-- symlinks (only when the path is gone or a dangling symlink, never a dir).
+function worktree.forget_aliases(target: any): ()
+	local target_key = worktree.canonical_path(target)
+	if target_key == "" then
+		return
+	end
+	local aliases = worktree.read_alias_map()
+	local changed = false
+	local remove_paths: { string } = {}
+	for old in aliases do
+		if old == target_key or worktree.resolve_alias_path(old, aliases) == target_key then
+			aliases[old] = nil
+			changed = true
+			table.insert(remove_paths, old)
+		end
+	end
+	if not changed then
+		return
+	end
+	worktree.write_alias_map(aliases)
+	for _, old in remove_paths do
+		pcall(function()
+			if not tern.fs.exists(old) then
+				tern.fs.remove(old)
+			end
+		end)
+	end
+end
+
 function worktree.get_meta(path: any): (any?, string)
-	local key = worktree.canonical_path(path)
+	local key = resolve_key_aliases(worktree.canonical_path(path))
 	if key == "" then
 		return nil, ""
 	end
@@ -1247,6 +1493,8 @@ function worktree.ensure_meta(path: any, defaults: any): (any, boolean)
 		settleDismissedKey = d.settleDismissedKey,
 		agentProvider = d.agentProvider,
 		agentModel = d.agentModel,
+		threadTitle = d.threadTitle,
+		autoFolder = d.autoFolder,
 		createdAt = d.createdAt,
 	})
 	if not meta then
@@ -1260,7 +1508,7 @@ end
 -- Atomic read-modify-write. `fn(old)` returns the replacement meta or nil
 -- to keep the old one. The guard is checked right before the KV write.
 function worktree.update_meta(path: any, guard: (() -> boolean)?, fn: (any) -> any): (any, string?)
-	local key = worktree.canonical_path(path)
+	local key = resolve_key_aliases(worktree.canonical_path(path))
 	if key == "" or not valid_meta_key(key) then
 		return nil, "invalid path"
 	end
@@ -1286,7 +1534,7 @@ function worktree.update_meta(path: any, guard: (() -> boolean)?, fn: (any) -> a
 end
 
 function worktree.remove_meta(path: any): boolean
-	local key = worktree.canonical_path(path)
+	local key = resolve_key_aliases(worktree.canonical_path(path))
 	if key == "" then
 		return false
 	end
@@ -1295,7 +1543,11 @@ function worktree.remove_meta(path: any): boolean
 		return true
 	end
 	map[key] = nil
-	return worktree.write_meta_map(map)
+	local removed = worktree.write_meta_map(map)
+	if removed then
+		worktree.forget_aliases(key)
+	end
+	return removed
 end
 
 function worktree.normalize_settled(raw: any): any
@@ -2089,6 +2341,7 @@ function worktree.inspect_and_update(path: string, opts: any, cb: (any, string?,
 						end
 						local computed = worktree.compute_display_name({
 							meta = { displayName = new_meta.displayName, nameSource = new_meta.nameSource },
+							thread_title = new_meta.threadTitle,
 							pr = nil,
 							commit_subject = subject,
 							ahead = ahead,

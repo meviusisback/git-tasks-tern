@@ -124,6 +124,99 @@ test("placeholder_name_detects_generic_fallback", function()
 	eq(worktree.is_placeholder_name(nil), false, "missing meta")
 end)
 
+test("pane_title_clean_and_slug", function()
+	eq(worktree.clean_pane_title("󰌹 LINK: Add GitHub repo link to sidebar"), "LINK: Add GitHub repo link to sidebar")
+	eq(worktree.clean_pane_title("SIDEBAR: Fix title"), "SIDEBAR: Fix title")
+	eq(worktree.clean_pane_title("   "), "")
+	eq(worktree.clean_pane_title("àèìòù"), "àèìòù")
+	eq(worktree.folder_slug("󰌹 LINK: Add GitHub repo link to sidebar"), "link-add-github-repo-link-to-sidebar")
+	eq(worktree.folder_slug("🛠️"), "")
+end)
+
+test("naming_thread_title_beats_commit_and_dirty", function()
+	local r = worktree.compute_display_name({
+		thread_title = "󰌹 LINK: Add GitHub repo link to sidebar",
+		commit_subject = "feat: something else",
+		ahead = 2,
+		changes = { { status = " M", path = "src/a.luau" } },
+		repo = "meviusisback/git-tasks-tern",
+	})
+	eq(r.displayName, "LINK: Add GitHub repo link to sidebar")
+	eq(r.nameSource, "auto")
+	local pr = worktree.compute_display_name({
+		thread_title = "LINK: Add GitHub repo link to sidebar",
+		pr = { number = 17, title = "PR title" },
+		repo = "meviusisback/git-tasks-tern",
+	})
+	eq(pr.displayName, "#17 PR title")
+	eq(pr.nameSource, "pr")
+end)
+
+test("folder_rename_allowed_guards", function()
+	local base = {
+		nameSource = "auto",
+		autoFolder = true,
+		repo = "acme/demo",
+		repoRoot = "/tmp/demo",
+		displayName = "LINK: Add link",
+	}
+	local ok = worktree.folder_rename_allowed(base, { oldName = "49a5a591", newName = "link-add-link", upstream = "" })
+	eq(ok, true, "auto provisional folder renames")
+	eq(worktree.folder_rename_allowed(base, { oldName = "49a5a591", newName = "link-add-link", upstream = "origin/wt/x" }), false, "upstream freezes folder")
+	eq(worktree.folder_rename_allowed({ nameSource = "manual", autoFolder = true }, { oldName = "a", newName = "b" }), false, "manual freezes folder")
+	eq(worktree.folder_rename_allowed({ nameSource = "pr", autoFolder = true }, { oldName = "a", newName = "b" }), false, "pr freezes folder")
+	eq(worktree.folder_rename_allowed({ nameSource = "auto", autoFolder = true, prNumber = 3 }, { oldName = "a", newName = "b" }), false, "linked pr freezes folder")
+	eq(worktree.folder_rename_allowed({ nameSource = "auto", autoFolder = false }, { oldName = "a", newName = "b" }), false, "not auto-managed")
+	eq(worktree.folder_rename_allowed(base, { oldName = "a", newName = "a" }), false, "unchanged")
+	eq(worktree.folder_rename_allowed(base, { oldName = "a", newName = "bad name" }), false, "invalid slug")
+	eq(worktree.folder_rename_allowed(base, { oldName = "a", newName = "b", fileExists = true }), false, "collision")
+	local settled = table.clone(base)
+	settled.settledAt = 1
+	settled.settledReason = "manual"
+	eq(worktree.folder_rename_allowed(settled, { oldName = "a", newName = "b" }), false, "settled freezes folder")
+end)
+
+test("alias_path_rewrite_follows_chains", function()
+	local aliases = {
+		["/repo/.worktrees/one"] = "/repo/.worktrees/two",
+		["/repo/.worktrees/two"] = "/repo/.worktrees/three",
+	}
+	eq(worktree.resolve_alias_path("/repo/.worktrees/one", aliases), "/repo/.worktrees/three")
+	eq(worktree.resolve_alias_path("/repo/.worktrees/one/sub/dir", aliases), "/repo/.worktrees/three/sub/dir")
+	eq(worktree.resolve_alias_path("/repo/.worktrees/other", aliases), "/repo/.worktrees/other")
+	eq(worktree.resolve_alias_path("/repo/.worktrees/one", {}), "/repo/.worktrees/one")
+end)
+
+test("normalize_meta_thread_title_and_auto_folder", function()
+	local base = {
+		repo = "acme/demo",
+		repoRoot = "/tmp/demo",
+		displayName = "New worktree (demo)",
+		nameSource = "auto",
+		provisionalBranch = true,
+		createdAt = 1,
+	}
+	local function with(overrides: any): any
+		local out = table.clone(base)
+		for k, v in overrides do
+			out[k] = v
+		end
+		return out
+	end
+	local meta = worktree.normalize_meta(base)
+	eq(meta.autoFolder, true, "auto worktree defaults to auto folder")
+	eq(meta.threadTitle, nil)
+	local manual = worktree.normalize_meta(with({ nameSource = "manual" }))
+	eq(manual.autoFolder, false, "manual name defaults folder fixed")
+	local pr = worktree.normalize_meta(with({ prNumber = 4, prUrl = "https://github.com/acme/demo/pull/4", prState = "OPEN" }))
+	eq(pr.autoFolder, false, "pr worktree defaults folder fixed")
+	local titled = worktree.normalize_meta(with({ threadTitle = "LINK: Add link", autoFolder = true }))
+	eq(titled.threadTitle, "LINK: Add link")
+	eq(titled.autoFolder, true)
+	eq(worktree.normalize_meta(with({ autoFolder = "yes" })), nil, "bad autoFolder rejected")
+	eq(worktree.normalize_meta(with({ threadTitle = 7 })), nil, "bad threadTitle rejected")
+end)
+
 test("manual_override_lock", function()
 	local r = worktree.compute_display_name({
 		meta = { displayName = "My custom name", nameSource = "manual" },
@@ -1395,12 +1488,14 @@ test("panel_primary_upstream_divergence", function()
 	eq(flow_steps(b_merged), "pull")
 	local diverged = panel_state({ upstream = "origin/feat/x", ahead = 1, behind = 2, base_ahead = 1 })
 	local c = git.panel_primary(diverged, nil, { canPr = true })
-	eq(c.kind, "unavailable")
-	eq(c.label, "Diverged from upstream")
+	eq(c.kind, "flow")
+	eq(c.label, "Rebase onto origin/feat/x")
+	eq(flow_steps(c), "rebase")
 	assert(string.find(tostring(c.hint), "both have commits", 1, true) ~= nil, tostring(c.hint))
 	local c_merged = git.panel_primary(diverged, merged, { canPr = true })
-	eq(c_merged.kind, "unavailable")
-	eq(c_merged.label, "Diverged from upstream")
+	eq(c_merged.kind, "flow")
+	eq(c_merged.label, "Rebase onto origin/feat/x")
+	eq(flow_steps(c_merged), "rebase")
 	local dirty_behind = panel_state({ dirty = true, behind = 2 })
 	local d = git.panel_primary(dirty_behind, nil, { canPr = true })
 	eq(d.kind, "flow")
@@ -1487,8 +1582,13 @@ test("panel_actions_by_state", function()
 	eq(ids(unpushed_none), "push,open-folder,refresh")
 	local behind_only = git.panel_actions(panel_state({ behind = 2 }), nil, { canPr = true })
 	eq(ids(behind_only), "pull,open-folder,refresh")
-	local diverged = git.panel_actions(panel_state({ ahead = 1, behind = 2, base_ahead = 1 }), nil, { canPr = true })
-	eq(ids(diverged), "open-folder,refresh")
+	local diverged_state = panel_state({ ahead = 1, behind = 2, base_ahead = 1 })
+	local diverged = git.panel_actions(diverged_state, nil, { canPr = true })
+	eq(ids(diverged), "rebase,pull-merge,open-folder,refresh")
+	local diverged_primary = git.panel_primary(diverged_state, nil, { canPr = true })
+	eq(diverged_primary.kind, "flow")
+	eq(diverged_primary.label, "Rebase onto origin/feat/x")
+	eq(table.concat(diverged_primary.steps or {}, ","), "rebase")
 	local dirty_behind = git.panel_actions(panel_state({ dirty = true, behind = 2 }), nil, { canPr = true })
 	eq(ids(dirty_behind), "commit,open-folder,refresh")
 	local open = {
@@ -1611,6 +1711,8 @@ test("panel_action_ids_and_merge_methods_validated", function()
 	eq(table.concat(git.panel_steps_for_action("commit-push-pr") or {}, ","), "commit,push,pr")
 	eq(table.concat(git.panel_steps_for_action("push-pr") or {}, ","), "push,pr")
 	eq(table.concat(git.panel_steps_for_action("pull") or {}, ","), "pull")
+	eq(table.concat(git.panel_steps_for_action("rebase") or {}, ","), "rebase")
+	eq(table.concat(git.panel_steps_for_action("pull-merge") or {}, ","), "pull-merge")
 	local merged = { state = "MERGED" }
 	local ok = git.panel_steps_valid({ "commit", "push", "pr" }, { canPr = true, repoOk = true, pr = merged })
 	eq(table.concat(ok or {}, ","), "commit,push,pr")
@@ -1618,6 +1720,9 @@ test("panel_action_ids_and_merge_methods_validated", function()
 	eq(git.panel_steps_valid({ "commit", "push", "pr" }, { canPr = false, repoOk = true, pr = merged }), nil)
 	eq(table.concat(git.panel_steps_valid({ "pull" }, { canPr = true, repoOk = true, pr = merged }) or {}, ","), "pull")
 	eq(git.panel_steps_valid({ "pull", "push" }, { canPr = true, repoOk = true, pr = merged }), nil)
+	eq(table.concat(git.panel_steps_valid({ "rebase" }, { canPr = true, repoOk = true, pr = { state = "OPEN" } }) or {}, ","), "rebase")
+	eq(table.concat(git.panel_steps_valid({ "pull-merge" }, { canPr = true, repoOk = true }) or {}, ","), "pull-merge")
+	eq(git.panel_steps_valid({ "rebase", "push" }, { canPr = true, repoOk = true }), nil)
 	eq(git.panel_steps_for_action("pr; rm -rf /"), nil)
 	eq(git.panel_steps_for_action(string.rep("a", 40)), nil)
 	eq(git.panel_steps_for_action("merge:squash"), nil)
