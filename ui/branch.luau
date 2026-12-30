@@ -244,6 +244,16 @@ local function update(ui, m)
 	hidden(ui, "hint", "bp-hint", hint == "")
 	ui.text("hint", hint)
 
+	local review_disabled = busy
+	ui.classes("reviewBtn", "bp-review-btn" .. (if review_disabled then " bp-disabled" else ""))
+	if review_disabled then
+		ui.attr("reviewBtn", "disabled", "disabled")
+		ui.attr("reviewBtn", "aria-disabled", "true")
+	else
+		ui.unset("reviewBtn", "disabled")
+		ui.attr("reviewBtn", "aria-disabled", "false")
+	end
+
 	local actions = if type(model.actions) == "table" then model.actions else {}
 	local menu_disabled = busy or #actions == 0
 	ui.classes("menuBtn", "bp-menu-btn" .. (if menu_disabled then " bp-disabled" else ""))
@@ -358,6 +368,13 @@ return {
 		ui.classes("primary", "bp-primary")
 		ui.attr("primary", "type", "button")
 		ui.bind("primary", "click")
+		ui.el("reviewBtn", "actions", "button")
+		ui.classes("reviewBtn", "bp-review-btn")
+		ui.attr("reviewBtn", "type", "button")
+		ui.attr("reviewBtn", "title", "Review changes in Tern")
+		ui.attr("reviewBtn", "aria-label", "Review diff in Tern")
+		ui.text("reviewBtn", "Review")
+		ui.bind("reviewBtn", "click")
 		ui.el("menuBtn", "actions", "button")
 		ui.classes("menuBtn", "bp-menu-btn")
 		ui.attr("menuBtn", "type", "button")
@@ -503,6 +520,11 @@ return {
 				else
 					ui.send("panel", "action", "primary")
 				end
+			elseif ev.key == "reviewBtn" then
+				if model.busy == true then
+					return
+				end
+				ui.send("panel", "action", "review-diff")
 			elseif ev.key == "menuBtn" then
 				if model.busy == true then
 					return

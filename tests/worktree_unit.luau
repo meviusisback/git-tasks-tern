@@ -2188,6 +2188,32 @@ test("cwd_in_checkout_excludes_nested_worktrees", function()
 	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern-2", "/repo/git-tasks-tern", wts), false)
 end)
 
+test("repo_group_meta_keeps_only_repo", function()
+	local meta = worktree.repo_group_meta({
+		repo = "meviusisback/git-tasks-tern",
+		repoRoot = "/home/alberto/repo/git-tasks-tern",
+		displayName = "#21 Make worktree name follow title",
+		nameSource = "pr",
+		prNumber = 21,
+		prState = "MERGED",
+		settledAt = 1798640000,
+		settledReason = "pr-merged",
+		threadTitle = "SIDEBAR: Fix sidebar title",
+		autoFolder = false,
+	})
+	eq(meta.repo, "meviusisback/git-tasks-tern")
+	eq(meta.displayName, nil)
+	eq(meta.prNumber, nil)
+	eq(meta.prState, nil)
+	eq(meta.settledAt, nil)
+	eq(meta.settledReason, nil)
+	eq(meta.nameSource, nil)
+	eq(meta.threadTitle, nil)
+	eq(meta.autoFolder, nil)
+	eq(worktree.repo_group_meta(nil).repo, "")
+	eq(worktree.repo_group_meta({ repo = 42 }).repo, "")
+end)
+
 test("thread_tab_cwd_ignores_focused_plugin_pane", function()
 	local panes = {
 		{ pane = 1, tab = 7, kind = "agent", cwd = "/home/alberto/repo/task-manager-tern" },

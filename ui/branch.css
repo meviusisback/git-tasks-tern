@@ -43,6 +43,7 @@
 .bp-gh:focus-visible,
 .bp-chev:focus-visible,
 .bp-primary:focus-visible,
+.bp-review-btn:focus-visible,
 .bp-menu-btn:focus-visible {
 	outline: 2px solid var(--accent, #3d6fff);
 	outline-offset: 1px;
@@ -329,6 +330,35 @@
 .bp-primary.bp-disabled {
 	background: var(--fill-2, rgba(127, 127, 127, 0.12));
 	color: var(--t3);
+	cursor: default;
+}
+
+.bp-review-btn {
+	display: flex;
+	flex: none;
+	align-items: center;
+	justify-content: center;
+	min-height: 30px;
+	padding: 0 8px;
+	border: 0;
+	border-radius: 8px;
+	background: var(--fill-2, rgba(127, 127, 127, 0.12));
+	color: var(--t2);
+	font: inherit;
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 1;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.bp-review-btn:hover:not(.bp-disabled) {
+	background: var(--fill-3, rgba(127, 127, 127, 0.18));
+	color: var(--t1);
+}
+
+.bp-review-btn.bp-disabled {
+	color: var(--t4);
 	cursor: default;
 }
 
