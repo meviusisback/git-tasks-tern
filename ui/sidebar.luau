@@ -98,7 +98,7 @@ local function group_target_at(drag_state, y)
 	end
 	local info = item_info[index]
 	if type(info) == "table" and info.kind == "group" and info.canDrop == true
-		and info.key ~= drag_state.group_key then
+		and (info.key ~= drag_state.group_key or drag_state.is_worktree ~= true) then
 		return "group:" .. tostring(index)
 	end
 	return nil
@@ -173,6 +173,7 @@ local function update(ui, model)
 				key = if is_group then tostring(item.key or "") else nil,
 				canDrop = is_group and item.canDrop == true,
 				groupKey = if is_group then nil else tostring(item.groupKey or ""),
+				isWorktree = not is_group and tostring(item.path or "") ~= "",
 				tab = item.tab,
 				title = tostring(item.title or "Thread"),
 				meta = tostring(item.meta or ""),
@@ -637,16 +638,17 @@ return {
 			if down_row then
 				local index = tonumber(down_row)
 				local info = if index then item_info[index] else nil
-				if index and type(info) == "table" and info.kind == "thread" and info.busy ~= true then
+				if index and type(info) == "table" and info.kind == "thread" then
 					drag = {
 						kind = "thread",
 						index = index,
 						tab = info.tab,
 						title = info.title,
 						meta = info.meta,
-						group_key = info.groupKey or "",
-						source_key = key,
-						pointer_id = pid,
+					group_key = info.groupKey or "",
+					is_worktree = info.isWorktree == true,
+					source_key = key,
+					pointer_id = pid,
 						x0 = tonumber(ev.clientX) or 0,
 						y0 = tonumber(ev.clientY) or 0,
 						active = false,

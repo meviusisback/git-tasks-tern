@@ -4857,7 +4857,13 @@ local function thread_event(ev: any, cx: any): ()
 		end
 		local target_root = tostring(target_item.repoRoot or "")
 		local source_key = tostring(source_item.groupKey or "")
-		if target_root == "" or target_key == "~none" or target_key == source_key then
+		if target_root == "" or target_key == "~none" then
+			return
+		end
+		-- A thread already in a worktree of this repo has nowhere new to go;
+		-- a main-checkout (or non-git) thread may still be moved into a fresh
+		-- worktree under the same repo.
+		if target_key == source_key and tostring(source_item.path or "") ~= "" then
 			return
 		end
 		if thread_agent_blocks(cx, source_item, "moving the thread") then

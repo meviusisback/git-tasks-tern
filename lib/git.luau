@@ -1503,28 +1503,106 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					fail("git add failed: " .. err_text(add))
 					return
 				end
-				run({ "git", "-C", path, "diff", "--cached", "--quiet" }, 15000, function(staged: any)
-					if not staged.spawn_error and not staged.timed_out and staged.status == 0 then
-						fail("nothing to commit: no staged changes (nested repositories or gitlinks are ignored)")
-						return
-					end
-					run({ "git", "-C", path, "commit", "-m", title }, 60000, function(commit: any)
-						if commit.spawn_error or commit.timed_out or commit.status ~= 0 then
-							fail("git commit failed: " .. err_text(commit))
+				local function after_add()
+					run({ "git", "-C", path, "diff", "--cached", "--quiet" }, 15000, function(staged: any)
+						if not staged.spawn_error and not staged.timed_out and staged.status == 0 then
+							fail("nothing to commit: no staged changes (nested repositories or gitlinks are ignored)")
 							return
 						end
-						next_step()
+						run({ "git", "-C", path, "commit", "-m", title }, 60000, function(commit: any)
+							if commit.spawn_error or commit.timed_out or commit.status ~= 0 then
+								fail("git commit failed: " .. err_text(commit))
+								return
+							end
+							next_step()
+						end)
+					end)
+				end
+				-- `git add -A` stages a nested checkout (worktree or embedded
+				-- repo) as a new gitlink 160000. Those were never meant to be
+				-- committed by the branch panel; unstage newly added ones.
+				run({ "git", "-C", path, "diff", "--cached", "--raw", "--no-renames" }, 15000, function(raw: any)
+					if raw.spawn_error or raw.timed_out or raw.status ~= 0 then
+						after_add()
+						return
+					end
+					local added_gitlinks: { string } = {}
+					for line in string.gmatch(tostring(raw.stdout or ""), "[^\r\n]+") do
+						local gl_path = string.match(line, "^:000000 160000 %x+ %x+ A\t(.+)$")
+						if gl_path and gl_path ~= "" then
+							table.insert(added_gitlinks, gl_path)
+						end
+					end
+					if #added_gitlinks == 0 then
+						after_add()
+						return
+					end
+					local argv: { string } = { "git", "-C", path, "reset", "-q", "HEAD", "--" }
+					for _, p in added_gitlinks do
+						table.insert(argv, p)
+					end
+					run(argv, 15000, function()
+						after_add()
 					end)
 				end)
 			end)
 		elseif step == "push" then
-			run({ "git", "-C", path, "push", "-u", "origin", branch }, 120000, function(push: any)
-				if push.spawn_error or push.timed_out or push.status ~= 0 then
-					fail("git push failed: " .. err_text(push))
-					return
-				end
-				next_step()
-			end)
+			local upstream_ref = "origin/" .. branch
+			local function push_rejected(text: string): boolean
+				local lower = string.lower(text or "")
+				return string.find(lower, "[rejected]", 1, true) ~= nil
+					or string.find(lower, "non-fast-forward", 1, true) ~= nil
+					or string.find(lower, "fetch first", 1, true) ~= nil
+			end
+			local function do_push(allow_recovery: boolean)
+				run({ "git", "-C", path, "push", "-u", "origin", branch }, 120000, function(push: any)
+					if push.spawn_error or push.timed_out or push.status ~= 0 then
+						local text = err_text(push)
+						if not allow_recovery or not push_rejected(text) then
+							fail("git push failed: " .. text)
+							return
+						end
+						-- Rejected: remote branch moved ahead. Fetch, rebase our
+						-- commits on it when safe, then retry the push once.
+						run({ "git", "-C", path, "fetch", "origin", branch }, 60000, function(fetch_res: any)
+							if fetch_res.spawn_error or fetch_res.timed_out or fetch_res.status ~= 0 then
+								fail("git push rejected; fetch failed: " .. err_text(fetch_res))
+								return
+							end
+							run({ "git", "-C", path, "status", "--porcelain", "--untracked-files=no" }, 20000, function(st: any)
+								if st.spawn_error or st.timed_out or st.status ~= 0 or util.trim(st.stdout or "") ~= "" then
+									fail("Push rejected: origin/" .. branch .. " has newer commits, but the working tree has uncommitted changes; commit or shelve them, then rebase onto origin/" .. branch)
+									return
+								end
+								run({ "git", "-C", path, "merge-tree", "--write-tree", "--quiet", upstream_ref, "HEAD" }, 30000, function(mt: any)
+									if not mt.spawn_error and not mt.timed_out and mt.status == 1 then
+										fail("Push rejected: origin/" .. branch .. " has newer commits that conflict with yours; rebase onto " .. upstream_ref .. " and resolve conflicts in a terminal.")
+										return
+									end
+									run({ "git", "-C", path, "rebase", upstream_ref }, 120000, function(rb: any)
+										if rb.spawn_error or rb.timed_out or rb.status ~= 0 then
+											local rb_text = err_text(rb)
+											local lower_rb = string.lower(rb_text)
+											if string.find(lower_rb, "conflict", 1, true) then
+												run({ "git", "-C", path, "rebase", "--abort" }, 15000, function()
+													fail("Push rejected: auto-rebase onto " .. upstream_ref .. " hit conflicts and was aborted; resolve conflicts in a terminal and retry.")
+												end)
+												return
+											end
+											fail("Push rejected; rebase onto " .. upstream_ref .. " failed: " .. rb_text)
+											return
+										end
+										do_push(false)
+									end)
+								end)
+							end)
+						end)
+						return
+					end
+					next_step()
+				end)
+			end
+			do_push(true)
 		elseif step == "pr" then
 			if not util.repo_ok(repo) then
 				fail("invalid repository")
