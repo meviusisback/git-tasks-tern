@@ -225,6 +225,270 @@ function start_page.save_recent_repos(list: { string }): { string }
 	return clean
 end
 
+start_page.START_IMAGE_MAX = 8
+start_page.START_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+start_page.START_IMAGE_PATH_MAX = 1024
+
+local START_IMAGE_MIMES = {
+	png = "image/png",
+	jpg = "image/jpeg",
+	jpeg = "image/jpeg",
+	gif = "image/gif",
+	webp = "image/webp",
+}
+local PNG_MAGIC = string.char(137, 80, 78, 71, 13, 10, 26, 10)
+local JPEG_MAGIC = string.char(255, 216, 255)
+
+local function start_image_ext(path: string): (string?, string?)
+	local base = string.match(path, "([^/]+)$") or path
+	local ext = string.match(base, "%.([^.]+)$")
+	if not ext then
+		return nil, nil
+	end
+	ext = string.lower(ext)
+	local mime = START_IMAGE_MIMES[ext]
+	if not mime then
+		return nil, nil
+	end
+	return ext, mime
+end
+
+local function start_image_sniff(bytes: string): string?
+	if #bytes >= 8 and string.sub(bytes, 1, 8) == PNG_MAGIC then
+		return "image/png"
+	end
+	if #bytes >= 3 and string.sub(bytes, 1, 3) == JPEG_MAGIC then
+		return "image/jpeg"
+	end
+	if #bytes >= 6 then
+		local head = string.sub(bytes, 1, 6)
+		if head == "GIF87a" or head == "GIF89a" then
+			return "image/gif"
+		end
+	end
+	if #bytes >= 12 and string.sub(bytes, 1, 4) == "RIFF" and string.sub(bytes, 9, 12) == "WEBP" then
+		return "image/webp"
+	end
+	return nil
+end
+
+-- Splits Tern's file-drop/paste text into paths: whitespace separated with
+-- backslash escapes (browse::attach_text) and optional shell quotes.
+local function start_image_tokens(raw: string): { string }?
+	local tokens: { string } = {}
+	local i = 1
+	local n = #raw
+	while i <= n do
+		while i <= n and string.match(string.sub(raw, i, i), "%s") do
+			i += 1
+		end
+		if i > n then
+			break
+		end
+		local buf: { string } = {}
+		local quote: string? = nil
+		local started = false
+		while i <= n do
+			local c = string.sub(raw, i, i)
+			if quote then
+				if c == quote then
+					quote = nil
+					i += 1
+				elseif c == "\\" and quote == '"' and i < n then
+					i += 1
+					table.insert(buf, string.sub(raw, i, i))
+					i += 1
+				else
+					table.insert(buf, c)
+					i += 1
+				end
+			else
+				if c == "\\" and i < n then
+					i += 1
+					table.insert(buf, string.sub(raw, i, i))
+					i += 1
+					started = true
+				elseif c == "'" or c == '"' then
+					quote = c
+					started = true
+					i += 1
+				elseif string.match(c, "%s") then
+					break
+				else
+					table.insert(buf, c)
+					i += 1
+					started = true
+				end
+			end
+		end
+		if quote then
+			return nil
+		end
+		if started then
+			local token = table.concat(buf)
+			if token == "" then
+				return nil
+			end
+			table.insert(tokens, token)
+		end
+	end
+	if #tokens == 0 then
+		return nil
+	end
+	return tokens
+end
+
+local function start_image_candidates(raw: string): { string }?
+	local tokens = start_image_tokens(raw)
+	if not tokens then
+		return nil
+	end
+	for _, token in tokens do
+		local _, mime = start_image_ext(token)
+		if not mime then
+			return nil
+		end
+	end
+	return tokens
+end
+
+local function start_image_display_name(path: string): string
+	local name = worktree.safe_text(util.basename(path), 80)
+	if name == "" then
+		return "image"
+	end
+	return name
+end
+
+function start_page.start_images(state: State): { any }
+	if type(state.startImages) ~= "table" then
+		state.startImages = {}
+	end
+	return state.startImages
+end
+
+function start_page.validate_start_image(raw: any): (any?, string?)
+	if type(raw) ~= "string" or raw == "" then
+		return nil, "Image path is empty."
+	end
+	if #raw > start_page.START_IMAGE_PATH_MAX then
+		return nil, "Image path is too long."
+	end
+	if utf8.len(raw) == nil then
+		return nil, "Image path must be valid UTF-8."
+	end
+	if string.find(raw, "[%z\1-\31\127]") then
+		return nil, "Image path contains control characters."
+	end
+	if util.safe_text(raw, true) ~= raw then
+		return nil, "Image path contains unsupported characters."
+	end
+	if worktree.has_dotdot(raw) then
+		return nil, "Image path cannot contain '..'."
+	end
+	if string.sub(raw, 1, 1) ~= "/" then
+		return nil, "Image paths must be absolute."
+	end
+	local path = worktree.canonical_path(raw)
+	if path == "" or path == "/" then
+		return nil, "Image path is not a file."
+	end
+	local _, expected_mime = start_image_ext(path)
+	if not expected_mime then
+		return nil, "Only PNG, JPEG, GIF and WebP images are supported."
+	end
+	local name = start_image_display_name(path)
+	if not tern.fs.exists(path) then
+		return nil, "Image file not found: " .. name
+	end
+	local ok, bytes = pcall(tern.fs.read, path, start_page.START_IMAGE_MAX_BYTES + 1)
+	if not ok or type(bytes) ~= "string" then
+		return nil, "Could not read image " .. name .. " (regular file up to 10 MB required)."
+	end
+	if #bytes > start_page.START_IMAGE_MAX_BYTES then
+		return nil, "Image " .. name .. " is larger than 10 MB."
+	end
+	if #bytes == 0 then
+		return nil, "Image " .. name .. " is empty."
+	end
+	local mime = start_image_sniff(bytes)
+	if mime ~= expected_mime then
+		return nil, "File is not a valid PNG, JPEG, GIF or WebP image: " .. name
+	end
+	return { path = path, name = name, mime = mime, size = #bytes }, nil
+end
+
+function start_page.start_image_remove(state: State, id: any): boolean
+	if type(id) ~= "string" or id == "" then
+		return false
+	end
+	local images = start_page.start_images(state)
+	for i, image in images do
+		if type(image) == "table" and image.id == id then
+			table.remove(images, i)
+			state.startError = nil
+			return true
+		end
+	end
+	return false
+end
+
+-- Returns true when the paste was consumed as an image attachment or an
+-- explanation; false lets ordinary prompt text paste through unchanged.
+function start_page.start_paste_image(state: State, raw: any): boolean
+	local text = if type(raw) == "string" then raw else ""
+	if text == "" then
+		state.startError = "Clipboard images can't be read by Tern plugin panes. Save the image to a file and paste its path in New worktree mode, or attach it after starting."
+		return true
+	end
+	local candidates = start_image_candidates(text)
+	if not candidates then
+		return false
+	end
+	if (state.startMode or "worktree") ~= "worktree" then
+		state.startError = "Images can only be attached in New worktree mode."
+		return true
+	end
+	local entries: { any } = {}
+	for _, candidate in candidates do
+		local entry, err = start_page.validate_start_image(candidate)
+		if not entry then
+			state.startError = err
+			return true
+		end
+		table.insert(entries, entry)
+	end
+	local images = start_page.start_images(state)
+	local fresh: { any } = {}
+	local seen: { [string]: boolean } = {}
+	for _, entry in entries do
+		if not seen[entry.path] then
+			seen[entry.path] = true
+			local duplicate = false
+			for _, existing in images do
+				if existing.path == entry.path then
+					duplicate = true
+					break
+				end
+			end
+			if not duplicate then
+				table.insert(fresh, entry)
+			end
+		end
+	end
+	if #images + #fresh > start_page.START_IMAGE_MAX then
+		state.startError = "You can attach up to " .. tostring(start_page.START_IMAGE_MAX) .. " images."
+		return true
+	end
+	for _, entry in fresh do
+		state.startImageSeq = (tonumber(state.startImageSeq) or 0) + 1
+		entry.id = "i" .. tostring(state.startImageSeq)
+		table.insert(images, entry)
+	end
+	state.startError = nil
+	return true
+end
+
 function start_page.start_clone_entries(state: State): { { repo: string, path: string } }
 	local out: { { repo: string, path: string } } = {}
 	if type(state.startCloneList) == "table" then
@@ -2560,6 +2824,13 @@ local function start_submit(state: State)
 	local cx = state.cx
 	local mode = state.startMode or "worktree"
 	local prompt = util.trim(state.startPrompt or "")
+	local attached = {}
+	for _, image in start_page.start_images(state) do
+		table.insert(attached, image)
+	end
+	state.startImages = {}
+	state.startImageSeq = 0
+	state.startError = nil
 	state.startPrompt = ""
 	state.startPromptCursor = 0
 	state.startCompKind = nil
@@ -2592,7 +2863,17 @@ local function start_submit(state: State)
 	start_page.record_recent_repo(state, state.startRepo)
 	open_new_worktree(state, state.startRepo)
 	state.nwNote = util.summarize_line(prompt, 120)
-	state.nwSeedPrompt = if prompt ~= "" then prompt else nil
+	local seed = prompt
+	if #attached > 0 then
+		local rows = { "Attached image files:" }
+		for _, image in attached do
+			table.insert(rows, "- " .. image.path)
+		end
+		local block = table.concat(rows, "\n")
+		seed = if seed ~= "" then seed .. "\n\n" .. block else block
+		seed = util.truncate_utf8(seed, 16384)
+	end
+	state.nwSeedPrompt = if seed ~= "" then seed else nil
 	cx:render()
 end
 
@@ -4832,6 +5113,10 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 			local next_text, next_cursor = util.utf16_splice(cur, cursor, cursor, clean)
 			prompt_changed(next_text, next_cursor)
 		end
+		if key.name == "paste" and start_page.start_paste_image(state, key.text) then
+			cx:render()
+			return true
+		end
 		if key.name == "enter" then
 			if key.shift then
 				insert_text("\n")
@@ -5360,6 +5645,10 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if value == "pr" or value == "worktree" or value == "repo" then
 			state.startMode = value
 			state.startError = nil
+			if value ~= "worktree" then
+				state.startImages = {}
+				state.startImageSeq = 0
+			end
 			state.startRepoOpen = false
 			state.startRepoQuery = ""
 			state.startRepoActive = nil
@@ -5730,6 +6019,20 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 	if state.mode == "diff" then
 		diff_handle_event(state, ev, cx)
 		return
+	end
+	if ev.ev == "action" and ev.act == "remove" and state.mode == "start" and type(ev.id) == "string" then
+		local prefix = "main.startpage.startcomposer.startimages."
+		if string.sub(ev.id, 1, #prefix) == prefix then
+			local id = string.sub(ev.id, #prefix + 1)
+			if start_page.start_image_remove(state, id) then
+				state.focus = "startPrompt"
+				if FIELD_IDS.startPrompt then
+					cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+				end
+				cx:render()
+			end
+			return
+		end
 	end
 	if ev.ev == "toggle" and type(ev.open) == "boolean" and ev.open == true and state.focus then
 		state.focus = nil
@@ -6213,6 +6516,8 @@ local def: BlockDef<State> = {
 		state.startMode = "worktree"
 		state.startPrompt = ""
 		state.startPromptCursor = 0
+		state.startImages = {}
+		state.startImageSeq = 0
 		state.startError = nil
 		state.startRepo = ""
 		state.startRepoChosen = false

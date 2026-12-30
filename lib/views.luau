@@ -2379,18 +2379,47 @@ function views.start(state: any, _cx: BlockCx): BlockView
 			placeholder = placeholder,
 			maxLines = 8,
 		}),
-		ui.node("row", {
-			key = "startcomposerbar",
-			role = "start-composer-bar",
-			gap = "sm",
-			align = "center",
-			justify = "between",
-			wrap = true,
-		}, {
-			ui.node("row", { key = "startcomposerleft", gap = "xs", align = "center", wrap = true }, bar_left_children),
-			ui.node("row", { key = "startcomposerright", gap = "xs", align = "center" }, bar_right_children),
-		}),
 	}
+	local start_images = if mode == "worktree" and type(state.startImages) == "table" then state.startImages else {}
+	if #start_images > 0 then
+		local pills: { Node } = {}
+		for i, image in start_images do
+			local raw_name = if type(image) == "table" and type(image.name) == "string" and image.name ~= ""
+				then image.name
+				else util.basename(type(image) == "table" and tostring(image.path or "") or "")
+			local name = worktree.safe_text(raw_name, 80)
+			if name == "" then
+				name = "image"
+			end
+			table.insert(pills, ui.node("attachment", {
+				key = if type(image) == "table" and type(image.id) == "string" and image.id ~= "" then image.id else "img" .. tostring(i),
+				variant = "pill",
+				name = name,
+				mime = if type(image) == "table" and type(image.mime) == "string" then image.mime else nil,
+				size = if type(image) == "table" and type(image.size) == "number" then image.size else nil,
+				removable = true,
+				role = "start-image",
+			}))
+		end
+		table.insert(composer_children, ui.node("row", {
+			key = "startimages",
+			role = "start-images",
+			gap = "xs",
+			align = "center",
+			wrap = true,
+		}, pills))
+	end
+	table.insert(composer_children, ui.node("row", {
+		key = "startcomposerbar",
+		role = "start-composer-bar",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+		wrap = true,
+	}, {
+		ui.node("row", { key = "startcomposerleft", gap = "xs", align = "center", wrap = true }, bar_left_children),
+		ui.node("row", { key = "startcomposerright", gap = "xs", align = "center" }, bar_right_children),
+	}))
 	if type(state.startError) == "string" and state.startError ~= "" then
 		table.insert(composer_children, with_key(ui.text({
 			ui.span(worktree.safe_text(state.startError, 300), "error"),

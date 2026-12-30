@@ -260,6 +260,9 @@ local function make_env()
 				return (env.fs_lists and env.fs_lists[path]) or {}
 			end,
 			read = function(path: string, _max: number?)
+				if env.fs_read_errors and path and env.fs_read_errors[path] then
+					error(env.fs_read_errors[path])
+				end
 				return (env.fs_reads and env.fs_reads[path]) or ""
 			end,
 			mkdir = function(path: string)
@@ -2284,6 +2287,181 @@ test("start_skill_completion_sanitizes", function()
 	eq("skill cursor after trigger", state.startPromptCursor, 1)
 	host_def.event(state, { ev = "action", act = "start.files" }, env.cx)
 	eq("files action switches completion kind", state.startCompKind, "file")
+end)
+
+test("start_image_path_paste_attach_remove_and_forward", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.process_handler = empty_process(env)
+	local png = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "rest"
+	local jpg = string.char(255, 216, 255) .. "rest"
+	local webp = "RIFF1234WEBPrest"
+	local gif = "GIF89arest"
+	local first = "/tmp/shot one.png"
+	local second = "/tmp/two.jpg"
+	local third = "/tmp/three.webp"
+	local fourth = "/tmp/four.gif"
+	env.fs_exists = { [first] = true, [second] = true, [third] = true, [fourth] = true }
+	env.fs_reads = { [first] = png, [second] = jpg, [third] = webp, [fourth] = gif }
+	local state = new_start_host(env)
+
+	-- Tern's file paste hands live surfaces absolute, backslash-escaped paths.
+	host_def.key(state, { name = "paste", text = "/tmp/shot\\ one.png" }, env.cx)
+	eq("pasted image attached", #state.startImages, 1)
+	eq("pasted image canonical path", state.startImages[1].path, first)
+	eq("pasted image name", state.startImages[1].name, "shot one.png")
+	eq("pasted image mime", state.startImages[1].mime, "image/png")
+	eq("pasted image size", state.startImages[1].size, #png)
+	eq("image paste leaves prompt empty", state.startPrompt, "")
+	eq("image paste clears error", state.startError, nil)
+
+	local view = views.start(state, env.cx)
+	local tray = find_node(view.main, "startimages")
+	check("attachment tray rendered", tray ~= nil)
+	local pill = find_node(view.main, "i1")
+	check("attachment pill rendered", pill ~= nil and pill.kind == "attachment")
+	if pill then
+		eq("attachment pill variant", pill.p.variant, "pill")
+		eq("attachment pill name", pill.p.name, "shot one.png")
+		eq("attachment pill removable", pill.p.removable, true)
+	end
+
+	host_def.key(state, { name = "paste", text = second .. "\n" .. third }, env.cx)
+	eq("multiple pasted images attached", #state.startImages, 3)
+	eq("second image path", state.startImages[2].path, second)
+	eq("third image path", state.startImages[3].path, third)
+	host_def.key(state, { name = "paste", text = second }, env.cx)
+	eq("duplicate image ignored", #state.startImages, 3)
+
+	local second_id = state.startImages[2].id
+	host_def.event(state, { ev = "action", id = "main.startpage.startcomposer.startimages." .. second_id, act = "remove" }, env.cx)
+	eq("removed image count", #state.startImages, 2)
+	eq("first image kept after remove", state.startImages[1].path, first)
+	eq("third image keeps its stable id", state.startImages[2].id, "i3")
+	eq("third image shifted after remove", state.startImages[2].path, third)
+	eq("remove restores prompt focus", state.focus, "startPrompt")
+	local focus_ops = env.frames[#env.frames]
+	check("remove focuses start prompt", focus_ops ~= nil and focus_ops[1][1] == "focus" and focus_ops[1][2] == "main.startpage.startcomposer.startPrompt")
+	local view2 = views.start(state, env.cx)
+	local kept = find_node(view2.main, "i3")
+	check("remaining pill keeps its id and name", kept ~= nil and kept.p.name == "three.webp")
+	check("removed pill gone", find_node(view2.main, second_id) == nil)
+
+	host_def.key(state, { name = "paste", text = "fix the login form" }, env.cx)
+	eq("text paste with images keeps prompt", state.startPrompt, "fix the login form")
+	host_def.key(state, { name = "paste", text = fourth }, env.cx)
+	eq("image added beside prompt", #state.startImages, 3)
+	eq("prompt unchanged by image", state.startPrompt, "fix the login form")
+
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("image start opens new worktree", state.mode, "newWorktree")
+	eq("worktree note stays prompt summary", state.nwNote, "fix the login form")
+	eq("worktree seed includes prompt and images", state.nwSeedPrompt, "fix the login form\n\nAttached image files:\n- /tmp/shot one.png\n- /tmp/three.webp\n- /tmp/four.gif")
+	eq("submit clears images", #state.startImages, 0)
+
+	local only_state = new_start_host(env)
+	host_def.key(only_state, { name = "paste", text = "/tmp/shot\\ one.png" }, env.cx)
+	host_def.key(only_state, { name = "enter" }, env.cx)
+	eq("image-only start opens new worktree", only_state.mode, "newWorktree")
+	eq("image-only note empty", only_state.nwNote, "")
+	eq("image-only seed has image list", only_state.nwSeedPrompt, "Attached image files:\n- /tmp/shot one.png")
+end)
+
+test("start_image_paste_validation_modes_and_empty_clipboard", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.process_handler = empty_process(env)
+	local png = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "rest"
+	local jpg = string.char(255, 216, 255) .. "rest"
+	local valid = "/tmp/valid.png"
+	env.fs_exists = {
+		[valid] = true,
+		["/tmp/fake.png"] = true,
+		["/tmp/mismatch.jpg"] = true,
+		["/tmp/link.png"] = true,
+		["/tmp/big.png"] = true,
+	}
+	env.fs_reads = {
+		[valid] = png,
+		["/tmp/fake.png"] = "not an image",
+		["/tmp/mismatch.jpg"] = png,
+	}
+	env.fs_read_errors = {
+		["/tmp/link.png"] = "read: not a regular file",
+		["/tmp/big.png"] = "read: over bound",
+	}
+	local state = new_start_host(env)
+
+	host_def.key(state, { name = "paste", text = "" }, env.cx)
+	check("empty paste explains clipboard image limit", type(state.startError) == "string" and string.find(state.startError, "Tern plugin panes", 1, true) ~= nil, tostring(state.startError))
+	eq("empty paste does not insert space", state.startPrompt, "")
+	eq("empty paste attaches nothing", #state.startImages, 0)
+	local view = views.start(state, env.cx)
+	check("empty paste error visible", tree_has_text(view.main, "Clipboard images can't be read"))
+
+	host_def.key(state, { name = "paste", text = "line one\nline two" }, env.cx)
+	eq("multiline text paste preserved", state.startPrompt, "line one\nline two")
+	eq("text paste clears error", state.startError, nil)
+	state.startPrompt = ""
+	state.startPromptCursor = 0
+
+	host_def.key(state, { name = "paste", text = "/tmp/notes.txt" }, env.cx)
+	eq("non-image path stays prompt text", state.startPrompt, "/tmp/notes.txt")
+	state.startPrompt = ""
+	state.startPromptCursor = 0
+
+	local failures = {
+		{ "shot.png", "absolute" },
+		{ "/tmp/../etc/passwd.png", ".." },
+		{ "/tmp/missing.png", "not found" },
+		{ "/tmp/fake.png", "not a valid" },
+		{ "/tmp/mismatch.jpg", "not a valid" },
+		{ "/tmp/link.png", "10 MB" },
+		{ "/tmp/big.png", "10 MB" },
+		{ "/tmp/bad\1.png", "control" },
+	}
+	for _, case in failures do
+		host_def.key(state, { name = "paste", text = case[1] }, env.cx)
+		check("image rejected: " .. case[1], type(state.startError) == "string" and string.find(state.startError, case[2], 1, true) ~= nil, tostring(state.startError))
+		eq("rejected image count: " .. case[1], #state.startImages, 0)
+		eq("rejected image leaves prompt: " .. case[1], state.startPrompt, "")
+	end
+
+	host_def.key(state, { name = "paste", text = valid }, env.cx)
+	eq("valid image attached before mode switch", #state.startImages, 1)
+	host_def.event(state, { ev = "action", act = "start.mode", value = "pr" }, env.cx)
+	eq("mode switch clears images", #state.startImages, 0)
+	host_def.key(state, { name = "paste", text = valid }, env.cx)
+	eq("image rejected outside worktree mode", state.startError, "Images can only be attached in New worktree mode.")
+	eq("mode image paste attaches nothing", #state.startImages, 0)
+	eq("mode image paste leaves prompt", state.startPrompt, "")
+
+	host_def.event(state, { ev = "action", act = "start.mode", value = "worktree" }, env.cx)
+	host_def.key(state, { name = "paste", text = valid }, env.cx)
+	eq("valid image reattached in worktree mode", #state.startImages, 1)
+	local attached_id = state.startImages[1].id
+	host_def.event(state, { ev = "action", id = "main.startpage.startcomposer.startimages." .. attached_id, act = "remove" }, env.cx)
+	eq("last image removed", #state.startImages, 0)
+	local view2 = views.start(state, env.cx)
+	check("empty tray hidden after last remove", find_node(view2.main, "startimages") == nil)
+	host_def.event(state, { ev = "action", id = "main.startpage.startcomposer.startimages.i99", act = "remove" }, env.cx)
+	eq("stale remove is a no-op", #state.startImages, 0)
+
+	local many = {}
+	for i = 1, 8 do
+		local path = "/tmp/cap" .. tostring(i) .. ".png"
+		env.fs_exists[path] = true
+		env.fs_reads[path] = png
+		table.insert(many, path)
+	end
+	local ninth = "/tmp/cap9.png"
+	env.fs_exists[ninth] = true
+	env.fs_reads[ninth] = png
+	host_def.key(state, { name = "paste", text = table.concat(many, "\n") }, env.cx)
+	eq("eight images attach in one paste", #state.startImages, 8)
+	host_def.key(state, { name = "paste", text = ninth }, env.cx)
+	eq("ninth image rejected at cap", #state.startImages, 8)
+	check("cap error shown", type(state.startError) == "string" and string.find(state.startError, "up to 8 images", 1, true) ~= nil, tostring(state.startError))
 end)
 
 test("start_recent_ranking_live_panes_and_start_tab_skip", function()
