@@ -23,6 +23,11 @@ icon = "list"
 palette = false
 
 [[blocks]]
+id = "start"
+title = "Start page"
+icon = "sparkle"
+
+[[blocks]]
 id = "diff"
 title = "Diff"
 icon = "diff"

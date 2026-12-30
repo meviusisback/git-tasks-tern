@@ -2231,44 +2231,139 @@ end
 
 function views.start(state: any, _cx: BlockCx): BlockView
 	local repos = if type(state.repos) == "table" then state.repos else {}
-	local repo_children: { Node } = {}
-	if #repos == 0 then
-		table.insert(repo_children, with_key(ui.text({
-			ui.span("No repositories followed yet. Add repositories or pick from GitHub to see issues and PRs.", "muted"),
-		}), "start_norepos"))
-	else
-		local chips: { Node } = {}
-		for i, repo in repos do
-			table.insert(chips, ui.badge(worktree.safe_text(repo, 60), "muted"))
-		end
-		table.insert(repo_children, with_key(ui.node("row", {
-			gap = "xs",
-			align = "center",
-			wrap = true,
-		}, chips), "start_repo_chips"))
+	local mode = state.startMode or "worktree"
+	if mode ~= "pr" and mode ~= "worktree" and mode ~= "repo" then
+		mode = "worktree"
 	end
-	table.insert(repo_children, with_key(ui.node("row", { gap = "xs", align = "center", wrap = true }, {
-		button("Settings", "openSettings", { size = "sm", icon = "sliders" }),
-		button("New worktree", "newWorktree", { size = "sm", icon = "branch" }),
-		button("New repo", "newRepo", { size = "sm", icon = "folder" }),
-	}), "start_repo_actions"))
-
-	local main_children: { Node } = {
-		with_key(ui.text({ ui.span("What should we work on?", "strong") }), "start_title"),
-		with_key(ui.text({ ui.span("No active threads. Pick how to start a new one — Git Tasks creates the worktree and opens the agent.", "muted") }), "start_subtitle"),
-		section_card("start_actions", "Start a thread", "sparkle", {
-			with_key(ui.node("row", { gap = "sm", align = "center", wrap = true }, {
-				button("From a PR or issue", "start.list", { variant = "primary", size = "sm", icon = "list" }),
-				button("New worktree", "newWorktree", { size = "sm", icon = "branch" }),
-				button("New repo", "newRepo", { size = "sm", icon = "folder" }),
-			}), "start_choices"),
+	local function mode_chip(label: string, value: string, icon: string): Node
+		return button(label, "start.mode=" .. value, {
+			size = "sm",
+			icon = icon,
+			variant = if mode == value then "primary" else "default",
+			role = "start-chip",
+			basis = "content",
+			shrink = 0,
+		})
+	end
+	local placeholder = if mode == "pr"
+		then "Search pull requests and issues…"
+		elseif mode == "repo"
+		then "Folder name (optional), e.g. my-project"
+		else "Describe a task, / for skills, @ for files, # for issues"
+	local mode_note = if mode == "pr"
+		then "PRs & issues"
+		elseif mode == "repo"
+		then "New repo"
+		else "New worktree"
+	local hero = ui.node("col", {
+		key = "starthero",
+		role = "start-hero",
+		gap = "xs",
+		align = "center",
+	}, {
+		with_key(ui.node("text", {
+			role = "start-title",
+			spans = { ui.span("What should we work on?", "strong") },
+		}), "start_title"),
+		with_key(ui.node("text", {
+			role = "start-subtitle",
+			spans = { ui.span("Start a new thread from a PR or issue, a fresh worktree, or a new repository.", "muted") },
+		}), "start_subtitle"),
+	})
+	local chips = ui.node("row", {
+		key = "startchips",
+		role = "start-chips",
+		gap = "xs",
+		align = "center",
+		justify = "center",
+		wrap = true,
+	}, {
+		mode_chip("From a PR or issue", "pr", "list"),
+		mode_chip("New worktree", "worktree", "branch"),
+		mode_chip("New repo", "repo", "folder"),
+	})
+	local composer = ui.node("col", {
+		key = "startcomposer",
+		role = "start-composer",
+		gap = "sm",
+		align = "stretch",
+	}, {
+		ui.node("editor", {
+			key = "startPrompt",
+			role = "start-input",
+			text = state.startPrompt or "",
+			placeholder = placeholder,
+			maxLines = 4,
 		}),
-		section_card("start_repos", "Repositories", "folder", repo_children),
-	}
+		ui.node("row", {
+			key = "startcomposerbar",
+			role = "start-composer-bar",
+			gap = "sm",
+			align = "center",
+			justify = "between",
+			wrap = true,
+		}, {
+			ui.node("row", { key = "startcomposerleft", gap = "xs", align = "center" }, {
+				button(mode_note, "start.nextMode", {
+					size = "sm",
+					variant = "quiet",
+					icon = "plus",
+					role = "start-workspace",
+					title = "Change what to start",
+				}),
+				ui.text({ ui.span(
+					if mode == "pr" then "Searches your pull requests and issues"
+					elseif mode == "repo" then "Creates a new repository and worktree"
+					else "Creates a worktree and opens the agent",
+					"muted"
+				) }),
+			}),
+			button("Start", "start.go", {
+				size = "sm",
+				variant = "primary",
+				icon = "arrow-up",
+				role = "start-submit",
+				title = "Start",
+				basis = "content",
+				shrink = 0,
+			}),
+		}),
+	})
+	local footer = ui.node("row", {
+		key = "startfooter",
+		role = "start-footer",
+		gap = "sm",
+		align = "center",
+		justify = "between",
+		wrap = true,
+	}, {
+		button("New workspace", "start.nextMode", {
+			size = "sm",
+			variant = "quiet",
+			icon = "plus",
+			title = "Change what to start",
+		}),
+		ui.node("row", { key = "startfooterright", gap = "xs", align = "center" }, {
+			ui.text({ ui.span(
+				if #repos == 0 then "No repositories followed"
+				elseif #repos == 1 then "1 repository"
+				else tostring(#repos) .. " repositories",
+				"muted"
+			) }),
+			button("", "openSettings", { size = "sm", variant = "quiet", icon = "sliders", title = "Repositories and settings" }),
+		}),
+	})
 	return {
-		main = ui.col(main_children),
+		main = ui.col({
+			ui.node("col", {
+				key = "startpage",
+				role = "start-page",
+				gap = "md",
+				align = "stretch",
+			}, { hero, chips, composer, footer }),
+		}),
 		dock = ui.col({
-			ui.text({ ui.span("Pick how to start a new thread", "dim") }),
+			ui.text({ ui.span("Type a task, Tab/Enter start  Esc leave field", "dim") }),
 		}),
 	}
 end

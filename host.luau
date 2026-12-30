@@ -51,6 +51,7 @@ local FIELD_IDS: { [string]: string } = {
 	newWorktreeNote = "main.f_note.nwNote",
 	newRepoName = "main.f_nrName.nrName",
 	renameText = "main.renameText",
+	startPrompt = "main.startpage.startcomposer.startPrompt",
 }
 
 local ID_FIELDS: { [string]: string } = {}
@@ -340,6 +341,8 @@ local function update_field_after_change(state: State, field: string)
 		state.nrError = nil
 	elseif field == "renameText" then
 		state.renameError = nil
+	elseif field == "startPrompt" then
+		state.startError = nil
 	end
 end
 
@@ -368,6 +371,8 @@ local function get_field_text(state: State, field: string): string
 		return state.renameText or ""
 	elseif field == "newRepoName" then
 		return state.nrName or ""
+	elseif field == "startPrompt" then
+		return state.startPrompt or ""
 	end
 	return ""
 end
@@ -397,6 +402,8 @@ local function set_field_text(state: State, field: string, value: string)
 		state.renameText = value
 	elseif field == "newRepoName" then
 		state.nrName = value
+	elseif field == "startPrompt" then
+		state.startPrompt = value
 	end
 end
 
@@ -463,6 +470,8 @@ local function max_len_for(field: string): number
 		return 100
 	elseif field == "newWorktreeNote" or field == "renameText" then
 		return 120
+	elseif field == "startPrompt" then
+		return 2000
 	end
 	return 4096
 end
@@ -2276,6 +2285,43 @@ local function new_repo_back(state: State)
 	cx:render()
 end
 
+local function start_open_list(state: State)
+	local cx = state.cx
+	local prompt = util.trim(state.startPrompt or "")
+	state.query = prompt
+	state.selectedKey = nil
+	state.mode = "list"
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	sync_selection(state)
+	cx:render()
+	refresh_list(state, false, true)
+	arm_poll(state, POLL_MS)
+end
+
+local function start_submit(state: State)
+	local cx = state.cx
+	local mode = state.startMode or "worktree"
+	local prompt = util.trim(state.startPrompt or "")
+	state.startPrompt = ""
+	state.focus = nil
+	if mode == "pr" then
+		start_open_list(state)
+		return
+	end
+	if mode == "repo" then
+		open_new_repo(state)
+		if prompt ~= "" and util.new_repo_name_ok(prompt) then
+			state.nrName = prompt
+		end
+		cx:render()
+		return
+	end
+	open_new_worktree(state)
+	state.nwNote = prompt
+	cx:render()
+end
+
 local function new_repo_select_provider(state: State, provider_id: string)
 	if not providers.is_id(provider_id) then
 		return
@@ -3932,6 +3978,8 @@ local function action_field_next(state: State, dir: number): string?
 		order = { "newRepoName" }
 	elseif state.mode == "renameWorktree" then
 		order = { "renameText" }
+	elseif state.mode == "start" then
+		order = { "startPrompt" }
 	else
 		order = { "query" }
 	end
@@ -3976,9 +4024,12 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 		end
 		return false
 	end
-	local multiline = field == "comment" or field == "settingsRepos" or field == "settingsRoots"
+	local multiline = field == "comment" or field == "settingsRepos" or field == "settingsRoots" or field == "startPrompt"
 	if key.name == "enter" then
-		if multiline then
+		if field == "startPrompt" and not key.shift then
+			focus_field(state, cx, nil)
+			start_submit(state)
+		elseif multiline then
 			local cur = get_field_text(state, field)
 			if #cur < max_len_for(field) then
 				set_field_text(state, field, cur .. "\n")
@@ -4401,6 +4452,26 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		cx:render()
 		refresh_list(state, false, true)
 		arm_poll(state, POLL_MS)
+	elseif act == "start.go" then
+		start_submit(state)
+	elseif act == "start.nextMode" then
+		local modes = { "worktree", "pr", "repo" }
+		local cur = state.startMode or "worktree"
+		local next_mode = "worktree"
+		for i, m in modes do
+			if m == cur then
+				next_mode = modes[(i % #modes) + 1]
+				break
+			end
+		end
+		state.startMode = next_mode
+		cx:render()
+	elseif type(act) == "string" and string.sub(act, 1, 11) == "start.mode=" then
+		local mode = string.sub(act, 12)
+		if mode == "pr" or mode == "worktree" or mode == "repo" then
+			state.startMode = mode
+			cx:render()
+		end
 	elseif act == "newWorktree" then
 		open_new_worktree(state)
 	elseif act == "newWorktree.back" then
@@ -5142,6 +5213,9 @@ local def: BlockDef<State> = {
 		init_diff_fields(state)
 		running[cx.pane] = state
 		local allowed_repos = allowed_repo_set(state.repos)
+		state.startMode = "worktree"
+		state.startPrompt = ""
+		state.startError = nil
 		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
 		reconcile_settled()
 		if start_mode then
@@ -5241,6 +5315,22 @@ tern.on("reopen", function(ev: any): string?
 end)
 
 tern.block.define("tasks", def)
+
+-- Dedicated Start page block for the + button / new-tab default.
+local start_def: BlockDef<State> = {}
+for k, v in def do
+	start_def[k] = v
+end
+start_def.init = function(cx: BlockCx, args: { string }, saved: any): State
+	local with_start: { string } = { "start" }
+	if type(args) == "table" then
+		for _, a in args do
+			table.insert(with_start, tostring(a))
+		end
+	end
+	return def.init(cx, with_start, saved)
+end
+tern.block.define("start", start_def)
 
 -- Dedicated side-by-side diff block, opened by `Pop out` through the
 -- capability-checked `tern-git-tasks://diff?path=...` link.

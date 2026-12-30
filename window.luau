@@ -4028,7 +4028,7 @@ focus_after_settle = function(cx: any): ()
 		end
 	end
 	pcall(function()
-		cx.layout:new_tab({ block = "git-tasks.tasks", args = { "start" } })
+		cx.layout:new_tab({ block = "git-tasks.start" })
 	end)
 end
 
@@ -5040,6 +5040,18 @@ local function thread_event(ev: any, cx: any): ()
 			thread_open_settled(cx, index)
 		end
 	end
+end
+
+if type(tern.override) == "function" then
+	tern.override("new_tab", function(cx: any)
+		local ok, pane = pcall(function()
+			return cx.layout:new_tab({ block = "git-tasks.start" })
+		end)
+		if ok and type(pane) == "number" then
+			return true
+		end
+		return nil
+	end)
 end
 
 if panel_available() then
