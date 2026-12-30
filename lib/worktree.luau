@@ -145,6 +145,24 @@ function worktree.fallback_display(repo: any): string
 	return worktree.safe_text("New worktree (" .. worktree.repo_basename(repo) .. ")", 80)
 end
 
+-- True when displayName is only the generic "New worktree (repo)" fallback
+-- placeholder with no PR, commit or starting note behind it. A live pane
+-- title (the agent/session title) says more than that placeholder, so callers
+-- showing thread labels let the pane title win instead of pinning it.
+function worktree.is_placeholder_name(meta: any): boolean
+	if type(meta) ~= "table" then
+		return false
+	end
+	if meta.nameSource == "manual" or meta.nameSource == "pr" then
+		return false
+	end
+	local name = worktree.safe_text(meta.displayName, 80)
+	if name == "" then
+		return true
+	end
+	return name == worktree.fallback_display(meta.repo)
+end
+
 function worktree.initial_display_name(note: any, repo: any): string
 	local clean = worktree.clean_text(note, 80)
 	if clean ~= "" then

@@ -106,6 +106,19 @@ test("naming_fallback_generic", function()
 	eq(r.nameSource, "auto")
 end)
 
+test("placeholder_name_detects_generic_fallback", function()
+	local repo = "meviusisback/git-tasks-tern"
+	local function meta(displayName: string, nameSource: string?): any
+		return { displayName = displayName, nameSource = nameSource or "auto", repo = repo }
+	end
+	eq(worktree.is_placeholder_name(meta(worktree.fallback_display(repo))), true, "generic fallback")
+	eq(worktree.is_placeholder_name(meta("")), true, "empty name")
+	eq(worktree.is_placeholder_name(meta("Add split diff viewer")), false, "commit name")
+	eq(worktree.is_placeholder_name(meta(worktree.fallback_display(repo), "manual")), false, "manual override")
+	eq(worktree.is_placeholder_name(meta("#12 Fix split diff", "pr")), false, "pr name")
+	eq(worktree.is_placeholder_name(nil), false, "missing meta")
+end)
+
 test("manual_override_lock", function()
 	local r = worktree.compute_display_name({
 		meta = { displayName = "My custom name", nameSource = "manual" },

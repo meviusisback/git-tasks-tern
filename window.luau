@@ -344,6 +344,16 @@ local function lookup_worktree(cwd: any): (string?, any?)
 	return nil, nil
 end
 
+-- Metadata display name for live labels (tab title hook, sidebar rows):
+-- empty when the metadata only holds the generic "New worktree (repo)"
+-- placeholder, so the live pane title shows instead.
+local function live_meta_name(meta: any): string
+	if type(meta) ~= "table" or worktree.is_placeholder_name(meta) then
+		return ""
+	end
+	return worktree.safe_text(meta.displayName, 80)
+end
+
 local function sync_open_tabs(cx: WindowCx)
 	local ok, tabs = pcall(function()
 		return cx.session:tabs()
@@ -352,16 +362,27 @@ local function sync_open_tabs(cx: WindowCx)
 		for _, tab in tabs do
 			local _, meta = lookup_worktree(tab.cwd)
 			if meta then
-				local name = worktree.safe_text(meta.displayName, 80)
-				if name ~= "" then
-					local tab_name = if type(tab.name) == "string" then tab.name else ""
-					if tab_name ~= name then
-						local applied = pcall(function()
-							cx.layout:name_tab(tab.id, name)
+				local tab_name = if type(tab.name) == "string" then tab.name else ""
+				local name = live_meta_name(meta)
+				if name == "" then
+					-- Never pin the placeholder as a custom tab name: a custom
+					-- name outranks the live pane title (what the agent or
+					-- session itself shows). Clear one an earlier sync pinned.
+					local placeholder = worktree.safe_text(meta.displayName, 80)
+					if tab_name ~= "" and tab_name == placeholder then
+						local cleared = pcall(function()
+							cx.layout:name_tab(tab.id, nil)
 						end)
-						if applied then
-							auto_tab_names[tab.id] = name
+						if cleared then
+							auto_tab_names[tab.id] = nil
 						end
+					end
+				elseif tab_name ~= name then
+					local applied = pcall(function()
+						cx.layout:name_tab(tab.id, name)
+					end)
+					if applied then
+						auto_tab_names[tab.id] = name
 					end
 				end
 			end
@@ -405,10 +426,7 @@ load_meta_cache()
 
 tern.chrome.tab_title(function(tab: TabInfo): string?
 	local _, meta = lookup_worktree(tab.cwd)
-	if not meta then
-		return nil
-	end
-	local name = worktree.safe_text(meta.displayName, 80)
+	local name = live_meta_name(meta)
 	if name == "" then
 		return nil
 	end
@@ -3003,17 +3021,20 @@ local function build_thread_model(cx: any): any
 			local meta_name = if type(meta) == "table" and type(meta.displayName) == "string"
 				then worktree.safe_text(meta.displayName, 80)
 				else ""
-			-- Mirror Tern's tab-bar title resolution: custom tab name, then
-			-- the tab_title hook's metadata lookup, then the tab's
-			-- agent/terminal pane title (stable regardless of which pane is
-			-- focused; tab.title is the focused pane's and flips to e.g.
-			-- the Git Tasks block's own title). The broader project-match
-			-- metadata (adopted main checkouts) is only a fallback: its
-			-- auto-generated name must not override the displayed title.
+			-- A generic "New worktree (repo)" placeholder pinned earlier as
+			-- a tab name must not outrank the live agent pane title either.
+			if tab_name ~= "" and tab_name == meta_name and worktree.is_placeholder_name(meta) then
+				tab_name = ""
+			end
+			-- The sidebar row title is the tab's live pane title, exactly
+			-- what the pane header shows: the agent pane's title when there
+			-- is one, else the terminal pane's (stable regardless of which
+			-- pane is focused; tab.title is the focused pane's and flips to
+			-- e.g. the Git Tasks block's own title). Custom tab names and
+			-- worktree metadata (auto commit/dirty summaries, PR names) are
+			-- only fallbacks for panes with no title of their own.
 			local _, hook_meta = lookup_worktree(cwd)
-			local hook_name = if type(hook_meta) == "table" and type(hook_meta.displayName) == "string"
-				then worktree.safe_text(hook_meta.displayName, 80)
-				else ""
+			local hook_name = live_meta_name(hook_meta)
 			local agent_pane_title = ""
 			local terminal_pane_title = ""
 			if type(panes) == "table" then
@@ -3029,12 +3050,12 @@ local function build_thread_model(cx: any): any
 				end
 			end
 			local pane_title = if agent_pane_title ~= "" then agent_pane_title else terminal_pane_title
-			local title = tab_name
+			local title = pane_title
 			if title == "" then
-				title = hook_name
+				title = tab_name
 			end
 			if title == "" then
-				title = pane_title
+				title = hook_name
 			end
 			if title == "" then
 				title = meta_name
@@ -3380,6 +3401,9 @@ local function thread_unsettle(cx: any, index: number): ()
 		if type(meta) == "table" and meta.displayName ~= "" then meta.displayName else rec.displayName or "",
 		80
 	)
+	-- A placeholder name carries no identity (tabs are no longer pinned to
+	-- it), so such a thread matches its checkout by path alone.
+	local restored_placeholder = type(meta) == "table" and worktree.is_placeholder_name(meta)
 
 	local focused: number? = nil
 	local orphan_panes: { number } = {}
@@ -3392,11 +3416,11 @@ local function thread_unsettle(cx: any, index: number): ()
 	if ok_tabs and type(tabs) == "table" and ok_panes and type(panes) == "table" then
 		for _, tab in tabs do
 			local tab_matches = false
-			if type(tab) == "table" and type(tab.id) == "number" and restored ~= ""
+			if type(tab) == "table" and type(tab.id) == "number" and (restored ~= "" or restored_placeholder)
 				and thread_tab_cwd(tab, panes) == path then
 				local tab_name = if type(tab.name) == "string" then worktree.safe_text(tab.name, 80) else ""
 				local tab_title = if type(tab.title) == "string" then worktree.safe_text(tab.title, 80) else ""
-				tab_matches = tab_name == restored or (tab_name == "" and tab_title == restored)
+				tab_matches = restored_placeholder or tab_name == restored or (tab_name == "" and tab_title == restored)
 			end
 			if tab_matches then
 				local has_thread_pane = false
@@ -3500,7 +3524,8 @@ local function thread_unsettle(cx: any, index: number): ()
 				created_tab = tab_id
 			end
 		end
-		if created_tab and restored ~= "" and use_cx.layout ~= nil and type(use_cx.layout.name_tab) == "function" then
+		if created_tab and restored ~= "" and not restored_placeholder
+			and use_cx.layout ~= nil and type(use_cx.layout.name_tab) == "function" then
 			local named = pcall(function()
 				use_cx.layout:name_tab(created_tab, restored)
 			end)
