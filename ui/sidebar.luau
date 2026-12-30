@@ -12,8 +12,9 @@ local settled_info = {}
 
 -- Drag state: pointerdown on a thread/settled row starts a candidate;
 -- moving past DRAG_THRESHOLD px makes it a drag. Dropping a thread on the
--- Settled section settles it; dropping a settled row on Active unsettles
--- it. Plain presses are untouched (candidate discarded on pointerup).
+-- Settled section settles it, dropping a thread on a repository group
+-- moves it there, and dropping a settled row on Active unsettles it.
+-- Plain presses are untouched (candidate discarded on pointerup).
 local DRAG_THRESHOLD = 6
 local drag = nil
 local drag_suppress_key = nil
@@ -68,6 +69,41 @@ local function settled_top_css(model)
 	return h + DROP_ROOT_GAP + DROP_SETTLED_EXTRA
 end
 
+-- Index of the Active-list row under a CSS-px y inside the zoomed region.
+-- Mirrors the flex column layout: section head, gap, then slots separated
+-- by DROP_ITEMS_GAP. Only rows actually present in the model are counted.
+local function active_item_index_at(y_css)
+	local items = if type(last_model) == "table" and type(last_model.items) == "table" then last_model.items else {}
+	local n = math.min(#items, MAX_ITEMS)
+	local top = DROP_HEAD_H + DROP_SECTION_GAP
+	for i = 1, n do
+		local item = items[i]
+		local h = if type(item) == "table" and item.kind == "group" then DROP_H_GROUP else DROP_H_THREAD
+		if y_css >= top and y_css < top + h then
+			return i
+		end
+		top += h + DROP_ITEMS_GAP
+	end
+	return nil
+end
+
+-- Repository group row under y that can accept the dragged thread.
+local function group_target_at(drag_state, y)
+	if not drag_state or drag_state.kind ~= "thread" or drag_state.has_agent ~= true then
+		return nil
+	end
+	local index = active_item_index_at(y / region_zoom)
+	if not index then
+		return nil
+	end
+	local info = item_info[index]
+	if type(info) == "table" and info.kind == "group" and info.canDrop == true
+		and info.key ~= drag_state.group_key then
+		return "group:" .. tostring(index)
+	end
+	return nil
+end
+
 -- y is root-relative viewport px (from root-bound pointermove or the last
 -- recorded move). Makes the zone decision purely vertical-geometric.
 local function zone_for_y(y)
@@ -82,7 +118,7 @@ local function drop_zone(ev)
 	if x < 0 then
 		return nil
 	end
-	return zone_for_y(y)
+	return group_target_at(drag, y) or zone_for_y(y)
 end
 
 local function drag_highlight()
@@ -134,6 +170,10 @@ local function update(ui, model)
 				collapsed = collapsed,
 				busy = busy,
 				canMove = item.canMove == true,
+				key = if is_group then tostring(item.key or "") else nil,
+				canDrop = is_group and item.canDrop == true,
+				groupKey = if is_group then nil else tostring(item.groupKey or ""),
+				hasAgent = not is_group and agent_state ~= "",
 				tab = item.tab,
 				title = tostring(item.title or "Thread"),
 				meta = tostring(item.meta or ""),
@@ -149,11 +189,16 @@ local function update(ui, model)
 			if collapsed then
 				cls ..= " is-collapsed"
 			end
+			if drag and drag.active and drag.over == "group:" .. tostring(i) then
+				cls ..= " is-drop-target"
+			end
 			if drag and drag.active and drag.source_key == row then
 				cls ..= " is-drag-src"
 			end
 			if not is_group and not busy then
-				ui.attr(row, "title", "Drag to Settled to settle")
+				ui.attr(row, "title", if agent_state ~= ""
+					then "Drag to Settled to settle or onto a repository to move"
+					else "Drag to Settled to settle")
 			else
 				ui.unset(row, "title")
 			end
@@ -602,6 +647,8 @@ return {
 						tab = info.tab,
 						title = info.title,
 						meta = info.meta,
+						group_key = info.groupKey or "",
+						has_agent = info.hasAgent == true,
 						source_key = key,
 						pointer_id = pid,
 						x0 = tonumber(ev.clientX) or 0,
@@ -684,10 +731,23 @@ return {
 				-- pointerup is routed to the captured row/section, whose
 				-- ev.x/ev.y are relative to that node, not root. Use the
 				-- last root-bound pointermove position instead.
-				local zone = if finished.last_y ~= nil then zone_for_y(finished.last_y) else finished.over
-				if finished.kind == "thread" and zone == "settled" then
+				local target = if finished.last_y ~= nil
+					then (group_target_at(finished, finished.last_y) or zone_for_y(finished.last_y))
+					else finished.over
+				local group_index = if type(target) == "string" then string.match(target, "^group:(%d+)$") else nil
+				if finished.kind == "thread" and group_index then
+					local ginfo = item_info[tonumber(group_index)]
+					if type(ginfo) == "table" and ginfo.kind == "group" and ginfo.canDrop == true then
+						ui.send(
+							"panel",
+							"action",
+							"moveThreadTo:" .. tostring(finished.index) .. ":" .. tostring(finished.tab or "")
+								.. ":" .. tostring(ginfo.key)
+						)
+					end
+				elseif finished.kind == "thread" and target == "settled" then
 					ui.send("panel", "action", "settleThread:" .. tostring(finished.index) .. ":" .. tostring(finished.tab or ""))
-				elseif finished.kind == "settled" and zone == "active" then
+				elseif finished.kind == "settled" and target == "active" then
 					ui.send("panel", "action", "unsettle:" .. tostring(finished.index))
 				end
 			end

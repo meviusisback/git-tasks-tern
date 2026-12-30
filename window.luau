@@ -798,7 +798,12 @@ local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
 	return focused, nil
 end
 
-local function ensure_tab_has_tasks(cx: WindowCx, active: number, attempt: number?): ()
+local function ensure_tab_has_tasks(
+	cx: WindowCx,
+	active: number,
+	attempt: number?,
+	target_override: number?
+): ()
 	if dismissed_tabs[active] or tab_has_git_tasks(cx, active) then
 		return
 	end
@@ -810,7 +815,7 @@ local function ensure_tab_has_tasks(cx: WindowCx, active: number, attempt: numbe
 	end
 	for _, tab in tabs do
 		if type(tab) == "table" and tab.id == active then
-			local target = tonumber(tab.pane)
+			local target = target_override or tonumber(tab.pane)
 			if not target then
 				local ok_layout, layout = pcall(function()
 					return cx.session:layout(tab.id)
@@ -857,7 +862,7 @@ local function ensure_tab_has_tasks(cx: WindowCx, active: number, attempt: numbe
 				if unlaid and tries < 4 then
 					tern.timer(60, function(next_cx: WindowCx?)
 						if next_cx and not unloaded then
-							ensure_tab_has_tasks(next_cx, active, tries + 1)
+							ensure_tab_has_tasks(next_cx, active, tries + 1, target_override)
 						end
 					end)
 					return
@@ -3266,9 +3271,9 @@ local function thread_resolve_project(cwd: string): { repo: string, root: string
 	return nil
 end
 
-local function thread_match_project(cwd: string, entries_sorted: { any }): (string?, any?, string)
+local function thread_match_project(cwd: string, entries_sorted: { any }): (string?, any?, string, string)
 	if cwd == "" then
-		return nil, nil, ""
+		return nil, nil, "", ""
 	end
 	local path, meta = lookup_worktree(cwd)
 	if meta then
@@ -3276,7 +3281,10 @@ local function thread_match_project(cwd: string, entries_sorted: { any }): (stri
 		if key == "" then
 			key = "path:" .. tostring(path or cwd)
 		end
-		return path, meta, key
+		local repo_root = if type(meta.repoRoot) == "string" and worktree.meta_key_ok(meta.repoRoot)
+			then meta.repoRoot
+			else ""
+		return path, meta, key, repo_root
 	end
 	for _, entry in entries_sorted do
 		local repo_root = tostring(entry.meta.repoRoot or "")
@@ -3289,14 +3297,16 @@ local function thread_match_project(cwd: string, entries_sorted: { any }): (stri
 			-- (for example the main checkout): use the repo for grouping only,
 			-- never adopt a worktree's metadata (its settled state, PR or name
 			-- belong to that worktree's thread alone).
-			return nil, worktree.repo_group_meta(entry.meta), key
+			return nil, worktree.repo_group_meta(entry.meta), key,
+				if worktree.meta_key_ok(repo_root) then worktree.canonical_path(repo_root) else ""
 		end
 	end
 	local resolved = thread_resolve_project(cwd)
 	if resolved and resolved.repo ~= "" then
-		return nil, { repo = resolved.repo }, resolved.repo
+		local repo_root = if worktree.meta_key_ok(resolved.root) then resolved.root else ""
+		return nil, { repo = resolved.repo }, resolved.repo, repo_root
 	end
-	return nil, nil, ""
+	return nil, nil, "", ""
 end
 
 local function thread_group_label(key: string, meta: any): string
@@ -3445,7 +3455,7 @@ local function build_thread_model(cx: any): any
 	for _, tab in tabs do
 		if type(tab) == "table" and type(tab.id) == "number" then
 			local cwd = thread_tab_cwd(tab, panes)
-			local entry_path, meta, key = thread_match_project(cwd, entries_sorted)
+			local entry_path, meta, key, group_root = thread_match_project(cwd, entries_sorted)
 			local hidden_settled = type(meta) == "table" and meta.settledAt ~= nil
 			if not hidden_settled then
 			local agent_state = tostring(agent_states_by_tab[tab.id] or "")
@@ -3547,9 +3557,12 @@ local function build_thread_model(cx: any): any
 					label = thread_group_label(key, meta),
 					rows = {},
 					active = false,
+					repo_root = if key ~= "~none" then group_root else "",
 				}
 				groups[key] = group
 				table.insert(group_list, group)
+			elseif group.repo_root == "" and key ~= "~none" and group_root ~= "" then
+				group.repo_root = group_root
 			end
 			local is_active = tab.id == active_tab
 			if is_active then
@@ -3577,6 +3590,7 @@ local function build_thread_model(cx: any): any
 				path = settle_path,
 				cwd = cwd,
 				project = group.label,
+				groupKey = key,
 				branch = if tab.id == active_tab and branch_panel.state and type(branch_panel.state.branch) == "string"
 					then worktree.safe_text(branch_panel.state.branch, 200)
 					else "",
@@ -3631,10 +3645,13 @@ local function build_thread_model(cx: any): any
 	for _, group in group_list do
 		local collapsed = thread_panel.collapsedGroups[group.key] == true
 		if #items < THREAD_MAX_ITEMS then
+			local can_drop = group.key ~= "~none" and type(group.repo_root) == "string" and group.repo_root ~= ""
 			table.insert(items, {
 				kind = "group",
 				key = group.key,
 				title = group.label,
+				repoRoot = if can_drop then group.repo_root else "",
+				canDrop = can_drop,
 				tail = tostring(#group.rows),
 				active = group.active,
 				collapsed = collapsed,
@@ -3652,6 +3669,7 @@ local function build_thread_model(cx: any): any
 						path = row.path,
 						cwd = row.cwd,
 						project = row.project,
+						groupKey = row.groupKey,
 						branch = row.branch,
 						prNumber = row.prNumber,
 						prState = row.prState,
@@ -3878,6 +3896,7 @@ local function thread_unsettle(cx: any, index: number, on_opened: ((any, number,
 			end
 			if tab_matches then
 				local has_thread_pane = false
+				local tab_thread_pane: number? = nil
 				local tab_panes: { number } = {}
 				for _, pane in panes do
 					if type(pane) == "table" and pane.tab == tab.id then
@@ -3886,11 +3905,14 @@ local function thread_unsettle(cx: any, index: number, on_opened: ((any, number,
 						end
 						if pane.kind == "terminal" or pane.kind == "agent" then
 							has_thread_pane = true
+							if tab_thread_pane == nil then
+								tab_thread_pane = tonumber(pane.pane)
+							end
 						end
 					end
 				end
 				if has_thread_pane and not focused then
-					focused = tonumber(tab.pane) or tab_panes[1]
+					focused = tab_thread_pane or tonumber(tab.pane) or tab_panes[1]
 				elseif not has_thread_pane then
 					-- Older settlement left a Git Tasks-only tab behind; close it
 					-- instead of focusing it as if it were the thread.
@@ -4059,10 +4081,22 @@ local function thread_open_settled(cx: any, index: number): ()
 		thread_toast(cx, "warning", "Thread checkout is gone", "The PR was opened in a new tab")
 		return
 	end
-	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, _tab: number?)
+	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, tab_id: number?)
 		if pr_url ~= nil then
 			open_pr_pane(use_cx, opened_pane, pr_url)
 		end
+		-- Open the PR pane first, then pin Git Tasks beside the thread pane;
+		-- creating the split first let cx:open consume that split.
+		local id = tonumber(tab_id)
+		if id == nil then
+			return
+		end
+		dismissed_tabs[id] = nil
+		tern.timer(0, function(next_cx: any?)
+			if next_cx then
+				ensure_tab_has_tasks(next_cx, id, 0, opened_pane)
+			end
+		end)
 	end)
 end
 
@@ -4282,15 +4316,15 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 		thread_move_cleanup(tab_id, gen)
 		thread_toast(cx, "error", "Could not move thread", msg)
 	end
-	local function proceed(base: string?)
+	local function proceed(root: string, base: string?)
 		if not guard() then
 			return
 		end
-		local seed = table.concat({ repo_root, tostring(tab_id), cwd, title, tostring(tern.now()), tostring(gen) }, "|")
+		local seed = table.concat({ root, tostring(tab_id), cwd, title, tostring(tern.now()), tostring(gen) }, "|")
 		local short_id = string.sub(tostring(tern.sha256(seed)), 1, 8)
 		local preferred = worktree.provisional_branch(title, short_id)
 		local fallback = "wt/" .. short_id
-		worktree.choose_unique_branch(repo_root, preferred, fallback, guard, function(branch: string?, branch_err: string?)
+		worktree.choose_unique_branch(root, preferred, fallback, guard, function(branch: string?, branch_err: string?)
 			if not guard() then
 				return
 			end
@@ -4298,7 +4332,7 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 				finish_err(branch_err or "Could not pick a branch name")
 				return
 			end
-			git.create_isolated_worktree(repo_root, { short_id = short_id, branch = branch, base_ref = base, guard = guard }, function(new_path: string?, err: string?)
+			git.create_isolated_worktree(root, { short_id = short_id, branch = branch, base_ref = base, guard = guard }, function(new_path: string?, err: string?)
 				if not guard() then
 					return
 				end
@@ -4313,7 +4347,7 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 				end
 				local meta = worktree.new_meta({
 					repo = repo_label,
-					repoRoot = worktree.canonical_path(repo_root),
+					repoRoot = worktree.canonical_path(root),
 					displayName = title,
 					nameSource = "auto",
 					provisionalBranch = true,
@@ -4417,11 +4451,24 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 			end)
 		end)
 	end
-	git.detect_base_ref(repo_root, function(base: string?)
+	-- A group can come from a linked worktree checkout; resolve the owning
+	-- repository so `.worktrees/<id>` and metadata always point at the main
+	-- clone root.
+	git.common_root(repo_root, function(main_root: string?, root_err: string?)
 		if not guard() then
 			return
 		end
-		proceed(base)
+		local root = worktree.canonical_path(main_root or "")
+		if root == "" or not worktree.meta_key_ok(root) then
+			finish_err(root_err or "Invalid repository")
+			return
+		end
+		git.detect_base_ref(root, function(base: string?)
+			if not guard() then
+				return
+			end
+			proceed(root, base)
+		end)
 	end)
 end
 
@@ -4528,6 +4575,45 @@ local function thread_event(ev: any, cx: any): ()
 	local move_item = thread_action_item(value, "moveThread:")
 	if move_item then
 		thread_move_prompt(cx, move_item)
+		return
+	end
+	local drop_prefix = "moveThreadTo:"
+	if string.sub(value, 1, #drop_prefix) == drop_prefix then
+		local index_s, tab_s, target_key = string.match(string.sub(value, #drop_prefix + 1), "^(%d+):(%d*):(.+)$")
+		if not index_s or not target_key or target_key == "" then
+			return
+		end
+		local source_item = thread_resolve_item(index_s, tab_s)
+		if type(source_item) ~= "table" or source_item.kind ~= "thread" then
+			return
+		end
+		local target_item = nil
+		for _, candidate in thread_panel.items do
+			if type(candidate) == "table" and candidate.kind == "group"
+				and tostring(candidate.key or "") == target_key then
+				target_item = candidate
+				break
+			end
+		end
+		if type(target_item) ~= "table" or target_item.canDrop ~= true then
+			return
+		end
+		local target_root = tostring(target_item.repoRoot or "")
+		local source_key = tostring(source_item.groupKey or "")
+		if target_root == "" or target_key == "~none" or target_key == source_key then
+			return
+		end
+		if thread_agent_blocks(cx, source_item, "moving the thread") then
+			return
+		end
+		local tab_id = tonumber(source_item.tab)
+		if not tab_id then
+			return
+		end
+		local repo_label = if string.sub(target_key, 1, 5) == "path:"
+			then tostring(target_item.title or "")
+			else target_key
+		thread_move_do(cx, source_item, tab_id, { repo = repo_label, root = target_root })
 		return
 	end
 	local settle_item = thread_action_item(value, "settleThread:")
