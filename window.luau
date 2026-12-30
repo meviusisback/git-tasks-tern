@@ -2540,33 +2540,11 @@ local function settled_model_row(rec: any): any
 end
 
 local function thread_canonical_cwd(raw: any): string
-	if type(raw) ~= "string" or raw == "" or #raw > 4096 then
-		return ""
-	end
-	if string.find(raw, "[%z\1-\31\127]") or worktree.has_dotdot(raw) then
-		return ""
-	end
-	return worktree.canonical_path(raw)
+	return worktree.clean_cwd(raw)
 end
 
 local function thread_tab_cwd(tab: any, panes: { any }): string
-	local direct = thread_canonical_cwd(tab.cwd)
-	if direct ~= "" then
-		return direct
-	end
-	local fallback = ""
-	for _, pane in panes do
-		if type(pane) == "table" and pane.tab == tab.id and pane.pane ~= tab.pane then
-			local cwd = thread_canonical_cwd(pane.cwd)
-			if cwd ~= "" then
-				if pane.kind == "agent" or pane.kind == "terminal" then
-					return cwd
-				end
-				fallback = fallback ~= "" and fallback or cwd
-			end
-		end
-	end
-	return fallback
+	return worktree.thread_tab_cwd(tab, panes)
 end
 
 -- Resolves a project for tabs whose checkout has no worktree metadata (for

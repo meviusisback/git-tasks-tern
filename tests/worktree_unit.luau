@@ -1930,6 +1930,32 @@ test("provider_model_catalog_options_parsers_and_meta", function()
 	eq(created_flagless.agentModel, nil)
 end)
 
+test("thread_tab_cwd_ignores_focused_plugin_pane", function()
+	local panes = {
+		{ pane = 1, tab = 7, kind = "agent", cwd = "/home/alberto/repo/task-manager-tern" },
+		{ pane = 2, tab = 7, kind = "plugin", cwd = "/home/alberto/repo/git-tasks-tern" },
+	}
+	-- Focus on the agent pane: tab.cwd is the agent checkout.
+	eq(worktree.thread_tab_cwd({ id = 7, pane = 1, cwd = "/home/alberto/repo/task-manager-tern" }, panes),
+		"/home/alberto/repo/task-manager-tern")
+	-- Focus moves onto the Git Tasks plugin block: tab.cwd flips to the
+	-- plugin's own directory, but classification must not move with it.
+	eq(worktree.thread_tab_cwd({ id = 7, pane = 2, cwd = "/home/alberto/repo/git-tasks-tern" }, panes),
+		"/home/alberto/repo/task-manager-tern")
+	-- Agent pane beats a terminal pane regardless of focus.
+	eq(worktree.thread_tab_cwd({ id = 9, pane = 4, cwd = "/tmp/term" }, {
+		{ pane = 4, tab = 9, kind = "terminal", cwd = "/tmp/term" },
+		{ pane = 5, tab = 9, kind = "agent", cwd = "/tmp/agent" },
+	}), "/tmp/agent")
+	-- Plugin-only tab falls back to tab.cwd.
+	eq(worktree.thread_tab_cwd({ id = 8, pane = 3, cwd = "/tmp/plugin-dir" }, {
+		{ pane = 3, tab = 8, kind = "plugin", cwd = "/tmp/plugin-dir" },
+	}), "/tmp/plugin-dir")
+	-- No panes: tab cwd. Invalid/relative cwd rejected.
+	eq(worktree.thread_tab_cwd({ id = 10, pane = 6, cwd = "/tmp/only" }, {}), "/tmp/only")
+	eq(worktree.thread_tab_cwd({ id = 11, cwd = "../bad" }, {}), "")
+end)
+
 test("normalize_settled_record_sanitizes_and_validates", function()
 	local raw = {
 		path = "/tmp/root/.worktrees/w1",

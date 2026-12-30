@@ -49,6 +49,71 @@ function worktree.has_dotdot(path: any): boolean
 	return false
 end
 
+-- Validates and normalizes a pane/tab cwd for sidebar thread classification.
+function worktree.clean_cwd(raw: any): string
+	if type(raw) ~= "string" or raw == "" or #raw > 4096 then
+		return ""
+	end
+	if string.find(raw, "[%z\1-\31\127]") or worktree.has_dotdot(raw) then
+		return ""
+	end
+	return worktree.canonical_path(raw)
+end
+
+-- Focus-stable checkout for a sidebar thread tab. cx.session:tabs() describes
+-- each tab by its focused pane, so tab.cwd flips when focus moves onto another
+-- pane — including a plugin block (the Git Tasks block's cwd is the plugin's
+-- own directory). Prefer the tab's agent pane, then terminal pane, so focus
+-- changes cannot reclassify the thread into another project group; plugin and
+-- other block panes never vote. tab.cwd and any pane cwd are the last resort
+-- for tabs with no agent/terminal pane.
+function worktree.thread_tab_cwd(tab: any, panes: any): string
+	if type(tab) ~= "table" then
+		return ""
+	end
+	local best_cwd = ""
+	local best_rank = 0
+	local best_focused = false
+	local best_pane = math.huge
+	local any_cwd = ""
+	if type(panes) == "table" then
+		for _, pane in panes do
+			if type(pane) == "table" and pane.tab == tab.id then
+				local cwd = worktree.clean_cwd(pane.cwd)
+				if cwd ~= "" then
+					if any_cwd == "" then
+						any_cwd = cwd
+					end
+					local rank = if pane.kind == "agent" then 2 elseif pane.kind == "terminal" then 1 else 0
+					if rank > 0 then
+						local focused = pane.pane == tab.pane
+						local pane_id = tonumber(pane.pane) or math.huge
+						local better = rank > best_rank
+							or (rank == best_rank and (
+								(focused and not best_focused)
+								or (focused == best_focused and pane_id < best_pane)
+							))
+						if better then
+							best_cwd = cwd
+							best_rank = rank
+							best_focused = focused
+							best_pane = pane_id
+						end
+					end
+				end
+			end
+		end
+	end
+	if best_cwd ~= "" then
+		return best_cwd
+	end
+	local direct = worktree.clean_cwd(tab.cwd)
+	if direct ~= "" then
+		return direct
+	end
+	return any_cwd
+end
+
 function worktree.safe_text(text: any, max_len: number?): string
 	return util.safe_text(text, max_len)
 end
