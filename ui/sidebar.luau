@@ -198,7 +198,13 @@ local function update(ui, model)
 				cls ..= " is-drag-src"
 			end
 			if not is_group and not busy then
-				ui.attr(row, "title", "Drag to Settled to settle or onto a repository to move")
+				if has_agent then
+					ui.attr(row, "title", "Drag to Settled to settle or onto a repository to move")
+				elseif item.canMove == true then
+					ui.attr(row, "title", "Drag onto a repository to move")
+				else
+					ui.unset(row, "title")
+				end
 			else
 				ui.unset(row, "title")
 			end
