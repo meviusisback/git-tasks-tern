@@ -160,6 +160,7 @@ local function update(ui, model)
 			local active = item.active == true
 			local busy = item.busy == true
 			local collapsed = item.collapsed == true
+			local has_agent = not is_group and item.hasAgent == true
 			local agent_state = tostring(item.agentState or "")
 			if agent_state ~= "working" and agent_state ~= "waiting_input"
 				and agent_state ~= "idle" and agent_state ~= "exited" then
@@ -174,6 +175,7 @@ local function update(ui, model)
 				canDrop = is_group and item.canDrop == true,
 				groupKey = if is_group then nil else tostring(item.groupKey or ""),
 				isWorktree = not is_group and tostring(item.path or "") ~= "",
+				hasAgent = has_agent,
 				tab = item.tab,
 				title = tostring(item.title or "Thread"),
 				meta = tostring(item.meta or ""),
@@ -212,16 +214,20 @@ local function update(ui, model)
 				ui.unset(row, "aria-expanded")
 			end
 			local act_off = busy and not is_group
-			ui.classes(settle_btn, "ts-act ts-act-settle" .. (if is_group then " ts-hidden" else "") .. (if act_off then " is-disabled" else ""))
+			local settle_off = act_off or not has_agent
+			ui.classes(settle_btn, "ts-act ts-act-settle" .. (if has_agent then "" else " ts-hidden") .. (if settle_off then " is-disabled" else ""))
 			ui.classes(close_btn, "ts-act ts-act-close" .. (if is_group then " ts-hidden" else "") .. (if act_off then " is-disabled" else ""))
-			if act_off then
+			if settle_off then
 				ui.attr(settle_btn, "disabled", "disabled")
 				ui.attr(settle_btn, "aria-disabled", "true")
-				ui.attr(close_btn, "disabled", "disabled")
-				ui.attr(close_btn, "aria-disabled", "true")
 			else
 				ui.unset(settle_btn, "disabled")
 				ui.attr(settle_btn, "aria-disabled", "false")
+			end
+			if act_off then
+				ui.attr(close_btn, "disabled", "disabled")
+				ui.attr(close_btn, "aria-disabled", "true")
+			else
 				ui.unset(close_btn, "disabled")
 				ui.attr(close_btn, "aria-disabled", "false")
 			end
@@ -570,7 +576,7 @@ return {
 			local rows = {}
 			local tab_suffix = if info.tab ~= nil then ":" .. tostring(info.tab) else ""
 			if info.kind == "thread" then
-				if info.busy == true then
+				if info.busy == true and info.hasAgent == true then
 					table.insert(rows, {
 						id = "busy",
 						label = "Agent is working — wait to settle or close",
@@ -583,10 +589,12 @@ return {
 							label = "Move to repo…",
 						})
 					end
-					table.insert(rows, {
-						id = "settle:" .. tostring(index) .. tab_suffix,
-						label = "Settle thread",
-					})
+					if info.hasAgent == true then
+						table.insert(rows, {
+							id = "settle:" .. tostring(index) .. tab_suffix,
+							label = "Settle thread",
+						})
+					end
 					table.insert(rows, {
 						id = "close:" .. tostring(index) .. tab_suffix,
 						label = "Close tab",
@@ -744,7 +752,10 @@ return {
 						)
 					end
 				elseif finished.kind == "thread" and target == "settled" then
-					ui.send("panel", "action", "settleThread:" .. tostring(finished.index) .. ":" .. tostring(finished.tab or ""))
+					local info = item_info[finished.index]
+					if type(info) == "table" and info.hasAgent == true then
+						ui.send("panel", "action", "settleThread:" .. tostring(finished.index) .. ":" .. tostring(finished.tab or ""))
+					end
 				elseif finished.kind == "settled" and target == "active" then
 					ui.send("panel", "action", "unsettle:" .. tostring(finished.index))
 				end
@@ -775,7 +786,7 @@ return {
 		if settle_index then
 			local index = tonumber(settle_index)
 			local info = if index then item_info[index] else nil
-			if index and type(info) == "table" and info.kind == "thread" then
+			if index and type(info) == "table" and info.kind == "thread" and info.hasAgent == true then
 				ui.send("panel", "action", "settleThread:" .. tostring(index) .. ":" .. tostring(info.tab or ""))
 			end
 			return
