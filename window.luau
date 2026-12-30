@@ -78,9 +78,9 @@ local function tasks_share_for_cols(cols: any): number
 	return share
 end
 
-local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (any, WindowCx) -> ()): ()
+local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (any, number, WindowCx) -> ()): ()
 	if type(tern.process) ~= "table" or type(tern.process.run) ~= "function" then
-		cb({}, cx)
+		cb({}, 0, cx)
 		return
 	end
 	local ok = pcall(function()
@@ -94,6 +94,7 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 		end
 		tern.process.run({ exe, "inspect", "--window", window_key, "--json" }, { timeout_ms = 500 }, function(result: any, fresh_cx: WindowCx?)
 			local dims: { [number]: { cols: number, rows: number } } = {}
+			local tab_cols = 0
 			if type(result) == "table" and not result.timed_out and not result.spawn_error
 				and (tonumber(result.status) or 1) == 0 then
 				local decoded, data = pcall(tern.json.decode, tostring(result.stdout or ""))
@@ -117,21 +118,68 @@ local function read_block_dims(cx: WindowCx, ids: { [number]: boolean }, cb: (an
 						end
 					end
 					scan(data)
+					-- Widest laid-out tab in the window: Row splits add panes,
+					-- Col splits stack them. A freshly created tab can still
+					-- report its pane's default 80x24 size until the window
+					-- lays it out, while other tabs already carry the real
+					-- tab content width.
+					local function walk_tree(node: any, cols_by_id: { [any]: number }): number
+						if type(node) ~= "table" then
+							return 0
+						end
+						local leaf = tonumber(node.Leaf)
+						if leaf then
+							return cols_by_id[leaf] or 0
+						end
+						local split = node.Split
+						if type(split) == "table" then
+							local a = walk_tree(split.a, cols_by_id)
+							local b = walk_tree(split.b, cols_by_id)
+							if tostring(split.axis) == "Row" then
+								return a + b
+							end
+							return math.max(a, b)
+						end
+						return 0
+					end
+					if type(data.sessions) == "table" then
+						for _, session in data.sessions do
+							if type(session) == "table" and type(session.tabs) == "table" then
+								for _, tab in session.tabs do
+									if type(tab) == "table" and type(tab.blocks) == "table" and type(tab.splits) == "table" then
+										local cols_by_id: { [any]: number } = {}
+										for _, block in tab.blocks do
+											if type(block) == "table" and block.id ~= nil then
+												local c = tonumber(block.cols)
+												if c and c > 0 then
+													cols_by_id[block.id] = c
+												end
+											end
+										end
+										local width = walk_tree(tab.splits, cols_by_id)
+										if width > tab_cols then
+											tab_cols = width
+										end
+									end
+								end
+							end
+						end
+					end
 				end
 			end
 			if fresh_cx then
-				cb(dims, fresh_cx)
+				cb(dims, tab_cols, fresh_cx)
 			else
 				tern.timer(0, function(timer_cx: WindowCx?)
 					if timer_cx then
-						cb(dims, timer_cx)
+						cb(dims, tab_cols, timer_cx)
 					end
 				end)
 			end
 		end)
 	end)
 	if not ok then
-		cb({}, cx)
+		cb({}, 0, cx)
 	end
 end
 
@@ -602,7 +650,7 @@ local function open_tasks(cx: WindowCx)
 		return
 	end
 	if type(focused) == "number" then
-		read_block_dims(cx, { [focused] = true }, function(dims: any, live_cx: WindowCx)
+		read_block_dims(cx, { [focused] = true }, function(dims: any, _tab_cols: number, live_cx: WindowCx)
 			if unloaded then
 				return
 			end
@@ -705,7 +753,7 @@ local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
 	return focused, nil
 end
 
-local function ensure_tab_has_tasks(cx: WindowCx, active: number): ()
+local function ensure_tab_has_tasks(cx: WindowCx, active: number, attempt: number?): ()
 	if dismissed_tabs[active] or tab_has_git_tasks(cx, active) then
 		return
 	end
@@ -729,7 +777,8 @@ local function ensure_tab_has_tasks(cx: WindowCx, active: number): ()
 			if not target then
 				return
 			end
-			read_block_dims(cx, { [target] = true }, function(dims: any, live_cx: WindowCx)
+			local tries = attempt or 0
+			read_block_dims(cx, { [target] = true }, function(dims: any, tab_cols: number, live_cx: WindowCx)
 				if unloaded then
 					return
 				end
@@ -742,8 +791,37 @@ local function ensure_tab_has_tasks(cx: WindowCx, active: number): ()
 				if not pane_ok or type(pane) ~= "table" or pane.tab ~= active then
 					return
 				end
+				local single_pane = true
+				local ok_panes, panes = pcall(function()
+					return live_cx.session:panes()
+				end)
+				if ok_panes and type(panes) == "table" then
+					local count = 0
+					for _, p in panes do
+						if type(p) == "table" and p.tab == active then
+							count += 1
+						end
+					end
+					single_pane = count <= 1
+				end
 				local dim = dims[target]
-				local ratio = tasks_share_for_cols(if dim then dim.cols else nil)
+				-- A brand-new tab can report its pane's default 80x24 size
+				-- before the window lays the tab out; defer briefly so the
+				-- share comes from the real width instead of clamping to 0.85.
+				local unlaid = dim == nil or (single_pane and dim.cols <= 80 and (tab_cols <= 0 or tab_cols <= dim.cols))
+				if unlaid and tries < 4 then
+					tern.timer(60, function(next_cx: WindowCx?)
+						if next_cx and not unloaded then
+							ensure_tab_has_tasks(next_cx, active, tries + 1)
+						end
+					end)
+					return
+				end
+				local base_cols = if single_pane and tab_cols > 0
+					then tab_cols
+					elseif dim then dim.cols
+					else nil
+				local ratio = tasks_share_for_cols(base_cols)
 				create_tasks_split(live_cx, active, target, ratio, false)
 			end)
 			return
@@ -1662,12 +1740,22 @@ local function panel_agent_active(cx: any, path: string): string
 	end
 	local working = false
 	local waiting = false
+	-- Worktrees live under <main>/.worktrees/<id>, so a prefix check would
+	-- count an agent working in a linked worktree as working on the main
+	-- checkout too. Only agents whose own checkout is `path` count.
+	load_meta_cache()
+	local wt_paths: { [string]: boolean } = {}
+	for k in meta_cache do
+		if type(k) == "string" then
+			wt_paths[k] = true
+		end
+	end
 	for _, agent in agents do
 		if type(agent) == "table" then
 			local state = tostring(agent.state or "")
 			if state == "working" or state == "waiting_input" then
 				local cwd = panel_clean_cwd(agent.cwd)
-				if cwd and (cwd == path or string.sub(cwd, 1, #path + 1) == path .. "/") then
+				if cwd and worktree.cwd_in_checkout(cwd, path, wt_paths) then
 					if state == "working" then
 						working = true
 					else
@@ -1979,6 +2067,8 @@ local function panel_build_model(): any
 		tone = tostring(p.notice.tone or "muted"),
 		text = panel_text(p.notice.text, 240),
 	} else nil
+	local raw_repo = if type(ctx.repo) == "string" then ctx.repo else ""
+	local repo_url = if util.repo_ok(raw_repo) then "https://github.com/" .. raw_repo else ""
 
 	return {
 		active = true,
@@ -1988,7 +2078,8 @@ local function panel_build_model(): any
 		agentActive = agent_active,
 		agentWorking = agent_active == "working",
 		agentWaiting = agent_active == "waiting_input",
-		repo = panel_text(ctx.repo or "", 80),
+		repo = panel_text(raw_repo, 80),
+		repoUrl = repo_url,
 		branch = panel_text(if branch ~= "" then branch else "detached", 80),
 		detached = branch == "",
 		summary = summary,
@@ -2565,6 +2656,21 @@ local function panel_action(id: string, cx: any): ()
 	end
 	if id == "open-pr" then
 		panel_open_pr(cx)
+		return
+	end
+	if id == "open-repo" then
+		local ctx = branch_panel.context
+		local repo = if ctx and type(ctx.repo) == "string" then ctx.repo else ""
+		if util.repo_ok(repo) then
+			local target = util.external_url("https://github.com/" .. repo)
+			if target then
+				cx:open(target)
+			end
+		else
+			pcall(function()
+				cx:toast("error", "No GitHub repository to open.")
+			end)
+		end
 		return
 	end
 	if branch_panel.busy then

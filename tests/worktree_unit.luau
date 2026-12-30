@@ -1930,6 +1930,26 @@ test("provider_model_catalog_options_parsers_and_meta", function()
 	eq(created_flagless.agentModel, nil)
 end)
 
+test("cwd_in_checkout_excludes_nested_worktrees", function()
+	local wts = {
+		["/repo/git-tasks-tern/.worktrees/49a5a591"] = true,
+	}
+	-- Main checkout itself and its subdirectories.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern", "/repo/git-tasks-tern", wts), true)
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/src", "/repo/git-tasks-tern", wts), true)
+	-- Agent working in the linked worktree does not count for the main checkout.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/.worktrees/49a5a591", "/repo/git-tasks-tern", wts), false)
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/.worktrees/49a5a591/src", "/repo/git-tasks-tern", wts), false)
+	-- And counts for that worktree itself.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/.worktrees/49a5a591/src", "/repo/git-tasks-tern/.worktrees/49a5a591", wts), true)
+	-- A different worktree never counts for this one.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/.worktrees/other", "/repo/git-tasks-tern/.worktrees/49a5a591", wts), false)
+	-- Unregistered nested dir still behaves like a normal subdirectory.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern/docs", "/repo/git-tasks-tern", {}), true)
+	-- Sibling prefix is not inside.
+	eq(worktree.cwd_in_checkout("/repo/git-tasks-tern-2", "/repo/git-tasks-tern", wts), false)
+end)
+
 test("thread_tab_cwd_ignores_focused_plugin_pane", function()
 	local panes = {
 		{ pane = 1, tab = 7, kind = "agent", cwd = "/home/alberto/repo/task-manager-tern" },

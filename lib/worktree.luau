@@ -405,6 +405,39 @@ done
 	end
 end
 
+-- True when `cwd` belongs to the checkout at `path`. Registered worktrees
+-- nested inside another checkout (e.g. <main>/.worktrees/<id>) belong to
+-- that worktree, not to the enclosing main checkout, even though their path
+-- sits under the main root. `worktree_paths` is a set of registered worktree
+-- roots (canonical paths).
+function worktree.cwd_in_checkout(cwd: any, path: any, worktree_paths: { [string]: boolean }?): boolean
+	local c = worktree.canonical_path(cwd)
+	local p = worktree.canonical_path(path)
+	if c == "" or p == "" then
+		return false
+	end
+	if c == p then
+		return true
+	end
+	if string.sub(c, 1, #p + 1) ~= p .. "/" then
+		return false
+	end
+	if type(worktree_paths) == "table" then
+		local cur = c
+		while cur ~= "" and cur ~= "/" and cur ~= p and #cur > #p do
+			if worktree_paths[cur] then
+				return false
+			end
+			local parent = string.match(cur, "^(.*)/[^/]+$")
+			if not parent or parent == cur then
+				break
+			end
+			cur = if parent == "" then "/" else parent
+		end
+	end
+	return true
+end
+
 -- Compares only physical (already symlink-resolved) pane cwd paths against
 -- physical target paths; callers must use check_active_panes or
 -- resolve_physical_paths first.

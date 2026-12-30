@@ -55,12 +55,22 @@ local function update(ui, m)
 		return
 	end
 
-	ui.attr("head", "aria-expanded", if collapsed then "false" else "true")
+	ui.attr("chev", "aria-expanded", if collapsed then "false" else "true")
 	ui.text("chev", if collapsed then "▸" else "▾")
 
 	local repo = tostring(model.repo or "")
-	ui.text("repo", if repo ~= "" then repo else "git checkout")
+	local repo_label = if repo ~= "" then repo else "git checkout"
+	local repo_url = tostring(model.repoUrl or "")
+	ui.text("repo", repo_label)
 	ui.attr("repo", "title", repo)
+	hidden(ui, "repoLink", "bp-gh", repo_url == "")
+	if repo_url ~= "" then
+		ui.attr("repoLink", "title", "Open " .. repo_url .. " on GitHub")
+		ui.attr("repoLink", "aria-label", "Open " .. repo .. " on GitHub")
+	else
+		ui.attr("repoLink", "title", "")
+		ui.attr("repoLink", "aria-label", "")
+	end
 	local repo_initial = string.upper(string.sub(repo ~= "" and repo or "G", 1, 1))
 	if repo_initial == "" then
 		repo_initial = "G"
@@ -290,10 +300,8 @@ return {
 		ui.classes("root", "branch-panel")
 		ui.attr("root", "aria-label", "Branch status")
 
-		ui.el("head", "root", "button")
+		ui.el("head", "root", "div")
 		ui.classes("head", "bp-head")
-		ui.attr("head", "type", "button")
-		ui.attr("head", "aria-expanded", "true")
 		ui.bind("head", "click")
 		ui.el("repoIcon", "head", "span")
 		ui.classes("repoIcon", "bp-avatar")
@@ -301,14 +309,26 @@ return {
 		ui.classes("headText", "bp-head-text")
 		ui.el("repo", "headText", "span")
 		ui.classes("repo", "bp-repo")
+		ui.el("repoLink", "head", "button")
+		ui.classes("repoLink", "bp-gh")
+		ui.attr("repoLink", "type", "button")
+		ui.attr("repoLink", "title", "Open on GitHub")
+		ui.attr("repoLink", "aria-label", "Open repository on GitHub")
+		ui.text("repoLink", "GitHub ↗")
+		ui.bind("repoLink", "click")
 		ui.el("branchRow", "headText", "div")
 		ui.classes("branchRow", "bp-branch-row")
 		ui.el("branch", "branchRow", "span")
 		ui.classes("branch", "bp-branch")
 		ui.el("headMeta", "branchRow", "span")
 		ui.classes("headMeta", "bp-head-meta")
-		ui.el("chev", "head", "span")
+		ui.el("chev", "head", "button")
 		ui.classes("chev", "bp-chev")
+		ui.attr("chev", "type", "button")
+		ui.attr("chev", "aria-label", "Toggle branch panel")
+		ui.attr("chev", "title", "Toggle branch panel")
+		ui.attr("chev", "aria-expanded", "true")
+		ui.bind("chev", "click")
 
 		ui.el("body", "root", "div")
 		ui.classes("body", "bp-body")
@@ -457,8 +477,17 @@ return {
 			return
 		elseif ev.ev == "click" then
 			if ev.key == "head" then
+				local target = tostring(ev.target or "")
+				if target ~= "repoLink" and target ~= "chev" and model.active == true then
+					ui.send("panel", "action", "collapse")
+				end
+			elseif ev.key == "chev" then
 				if model.active == true then
 					ui.send("panel", "action", "collapse")
+				end
+			elseif ev.key == "repoLink" then
+				if tostring(model.repoUrl or "") ~= "" and model.active == true then
+					ui.send("panel", "action", "open-repo")
 				end
 			elseif ev.key == "primary" then
 				if model.busy == true then
