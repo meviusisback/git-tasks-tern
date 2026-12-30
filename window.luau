@@ -3801,7 +3801,7 @@ thread_close_tab = function(cx: any, item: any): ()
 	end
 end
 
-local function thread_unsettle(cx: any, index: number): ()
+local function thread_unsettle(cx: any, index: number, on_opened: ((any, number, number?) -> ())?): ()
 	if not cx then
 		return
 	end
@@ -3916,7 +3916,7 @@ local function thread_unsettle(cx: any, index: number): ()
 			end
 		end
 	end
-	local function finish_unsettled(use_cx: any): ()
+	local function finish_unsettled(use_cx: any, opened_pane: number?, opened_tab: number?): ()
 		close_orphans(use_cx)
 		if type(sync_after_open) == "function" then
 			pcall(sync_after_open, use_cx)
@@ -3932,6 +3932,9 @@ local function thread_unsettle(cx: any, index: number): ()
 				panel_refresh(cx2, { force_pr = false })
 			end
 		end)
+		if on_opened ~= nil and opened_pane ~= nil then
+			pcall(on_opened, use_cx, opened_pane, opened_tab)
+		end
 	end
 	local function open_unsettled_tab(use_cx: any, open_command: string?): ()
 		local created: number? = nil
@@ -3987,10 +3990,19 @@ local function thread_unsettle(cx: any, index: number): ()
 				auto_tab_names[created_tab] = restored
 			end
 		end
-		finish_unsettled(use_cx)
+		finish_unsettled(use_cx, created, created_tab)
 	end
 	if reopened then
-		finish_unsettled(cx)
+		local focused_tab: number? = nil
+		if focused and type(cx.session) == "table" and type(cx.session.tab_of) == "function" then
+			local ok_tab, tab_id = pcall(function()
+				return cx.session:tab_of(focused)
+			end)
+			if ok_tab and type(tab_id) == "number" then
+				focused_tab = tab_id
+			end
+		end
+		finish_unsettled(cx, focused, focused_tab)
 	else
 		local command = configured_agent_command(cx)
 		local resume_title = if type(meta) == "table" and type(meta.threadTitle) == "string" and meta.threadTitle ~= ""
@@ -4003,6 +4015,55 @@ local function thread_unsettle(cx: any, index: number): ()
 			open_unsettled_tab(use_cx, resumed_command)
 		end)
 	end
+end
+
+-- Open the PR in Tern's own GitHub/git pane, after the thread tab is the
+-- focused tab, so the pane lands inside the reopened thread's tab instead of
+-- the tab that was active before the click.
+local function open_pr_pane(cx: any, _owner_pane: number, url: any): ()
+	local target = util.external_url(url)
+	if not target or not cx or type(cx.open) ~= "function" then
+		return
+	end
+	pcall(function()
+		cx:open(target)
+	end)
+end
+
+local function thread_open_settled(cx: any, index: number): ()
+	if unloaded or not cx then
+		return
+	end
+	local rec = thread_panel.records[index]
+	if type(rec) ~= "table" then
+		return
+	end
+	local pr_url = util.external_url(rec.prUrl)
+	local path = tostring(rec.path or "")
+	local exists = false
+	if worktree.meta_key_ok(path) then
+		pcall(function()
+			exists = tern.fs.exists(path)
+		end)
+	end
+	if not exists then
+		if pr_url and type(cx.layout) == "table" and type(cx.layout.new_tab) == "function" then
+			local created = nil
+			local ok = pcall(function()
+				created = cx.layout:new_tab({})
+			end)
+			if ok and type(created) == "number" then
+				open_pr_pane(cx, created, pr_url)
+			end
+		end
+		thread_toast(cx, "warning", "Thread checkout is gone", "The PR was opened in a new tab")
+		return
+	end
+	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, _tab: number?)
+		if pr_url ~= nil then
+			open_pr_pane(use_cx, opened_pane, pr_url)
+		end
+	end)
 end
 
 local function thread_item_agent_state(cx: any, item: any): string
@@ -4533,13 +4594,11 @@ local function thread_event(ev: any, cx: any): ()
 		end
 		return
 	end
-	local prefix = "openPr:"
+	local prefix = "openSettled:"
 	if string.sub(value, 1, #prefix) == prefix then
 		local index = tonumber(string.sub(value, #prefix + 1))
-		local rec = if index and index >= 1 and index == math.floor(index) then thread_panel.records[index] else nil
-		local target = util.external_url(if type(rec) == "table" then rec.prUrl else nil)
-		if target and cx and type(cx.open) == "function" then
-			cx:open(target)
+		if index and index >= 1 and index == math.floor(index) then
+			thread_open_settled(cx, index)
 		end
 	end
 end

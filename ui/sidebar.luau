@@ -743,7 +743,7 @@ return {
 		if settled_index then
 			local index = tonumber(settled_index)
 			if index and index >= 1 and index <= MAX_SETTLED then
-				ui.send("panel", "action", "openPr:" .. tostring(index))
+				ui.send("panel", "action", "openSettled:" .. tostring(index))
 			end
 		end
 	end,
