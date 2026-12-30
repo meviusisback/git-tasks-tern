@@ -451,6 +451,128 @@ local function configured_agent_command(cx: WindowCx): string?
 	return if ok then clean_command(raw) else nil
 end
 
+-- Leading icons/symbols are dropped before comparing thread titles: OMP
+-- writes its title as "󰨇 BAR: …" while a renamed tab may hold "BAR: …".
+local function thread_title_key(raw: any): string
+	local s = tostring(raw or "")
+	local i = 1
+	while i <= #s do
+		local b = string.byte(s, i)
+		if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+			break
+		end
+		i += 1
+	end
+	return string.lower(string.sub(s, i)) .. ""
+end
+
+local function agent_command_base(command: string?): string
+	if not command then
+		return ""
+	end
+	local token = string.match(command, "^%s*(%S+)") or ""
+	return (string.match(token, "([^/]+)$") or token) .. ""
+end
+
+-- Finds the OMP session a settled thread was running so unsettle can
+-- reopen it with `--resume=<id>` instead of a fresh instance. OMP keeps one
+-- JSONL per session under ~/.omp/agent/sessions/<cwd slug>/, its first
+-- line a title record; only that line is read (awk nextfile). Calls back
+-- with the command to run (resumed when found, `command` otherwise) and a
+-- fresh cx for the callback.
+local function omp_resume_command(command: string?, path: string, title: string, cb: (string?, any, boolean?) -> ()): ()
+	local function plain()
+		cb(command, nil, true)
+	end
+	if not command or path == "" or title == "" then
+		plain()
+		return
+	end
+	local base = agent_command_base(command)
+	if base ~= "omp" and base ~= "omp-sandboxed" and string.sub(base, 1, 4) ~= "omp-" then
+		plain()
+		return
+	end
+	if type(tern.process) ~= "table" or type(tern.process.run) ~= "function" then
+		plain()
+		return
+	end
+	local home = if type(tern.getenv) == "function" then tern.getenv("HOME") or "" else ""
+	if home == "" then
+		plain()
+		return
+	end
+	local rel = path
+	if string.sub(path, 1, #home + 1) == home .. "/" then
+		rel = string.sub(path, #home + 2)
+	end
+	rel = string.gsub(rel, "^/+", "")
+	local slug = "-" .. string.gsub(rel, "[/\\]+", "-")
+	local dir = home .. "/.omp/agent/sessions/" .. slug
+	local ok_list, names = pcall(tern.fs.list, dir)
+	if not ok_list or type(names) ~= "table" then
+		plain()
+		return
+	end
+	local files: { string } = {}
+	for _, name in names do
+		if type(name) == "string" and string.sub(name, -6) == ".jsonl" then
+			table.insert(files, dir .. "/" .. name)
+		end
+	end
+	if #files == 0 then
+		plain()
+		return
+	end
+	local want = thread_title_key(title)
+	local awk_script = [=[
+FNR == 1 {
+  p = index($0, "\"type\":\"title\"")
+  q = index($0, "\"title\":\"")
+  if (p > 0 && q > 0) {
+    v = substr($0, q + 9)
+    e = index(v, "\"")
+    if (e > 0) {
+      v = substr(v, 1, e - 1)
+      while (length(v) > 0) {
+        c = substr(v, 1, 1)
+        if (c ~ /[A-Za-z0-9]/) break
+        v = substr(v, 2)
+      }
+      if (tolower(v) == tolower(t)) print FILENAME
+    }
+  }
+  nextfile
+}
+]=]
+	local argv = { "awk", "-v", "t=" .. want, awk_script }
+	for _, f in files do
+		table.insert(argv, f)
+	end
+	local ok_run = pcall(function()
+		tern.process.run(argv, { timeout_ms = 800 }, function(result: any, fresh_cx: any)
+			local best: string? = nil
+			if type(result) == "table" and not result.timed_out and not result.spawn_error
+				and (tonumber(result.status) or 1) == 0 then
+				for line in string.gmatch(tostring(result.stdout or ""), "[^\n]+") do
+					if best == nil or line > best then
+						best = line
+					end
+				end
+			end
+			local id = if best then string.match(best, "_([%w%-]+)%.jsonl$") else nil
+			if id and string.match(id, "^[%w%-]+$") then
+				cb(command .. " --resume=" .. id, fresh_cx)
+			else
+				cb(command, fresh_cx)
+			end
+		end)
+	end)
+	if not ok_run then
+		plain()
+	end
+end
+
 local function open_tasks(cx: WindowCx)
 	-- Prefer a Tasks block in the current tab; otherwise focus any Tasks block.
 	local focused = cx.session:focused()
@@ -3144,6 +3266,14 @@ local function thread_unsettle(cx: any, index: number): ()
 	worktree.remove_settled(path)
 	worktree.clear_cleanup_request(path)
 	load_meta_cache()
+	-- The restored thread identity: a settled record keeps the title the tab
+	-- had. Only a tab with this same title belongs to the settled thread;
+	-- other threads sharing the same checkout (e.g. two tabs opened in the
+	-- main repo) must not be mistaken for it.
+	local restored = worktree.safe_text(
+		if type(meta) == "table" and meta.displayName ~= "" then meta.displayName else rec.displayName or "",
+		80
+	)
 
 	local focused: number? = nil
 	local orphan_panes: { number } = {}
@@ -3155,7 +3285,14 @@ local function thread_unsettle(cx: any, index: number): ()
 	end)
 	if ok_tabs and type(tabs) == "table" and ok_panes and type(panes) == "table" then
 		for _, tab in tabs do
-			if type(tab) == "table" and type(tab.id) == "number" and thread_tab_cwd(tab, panes) == path then
+			local tab_matches = false
+			if type(tab) == "table" and type(tab.id) == "number" and restored ~= ""
+				and thread_tab_cwd(tab, panes) == path then
+				local tab_name = if type(tab.name) == "string" then worktree.safe_text(tab.name, 80) else ""
+				local tab_title = if type(tab.title) == "string" then worktree.safe_text(tab.title, 80) else ""
+				tab_matches = tab_name == restored or (tab_name == "" and tab_title == restored)
+			end
+			if tab_matches then
 				local has_thread_pane = false
 				local tab_panes: { number } = {}
 				for _, pane in panes do
@@ -3186,72 +3323,99 @@ local function thread_unsettle(cx: any, index: number): ()
 			cx.layout:focus(focused)
 		end)
 	end
-	if not reopened and cx.layout ~= nil and type(cx.layout.new_tab) == "function" then
+	local function close_orphans(use_cx: any): ()
+		if use_cx and use_cx.layout ~= nil and type(use_cx.layout.close) == "function" then
+			for _, id in orphan_panes do
+				pcall(function()
+					use_cx.layout:close(id)
+				end)
+			end
+		end
+	end
+	local function finish_unsettled(use_cx: any): ()
+		close_orphans(use_cx)
+		if type(sync_after_open) == "function" then
+			pcall(sync_after_open, use_cx)
+		end
+		thread_panel.model_sig = ""
+		thread_refresh(use_cx)
+		thread_toast(use_cx, "success", "Thread unsettled", path)
+		if type(panel_publish) == "function" then
+			panel_publish()
+		end
+		tern.timer(0, function(cx2: any)
+			if cx2 and not branch_panel.unloaded then
+				panel_refresh(cx2, { force_pr = false })
+			end
+		end)
+	end
+	local function open_unsettled_tab(use_cx: any, open_command: string?): ()
 		local created: number? = nil
 		local new_err: any = nil
-		local command = configured_agent_command(cx)
-		if command then
-			local ok_new, result, err = pcall(function()
-				return cx.layout:new_tab({ cwd = path, command = command })
-			end)
-			if ok_new and type(result) == "number" then
-				created = result
-			else
-				new_err = err or result
-			end
-		end
-		if not created then
-			local ok_shell, result, err = pcall(function()
-				return cx.layout:new_tab({ cwd = path })
-			end)
-			if ok_shell and type(result) == "number" then
-				created = result
-			else
-				new_err = new_err or err or result
-			end
-		end
-		reopened = created ~= nil
-		if reopened and type(created) == "number" then
-			local restored = worktree.safe_text(
-				if type(meta) == "table" and meta.displayName ~= "" then meta.displayName else rec.displayName or "",
-				80
-			)
-			if restored ~= "" and type(cx.layout.name_tab) == "function" then
-				local named = pcall(function()
-					cx.layout:name_tab(created, restored)
+		if use_cx.layout ~= nil and type(use_cx.layout.new_tab) == "function" then
+			if open_command then
+				local ok_new, result, err = pcall(function()
+					return use_cx.layout:new_tab({ cwd = path, command = open_command })
 				end)
-				if named then
-					auto_tab_names[created] = restored
+				if ok_new and type(result) == "number" then
+					created = result
+				else
+					new_err = err or result
+				end
+			end
+			if not created then
+				local ok_shell, result, err = pcall(function()
+					return use_cx.layout:new_tab({ cwd = path })
+				end)
+				if ok_shell and type(result) == "number" then
+					created = result
+				else
+					new_err = new_err or err or result
 				end
 			end
 		end
-		if not reopened then
-			thread_toast(cx, "error", "Could not reopen thread", tostring(new_err or "unknown error"))
+		if created == nil then
+			thread_toast(use_cx, "error", "Could not reopen thread", tostring(new_err or "unknown error"))
+			close_orphans(use_cx)
+			thread_panel.model_sig = ""
+			thread_refresh(use_cx)
+			if type(panel_publish) == "function" then
+				panel_publish()
+			end
+			return
 		end
-	end
-	if cx.layout ~= nil and type(cx.layout.close) == "function" then
-		for _, id in orphan_panes do
-			pcall(function()
-				cx.layout:close(id)
+		-- new_tab returns the new pane; name_tab takes the tab id.
+		local created_tab: number? = nil
+		if type(use_cx.session) == "table" and type(use_cx.session.tab_of) == "function" then
+			local ok_tab, tab_id = pcall(function()
+				return use_cx.session:tab_of(created)
 			end)
+			if ok_tab and type(tab_id) == "number" then
+				created_tab = tab_id
+			end
 		end
+		if created_tab and restored ~= "" and use_cx.layout ~= nil and type(use_cx.layout.name_tab) == "function" then
+			local named = pcall(function()
+				use_cx.layout:name_tab(created_tab, restored)
+			end)
+			if named then
+				auto_tab_names[created_tab] = restored
+			end
+		end
+		finish_unsettled(use_cx)
 	end
-	if reopened and type(sync_after_open) == "function" then
-		pcall(sync_after_open, cx)
-	end
-	thread_panel.model_sig = ""
-	thread_refresh(cx)
 	if reopened then
-		thread_toast(cx, "success", "Thread unsettled", path)
+		finish_unsettled(cx)
+	else
+		local command = configured_agent_command(cx)
+		omp_resume_command(command, path, restored, function(resumed_command: string?, fresh_cx: any, sync: boolean?)
+			local use_cx = if sync then cx else fresh_cx
+			if use_cx == nil then
+				return
+			end
+			open_unsettled_tab(use_cx, resumed_command)
+		end)
 	end
-	if type(panel_publish) == "function" then
-		panel_publish()
-	end
-	tern.timer(0, function(cx2: any)
-		if cx2 and not branch_panel.unloaded then
-			panel_refresh(cx2, { force_pr = false })
-		end
-	end)
 end
 
 local function thread_item_agent_state(cx: any, item: any): string
