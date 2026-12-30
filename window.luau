@@ -802,15 +802,22 @@ local function ensure_tab_has_tasks(
 	cx: WindowCx,
 	active: number,
 	attempt: number?,
-	target_override: number?
+	target_override: number?,
+	on_ready: ((WindowCx) -> ())?
 ): ()
 	if dismissed_tabs[active] or tab_has_git_tasks(cx, active) then
+		if on_ready then
+			on_ready(cx)
+		end
 		return
 	end
 	local ok, tabs = pcall(function()
 		return cx.session:tabs()
 	end)
 	if not ok or type(tabs) ~= "table" then
+		if on_ready then
+			on_ready(cx)
+		end
 		return
 	end
 	for _, tab in tabs do
@@ -825,6 +832,9 @@ local function ensure_tab_has_tasks(
 				end
 			end
 			if not target then
+				if on_ready then
+					on_ready(cx)
+				end
 				return
 			end
 			local tries = attempt or 0
@@ -833,12 +843,18 @@ local function ensure_tab_has_tasks(
 					return
 				end
 				if active_tab_id(live_cx) ~= active or dismissed_tabs[active] or tab_has_git_tasks(live_cx, active) then
+					if on_ready then
+						on_ready(live_cx)
+					end
 					return
 				end
 				local pane_ok, pane = pcall(function()
 					return live_cx.session:pane(target)
 				end)
 				if not pane_ok or type(pane) ~= "table" or pane.tab ~= active then
+					if on_ready then
+						on_ready(live_cx)
+					end
 					return
 				end
 				local single_pane = true
@@ -862,7 +878,7 @@ local function ensure_tab_has_tasks(
 				if unlaid and tries < 4 then
 					tern.timer(60, function(next_cx: WindowCx?)
 						if next_cx and not unloaded then
-							ensure_tab_has_tasks(next_cx, active, tries + 1, target_override)
+							ensure_tab_has_tasks(next_cx, active, tries + 1, target_override, on_ready)
 						end
 					end)
 					return
@@ -873,9 +889,15 @@ local function ensure_tab_has_tasks(
 					else nil
 				local ratio = tasks_share_for_cols(base_cols)
 				create_tasks_split(live_cx, active, target, ratio, false)
+				if on_ready then
+					on_ready(live_cx)
+				end
 			end)
 			return
 		end
+	end
+	if on_ready then
+		on_ready(cx)
 	end
 end
 
@@ -4042,13 +4064,50 @@ end
 -- Open the PR in Tern's own GitHub/git pane, after the thread tab is the
 -- focused tab, so the pane lands inside the reopened thread's tab instead of
 -- the tab that was active before the click.
-local function open_pr_pane(cx: any, _owner_pane: number, url: any): ()
+local function open_pr_pane(cx: any, owner_pane: number, url: any): ()
 	local target = util.external_url(url)
 	if not target or not cx or type(cx.open) ~= "function" then
 		return
 	end
+	local owner_tab: number? = nil
+	local before: { [number]: boolean } = {}
 	pcall(function()
+		local owner = cx.session:pane(owner_pane)
+		if type(owner) == "table" then
+			owner_tab = tonumber(owner.tab)
+		end
+		local panes = cx.session:panes()
+		if type(panes) == "table" then
+			for _, p in panes do
+				if type(p) == "table" and type(p.pane) == "number" then
+					before[p.pane] = true
+				end
+			end
+		end
+	end)
+	local ok = pcall(function()
 		cx:open(target)
+	end)
+	if not ok then
+		return
+	end
+	-- The GitHub/GitHub PR block opens beside the focused thread pane; move it
+	-- below the thread so the pinned Git Tasks column stays on the right.
+	pcall(function()
+		local new_pane: number? = nil
+		local panes = cx.session:panes()
+		if type(panes) == "table" then
+			for _, p in panes do
+				if type(p) == "table" and type(p.pane) == "number" and not before[p.pane] then
+					if owner_tab == nil or p.tab == owner_tab then
+						new_pane = p.pane
+					end
+				end
+			end
+		end
+		if new_pane ~= nil and cx.layout ~= nil and type(cx.layout.move) == "function" then
+			cx.layout:move(new_pane, owner_pane, "down", { focus = false })
+		end
 	end)
 end
 
@@ -4082,21 +4141,20 @@ local function thread_open_settled(cx: any, index: number): ()
 		return
 	end
 	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, tab_id: number?)
-		if pr_url ~= nil then
-			open_pr_pane(use_cx, opened_pane, pr_url)
+		local function open_pr(live_cx: any)
+			if pr_url ~= nil then
+				open_pr_pane(live_cx, opened_pane, pr_url)
+			end
 		end
-		-- Open the PR pane first, then pin Git Tasks beside the thread pane;
-		-- creating the split first let cx:open consume that split.
 		local id = tonumber(tab_id)
 		if id == nil then
+			open_pr(use_cx)
 			return
 		end
 		dismissed_tabs[id] = nil
-		tern.timer(0, function(next_cx: any?)
-			if next_cx then
-				ensure_tab_has_tasks(next_cx, id, 0, opened_pane)
-			end
-		end)
+		-- Pin Git Tasks beside the thread first; once it exists, open the PR
+		-- below the thread so both stay in the settled thread's tab.
+		ensure_tab_has_tasks(use_cx, id, 0, opened_pane, open_pr)
 	end)
 end
 
@@ -4281,11 +4339,8 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 		return
 	end
 	local agent = thread_tab_agent(cx, tab_id)
-	if type(agent) ~= "table" then
-		thread_toast(cx, "error", "No agent conversation in this thread")
-		return
-	end
-	if agent.state == "working" or agent.state == "waiting_input" or tab.busy == true then
+	if (type(agent) == "table" and (agent.state == "working" or agent.state == "waiting_input"))
+		or tab.busy == true then
 		thread_toast(cx, "warning", "Agent is working", "Wait for the agent to finish before moving the thread")
 		return
 	end
@@ -4306,11 +4361,17 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 	if title == "" or title == "Thread" then
 		title = worktree.initial_display_name("", repo_label)
 	end
-	local base_command = clean_command(if type(agent.command) == "string" then agent.command else nil)
+	local base_command = if type(agent) == "table"
+		then clean_command(if type(agent.command) == "string" then agent.command else nil)
+		else nil
 	if not base_command then
-		base_command = configured_agent_command(cx)
+		-- Moving a plain terminal thread opens a fresh OMP chat there;
+		-- fall back to Tern's default agent command when none is set.
+		base_command = configured_agent_command(cx) or "omp"
 	end
-	local session_file = if type(agent.omp_session_file) == "string" then agent.omp_session_file else nil
+	local session_file = if type(agent) == "table" and type(agent.omp_session_file) == "string"
+		then agent.omp_session_file
+		else nil
 	local old_pane = tonumber(tab.pane)
 	thread_move_gen += 1
 	local gen = thread_move_gen

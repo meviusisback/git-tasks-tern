@@ -89,7 +89,7 @@ end
 
 -- Repository group row under y that can accept the dragged thread.
 local function group_target_at(drag_state, y)
-	if not drag_state or drag_state.kind ~= "thread" or drag_state.has_agent ~= true then
+	if not drag_state or drag_state.kind ~= "thread" then
 		return nil
 	end
 	local index = active_item_index_at(y / region_zoom)
@@ -173,7 +173,6 @@ local function update(ui, model)
 				key = if is_group then tostring(item.key or "") else nil,
 				canDrop = is_group and item.canDrop == true,
 				groupKey = if is_group then nil else tostring(item.groupKey or ""),
-				hasAgent = not is_group and agent_state ~= "",
 				tab = item.tab,
 				title = tostring(item.title or "Thread"),
 				meta = tostring(item.meta or ""),
@@ -196,9 +195,7 @@ local function update(ui, model)
 				cls ..= " is-drag-src"
 			end
 			if not is_group and not busy then
-				ui.attr(row, "title", if agent_state ~= ""
-					then "Drag to Settled to settle or onto a repository to move"
-					else "Drag to Settled to settle")
+				ui.attr(row, "title", "Drag to Settled to settle or onto a repository to move")
 			else
 				ui.unset(row, "title")
 			end
@@ -648,7 +645,6 @@ return {
 						title = info.title,
 						meta = info.meta,
 						group_key = info.groupKey or "",
-						has_agent = info.hasAgent == true,
 						source_key = key,
 						pointer_id = pid,
 						x0 = tonumber(ev.clientX) or 0,
