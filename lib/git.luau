@@ -1450,23 +1450,52 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					next_step()
 				end)
 			end
-			if step == "pull-merge" then
-				run({ "git", "-C", path, "pull", "--no-rebase", "--no-edit" }, 120000, function(res: any)
-					if res.spawn_error or res.timed_out or res.status ~= 0 then
-						failed(err_text(res), { "merge", "--abort" }, "git pull --no-rebase")
-						return
-					end
-					next_step()
-				end)
-			else
-				local remote = string.match(upstream, "^([^/]+)/")
-				if remote and util.branch_ok(remote) then
-					run({ "git", "-C", path, "fetch", remote }, 60000, function()
-						run_rebase()
+			local function start()
+				if step == "pull-merge" then
+					run({ "git", "-C", path, "pull", "--no-rebase", "--no-edit" }, 120000, function(res: any)
+						if res.spawn_error or res.timed_out or res.status ~= 0 then
+							failed(err_text(res), { "merge", "--abort" }, "git pull --no-rebase")
+							return
+						end
+						next_step()
 					end)
 				else
 					run_rebase()
 				end
+			end
+			-- Predict conflicts with merge-tree before touching the working
+			-- tree. A conflicted rebase leaves markers in source files; when
+			-- the checkout is the running plugin's own directory, Tern reloads
+			-- the broken file and the block dies before the abort can run.
+			local function precheck()
+				run({ "git", "-C", path, "status", "--porcelain", "--untracked-files=no" }, 20000, function(status_res: any)
+					if status_res.spawn_error or status_res.timed_out or status_res.status ~= 0 then
+						fail("Could not inspect working tree: " .. err_text(status_res))
+						return
+					end
+					if util.trim(status_res.stdout or "") ~= "" then
+						fail("Working tree has uncommitted changes; commit or shelve them before " .. (if step == "rebase" then "rebasing" else "merging upstream"))
+						return
+					end
+					run({ "git", "-C", path, "merge-tree", "--write-tree", "--quiet", upstream, "HEAD" }, 30000, function(mt: any)
+						if not mt.spawn_error and not mt.timed_out and mt.status == 1 then
+							fail((if step == "rebase"
+								then "Rebase onto " .. upstream .. " would hit conflicts"
+								else "Merging " .. upstream .. " would hit conflicts")
+								.. "; run it in a terminal so you can resolve conflicts.")
+							return
+						end
+						start()
+					end)
+				end)
+			end
+			local remote = string.match(upstream, "^([^/]+)/")
+			if remote and util.branch_ok(remote) then
+				run({ "git", "-C", path, "fetch", remote }, 60000, function()
+					precheck()
+				end)
+			else
+				precheck()
 			end
 		elseif step == "commit" then
 			run({ "git", "-C", path, "add", "-A" }, 60000, function(add: any)
