@@ -187,6 +187,7 @@ local function make_env()
 		panes = { { pane = 77 } },
 		exists = false,
 		json_table = {},
+		frames = {},
 	}
 	env.ui = make_ui()
 	local function timer(ms: number, cb: () -> ())
@@ -249,8 +250,17 @@ local function make_env()
 			return env.getenv_map and env.getenv_map[name] or nil
 		end,
 		fs = {
-			exists = function()
+			exists = function(path: string)
+				if env.fs_exists and path then
+					return env.fs_exists[path] == true
+				end
 				return env.exists
+			end,
+			list = function(path: string)
+				return (env.fs_lists and env.fs_lists[path]) or {}
+			end,
+			read = function(path: string, _max: number?)
+				return (env.fs_reads and env.fs_reads[path]) or ""
 			end,
 			mkdir = function(path: string)
 				table.insert(env.opened, path)
@@ -286,7 +296,9 @@ local function make_env()
 		render = function()
 			env.renders += 1
 		end,
-		frame = function() end,
+		frame = function(_, ops: any)
+			table.insert(env.frames, ops)
+		end,
 		toast = function(_, tone: string, title: string, detail: any)
 			table.insert(env.toasts, { tone = tone, title = title, detail = detail })
 		end,
@@ -321,6 +333,46 @@ local function new_host(env: any, saved: any?): any
 	local state = host_def.init(env.cx, {}, saved or nil)
 	state.cx = env.cx
 	return state
+end
+
+local function new_start_host(env: any): any
+	use_env(env)
+	local state = host_def.init(env.cx, { "start" }, nil)
+	state.cx = env.cx
+	return state
+end
+
+local function empty_process(env: any)
+	return function(argv, _, cb)
+		local q = query_arg(argv)
+		if q then
+			env.json_table = graphql_response_for(q)
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		if argv[1] == "gh" then
+			env.json_table = {}
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+end
+
+local function find_node(node: any, key: string): any
+	if type(node) ~= "table" then
+		return nil
+	end
+	if type(node.p) == "table" and node.p.key == key then
+		return node
+	end
+	for _, v in pairs(node) do
+		if type(v) == "table" then
+			local found = find_node(v, key)
+			if found then
+				return found
+			end
+		end
+	end
+	return nil
 end
 
 -- ---------------------------------------------------------------------------
@@ -1927,6 +1979,342 @@ test("part4_two_panes_share_one_list_poll", function()
 	eq("two panes share one list fetch", graphql_calls, 1)
 	eq("first pane has list items", #first.items, 1)
 	eq("second pane has list items", #second.items, 1)
+end)
+
+-- Start page -----------------------------------------------------------------
+
+test("start_multiline_prompt_edit_and_submit", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.process_handler = empty_process(env)
+	local state = new_start_host(env)
+	eq("start mode", state.mode, "start")
+	eq("initial focus", state.focus, "startPrompt")
+	eq("default repo", state.startRepo, "acme/one")
+	local focus_seen = false
+	for _, ops in env.frames do
+		for _, op in ops do
+			if op[1] == "focus" and op[2] == "main.startpage.startcomposer.startPrompt" then
+				focus_seen = true
+			end
+		end
+	end
+	check("initial focus frame", focus_seen)
+
+	host_def.key(state, { name = "paste", text = "alpha beta" }, env.cx)
+	host_def.key(state, { name = "enter", shift = true }, env.cx)
+	host_def.key(state, { name = "paste", text = "second" }, env.cx)
+	eq("multiline prompt", state.startPrompt, "alpha beta\nsecond")
+	eq("cursor at end", state.startPromptCursor, 17)
+
+	host_def.key(state, { name = "left" }, env.cx)
+	host_def.key(state, { name = "left" }, env.cx)
+	host_def.key(state, { name = "backspace" }, env.cx)
+	eq("backspace removes char", state.startPrompt, "alpha beta\nsecnd")
+	eq("cursor after backspace", state.startPromptCursor, 14)
+	host_def.key(state, { name = "delete" }, env.cx)
+	eq("delete removes next char", state.startPrompt, "alpha beta\nsecd")
+	eq("cursor after delete", state.startPromptCursor, 14)
+	host_def.key(state, { name = "home" }, env.cx)
+	eq("home to line start", state.startPromptCursor, 11)
+	host_def.key(state, { name = "end" }, env.cx)
+	eq("end to line end", state.startPromptCursor, 15)
+	host_def.key(state, { name = "up" }, env.cx)
+	eq("up keeps column", state.startPromptCursor, 4)
+	host_def.key(state, { name = "down" }, env.cx)
+	eq("down keeps column", state.startPromptCursor, 15)
+
+	host_def.key(state, { name = "paste", text = " 😀" }, env.cx)
+	eq("emoji prompt", state.startPrompt, "alpha beta\nsecd 😀")
+	eq("emoji cursor", state.startPromptCursor, 18)
+	host_def.key(state, { name = "left" }, env.cx)
+	eq("left skips emoji", state.startPromptCursor, 16)
+	host_def.key(state, { name = "left" }, env.cx)
+	eq("left over space", state.startPromptCursor, 15)
+	host_def.key(state, { name = "right" }, env.cx)
+	eq("right over space", state.startPromptCursor, 16)
+	host_def.key(state, { name = "right" }, env.cx)
+	eq("right skips emoji", state.startPromptCursor, 18)
+	host_def.key(state, { name = "backspace" }, env.cx)
+	eq("backspace removes emoji", state.startPrompt, "alpha beta\nsecd ")
+	eq("cursor after emoji backspace", state.startPromptCursor, 16)
+
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("submits to new worktree", state.mode, "newWorktree")
+	eq("nwNote summarized", state.nwNote, "alpha beta secd")
+	eq("nwSeedPrompt full multiline", state.nwSeedPrompt, "alpha beta\nsecd")
+	eq("prompt cleared", state.startPrompt, "")
+	eq("cursor reset", state.startPromptCursor, 0)
+	eq("recent recorded", state.recentRepos[1], "acme/one")
+end)
+
+test("start_modes_navigation_and_completion_reset", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.process_handler = empty_process(env)
+	local state = new_start_host(env)
+
+	host_def.event(state, { ev = "action", act = "start.mode", value = "pr" }, env.cx)
+	eq("pr mode", state.startMode, "pr")
+	eq("mode focus prompt", state.focus, "startPrompt")
+	host_def.key(state, { name = "paste", text = "fix bug" }, env.cx)
+	host_def.key(state, { name = "enter", shift = true }, env.cx)
+	host_def.key(state, { name = "paste", text = "second line" }, env.cx)
+	eq("pr multiline prompt", state.startPrompt, "fix bug\nsecond line")
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("pr submits to list", state.mode, "list")
+	eq("pr query summarized", state.query, "fix bug second line")
+	eq("pr prompt cleared", state.startPrompt, "")
+
+	state.mode = "start"
+	state.startMode = "repo"
+	state.focus = "startPrompt"
+	state.startPrompt = "my-new-repo"
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("repo mode opens newRepo", state.mode, "newRepo")
+	eq("repo name prefilled", state.nrName, "my-new-repo")
+
+	host_def.event(state, { ev = "action", act = "newRepo.back" }, env.cx)
+	eq("newRepo back returns to start", state.mode, "start")
+	eq("newRepo back focus", state.focus, "startPrompt")
+
+	host_def.event(state, { ev = "action", act = "newWorktree" }, env.cx)
+	eq("opens newWorktree", state.mode, "newWorktree")
+	host_def.event(state, { ev = "action", act = "newWorktree.back" }, env.cx)
+	eq("newWorktree back returns to start", state.mode, "start")
+	eq("newWorktree back focus", state.focus, "startPrompt")
+
+	host_def.event(state, { ev = "action", act = "openSettings" }, env.cx)
+	eq("opens settings", state.mode, "settings")
+	host_def.event(state, { ev = "action", act = "settings.back" }, env.cx)
+	eq("settings back returns to start", state.mode, "start")
+	eq("settings back focus", state.focus, "startPrompt")
+
+	host_def.event(state, { ev = "action", act = "openPicker" }, env.cx)
+	eq("opens picker", state.mode, "picker")
+	host_def.event(state, { ev = "action", act = "picker.back" }, env.cx)
+	eq("picker back returns to start", state.mode, "start")
+	eq("picker back focus", state.focus, "startPrompt")
+
+	state.startCompKind = "skill"
+	state.startCompItems = { { label = "s1", value = "s1", detail = "d1" } }
+	state.startCompQuery = "s"
+	state.startRepoOpen = true
+	state.startRepoQuery = "q"
+	state.startRepoActive = "acme/one"
+	state.startError = "boom"
+	host_def.event(state, { ev = "action", act = "start.mode", value = "worktree" }, env.cx)
+	eq("mode switch clears comp kind", state.startCompKind, nil)
+	eq("mode switch clears comp items", #state.startCompItems, 0)
+	eq("mode switch closes repo menu", state.startRepoOpen, false)
+	eq("mode switch clears repo query", state.startRepoQuery, "")
+	eq("mode switch clears repo active", state.startRepoActive, nil)
+	eq("mode switch clears error", state.startError, nil)
+	eq("mode switch focuses prompt", state.focus, "startPrompt")
+end)
+
+test("start_repo_selector_recent_and_views", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one", "acme/two" }
+	env.kv.recentRepos = { "acme/two", "No project", "bad", "acme/one", "ACME/TWO" }
+	env.process_handler = empty_process(env)
+	local state = new_start_host(env)
+	eq("recent filtered and deduped", table.concat(state.recentRepos, ","), "acme/two,acme/one")
+	local parsed = util.parse_recent_repos({ "acme/two", "No project", "bad", "ACME/TWO" }, 12)
+	eq("recent parser rejects invalid and dedupes", table.concat(parsed, ","), "acme/two")
+	eq("default repo recent first", state.startRepo, "acme/two")
+
+	host_def.event(state, { ev = "toggle", id = "main.startpage.startcomposer.startRepo", open = true }, env.cx)
+	eq("repo menu open", state.startRepoOpen, true)
+	eq("repo menu clears focus", state.focus, nil)
+	eq("repo menu active default", state.startRepoActive, "acme/two")
+	local last_ops = env.frames[#env.frames]
+	check("repo menu clears native focus", last_ops ~= nil and last_ops[1][1] == "focus" and last_ops[1][2] == "null")
+	host_def.key(state, { name = "down" }, env.cx)
+	eq("repo menu down", state.startRepoActive, "acme/one")
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("repo menu selects", state.startRepo, "acme/one")
+	eq("repo menu closes", state.startRepoOpen, false)
+	eq("repo menu restores focus", state.focus, "startPrompt")
+	eq("selection updates recent", state.recentRepos[1], "acme/one")
+	eq("selection persists recent", env.kv.recentRepos[1], "acme/one")
+
+	host_def.event(state, { ev = "toggle", id = "main.startpage.startcomposer.startRepo", open = true }, env.cx)
+	host_def.key(state, { name = "paste", text = "TWO" }, env.cx)
+	eq("repo query typed", state.startRepoQuery, "TWO")
+	local filtered = views.start_repo_entries(state)
+	eq("repo query filters", #filtered, 1)
+	eq("repo query match", filtered[1].repo, "acme/two")
+	host_def.key(state, { name = "enter" }, env.cx)
+	eq("repo query select", state.startRepo, "acme/two")
+
+	host_def.event(state, { ev = "toggle", id = "main.startpage.startcomposer.startRepo", open = true }, env.cx)
+	host_def.key(state, { name = "escape" }, env.cx)
+	eq("repo menu escape closes", state.startRepoOpen, false)
+	eq("repo menu escape restores focus", state.focus, "startPrompt")
+
+	host_def.event(state, { ev = "change", id = "main.startpage.startcomposer.startRepo", value = "nope/repo" }, env.cx)
+	eq("invalid repo change ignored", state.startRepo, "acme/two")
+	host_def.event(state, { ev = "change", id = "main.startpage.startcomposer.startRepo", value = "acme/one" }, env.cx)
+	eq("valid repo change selects", state.startRepo, "acme/one")
+	host_def.event(state, { ev = "action", act = "start.recent", value = "acme/two" }, env.cx)
+	eq("recent chip selects", state.startRepo, "acme/two")
+
+	-- An open repo menu must win over stale editor focus.
+	state.startRepoOpen = true
+	state.startRepoQuery = ""
+	state.startRepoActive = "acme/two"
+	state.focus = "startPrompt"
+	state.startPrompt = ""
+	host_def.key(state, { name = "paste", text = "acme" }, env.cx)
+	eq("open repo menu routes keys to query", state.startRepoQuery, "acme")
+	eq("open repo menu does not edit prompt", state.startPrompt, "")
+	host_def.key(state, { name = "escape" }, env.cx)
+	eq("open repo menu escape closes", state.startRepoOpen, false)
+	eq("open repo menu escape restores focus", state.focus, "startPrompt")
+
+	local view = views.start(state, env.cx)
+	check("no nextMode action", not tree_has_text(view.main, "start.nextMode"))
+	check("recent chips rendered", tree_has_text(view.main, "start-recent-chip"))
+	check("repo select rendered", find_node(view.main, "startRepo") ~= nil)
+	check("no footer repo duplicate", not tree_has_text(view.main, "start.footerRepo"))
+	state.startCompKind = "skill"
+	state.startCompItems = { { label = "s1", value = "s1", detail = "d1" } }
+	state.startCompSelected = 1
+	local view2 = views.start(state, env.cx)
+	local comp = find_node(view2.main, "startcomp")
+	check("completion list rendered", comp ~= nil)
+	if comp then
+		eq("completion selected id", comp.p.selected, "main.startpage.startcompwrap.startcomp.c1")
+	end
+end)
+
+test("start_clone_scan_and_stale_file_generation", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.kv.cloneRoots = { "/tmp/clones" }
+	env.process_handler = function(argv, _, cb)
+		if argv[1] == "sh" then
+			cb({
+				status = 0,
+				stdout = "/tmp/clones/two\tgit@github.com:acme/two.git\n/tmp/clones/local\t\n",
+				stderr = "",
+				timed_out = false,
+			})
+			return
+		end
+		local q = query_arg(argv)
+		if q then
+			env.json_table = graphql_response_for(q)
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	local state = new_start_host(env)
+	eq("clone scan count", #state.startCloneList, 2)
+	local by_repo: { [string]: string } = {}
+	for _, c in state.startCloneList do
+		by_repo[c.repo] = c.path
+	end
+	eq("clone remote repo path", by_repo["acme/two"], "/tmp/clones/two")
+	eq("clone local folder path", by_repo["local"], "/tmp/clones/local")
+	eq("clone scan no error", state.startCloneError, nil)
+	host_def.event(state, { ev = "change", id = "main.startpage.startcomposer.startRepo", value = "local" }, env.cx)
+	eq("local clone selectable", state.startRepo, "local")
+
+	state.startClones = { ["acme/one"] = "/tmp/one", ["acme/two"] = "/tmp/two" }
+	state.startCloneList = {
+		{ repo = "acme/one", path = "/tmp/one" },
+		{ repo = "acme/two", path = "/tmp/two" },
+	}
+	state.startRepo = "acme/one"
+	state.startPrompt = ""
+	state.startPromptCursor = 0
+	state.focus = "startPrompt"
+	local pending: { any } = {}
+	env.process_handler = function(argv, _, cb)
+		if argv[1] == "git" and argv[4] == "ls-files" then
+			table.insert(pending, { root = argv[3], cb = cb })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	host_def.key(state, { name = "paste", text = "@" }, env.cx)
+	eq("first file load pending", #pending, 1)
+	eq("first file load root", pending[1].root, "/tmp/one")
+	host_def.event(state, { ev = "change", id = "main.startpage.startcomposer.startRepo", value = "acme/two" }, env.cx)
+	eq("second file load pending", #pending, 2)
+	eq("second file load root", pending[2].root, "/tmp/two")
+
+	pending[1].cb({ status = 0, stdout = "stale.luau\n", stderr = "", timed_out = false })
+	check("stale file load rejected", state.startFilesRoot ~= "/tmp/one")
+	eq("stale file load not stored", state.startFiles, nil)
+
+	pending[2].cb({ status = 0, stdout = "fresh.luau\nother.luau\n", stderr = "", timed_out = false })
+	eq("fresh file load root", state.startFilesRoot, "/tmp/two")
+	eq("fresh file load count", #state.startFiles, 2)
+	eq("fresh file load first", state.startFiles[1], "fresh.luau")
+	eq("file completion active", state.startCompKind, "file")
+	local labels = {}
+	for _, it in state.startCompItems do
+		table.insert(labels, it.label)
+	end
+	check("file completion includes fresh", table.concat(labels, ",") == "fresh.luau,other.luau")
+end)
+
+test("start_skill_completion_sanitizes", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.getenv_map = { HOME = "/home/test" }
+	env.fs_lists = { ["/home/test/.agents/skills"] = { "deploy", "bad name", "../evil" } }
+	env.fs_exists = { ["/home/test/.agents/skills/deploy/SKILL.md"] = true }
+	env.fs_reads = { ["/home/test/.agents/skills/deploy/SKILL.md"] = "---\ndescription: Deploy app safely\n---\n" }
+	env.process_handler = empty_process(env)
+	local state = new_start_host(env)
+	state.focus = "startPrompt"
+	state.startPrompt = ""
+	state.startPromptCursor = 0
+	host_def.event(state, { ev = "action", act = "start.skills" }, env.cx)
+	eq("skill trigger inserted", state.startPrompt, "/")
+	eq("skill completion kind", state.startCompKind, "skill")
+	eq("only valid skills listed", #state.startCompItems, 1)
+	eq("skill label", state.startCompItems[1].label, "deploy")
+	eq("skill description summarized", state.startCompItems[1].detail, "Deploy app safely")
+	eq("skill cursor after trigger", state.startPromptCursor, 1)
+	host_def.event(state, { ev = "action", act = "start.files" }, env.cx)
+	eq("files action switches completion kind", state.startCompKind, "file")
+end)
+
+test("start_recent_ranking_live_panes_and_start_tab_skip", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.kv.recentRepos = { "acme/one" }
+	env.kv.cloneRoots = { "/tmp/clones" }
+	env.panes = { { pane = 77, cwd = "/tmp/clones/two", program = "omp" } }
+	env.process_handler = function(argv, _, cb)
+		if argv[1] == "sh" then
+			cb({ status = 0, stdout = "/tmp/clones/two\tgit@github.com:acme/two.git\n", stderr = "", timed_out = false })
+			return
+		end
+		local q = query_arg(argv)
+		if q then
+			env.json_table = graphql_response_for(q)
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	local state = new_start_host(env)
+	eq("live pane repo ranked first", state.recentRepos[1], "acme/two")
+	eq("persisted repo follows live pane", state.recentRepos[2], "acme/one")
+	eq("default repo uses ranked recent", state.startRepo, "acme/two")
+
+	env.panes = { { pane = 77, cwd = "/tmp/clones/two", program = "git-tasks.start", title = "Git Tasks · start" } }
+	host_def.event(state, { ev = "action", act = "openSettings" }, env.cx)
+	host_def.event(state, { ev = "action", act = "settings.back" }, env.cx)
+	eq("start tab pane skipped in recent", state.recentRepos[1], "acme/one")
+	eq("start tab pane not second", #state.recentRepos, 1)
 end)
 
 -- ---------------------------------------------------------------------------

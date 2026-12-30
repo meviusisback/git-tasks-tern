@@ -16,8 +16,7 @@ type State = { [string]: any }
 
 local NW_PROVIDER_KEY = "newWorktreeProvider"
 local POLL_MS = 5 * 60 * 1000
-local SHARED_LIST_TTL_S = 5 * 60
-local WORKTREE_PR_CHECK_S = 5 * 60
+local start_page = {}
 local RATE_LIMIT_RETRY_MS = 15 * 60 * 1000
 local RATE_LIMIT_MIN_MS = 60 * 1000
 local RATE_LIMIT_MAX_MS = 60 * 60 * 1000
@@ -95,6 +94,8 @@ local function retire(state: State)
 	state.wtCreateGen += 1
 	state.wtMetaGen += 1
 	state.cleanupGen += 1
+	state.startCloneGen = (state.startCloneGen or 0) + 1
+	state.startFilesGen = (state.startFilesGen or 0) + 1
 	state.diffGen = (state.diffGen or 0) + 1
 	state.diffLoading = false
 end
@@ -198,6 +199,209 @@ local function persist_config(state: State)
 	persist_look(state)
 	persist_agent(state)
 end
+
+-- ---------------------------------------------------------------------------
+-- Recent repositories and Start-page state helpers
+-- ---------------------------------------------------------------------------
+
+start_page.RECENT_REPOS_KEY = "recentRepos"
+start_page.RECENT_REPOS_MAX = util.MAX_RECENT_REPOS
+
+function start_page.load_recent_repos(): { string }
+	local ok, raw = pcall(function()
+		return tern.kv.get(start_page.RECENT_REPOS_KEY)
+	end)
+	if not ok then
+		return {}
+	end
+	return util.parse_recent_repos(raw, start_page.RECENT_REPOS_MAX)
+end
+
+function start_page.save_recent_repos(list: { string }): { string }
+	local clean = util.parse_recent_repos(list, start_page.RECENT_REPOS_MAX)
+	pcall(function()
+		tern.kv.set(start_page.RECENT_REPOS_KEY, clean)
+	end)
+	return clean
+end
+
+function start_page.start_clone_entries(state: State): { { repo: string, path: string } }
+	local out: { { repo: string, path: string } } = {}
+	if type(state.startCloneList) == "table" then
+		for _, c in state.startCloneList do
+			if type(c) == "table" and type(c.repo) == "string" and type(c.path) == "string" then
+				table.insert(out, { repo = c.repo, path = c.path })
+			end
+		end
+	end
+	return out
+end
+
+function start_page.compute_recent_repos(state: State): { string }
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function add(repo: any)
+		if type(repo) ~= "string" or #repo > 200 or repo == "No project" or not util.repo_ok(repo) then
+			return
+		end
+		local key = string.lower(repo)
+		if seen[key] then
+			return
+		end
+		seen[key] = true
+		table.insert(out, repo)
+	end
+	-- 1. Live open pane repositories, matched through worktree metadata
+	--    (worktree path or repoRoot) and local clone paths.
+	local meta_map = worktree.read_meta_map()
+	local aliases = worktree.read_alias_map()
+	local clone_paths: { { path: string, repo: string } } = {}
+	for _, c in start_page.start_clone_entries(state) do
+		local path = worktree.canonical_path(c.path)
+		if path ~= "" then
+			table.insert(clone_paths, { path = path, repo = c.repo })
+		end
+	end
+	if #clone_paths == 0 and type(state.startClones) == "table" then
+		for key, path in state.startClones do
+			if type(path) == "string" and path ~= "" then
+				local canonical = worktree.canonical_path(path)
+				if canonical ~= "" then
+					table.insert(clone_paths, { path = canonical, repo = tostring(key) })
+				end
+			end
+		end
+	end
+	local ok_panes, panes = pcall(function()
+		return tern.pane.list()
+	end)
+	if ok_panes and type(panes) == "table" then
+		for _, pane in panes do
+			if type(pane) == "table" then
+				local program = tostring(pane.program or "")
+				local title = tostring(pane.title or "")
+				local skip = program == "git-tasks.start" or title == "Git Tasks · start"
+				local cwd = worktree.canonical_path(pane.cwd)
+				if not skip and cwd ~= "" then
+					local resolved = worktree.resolve_alias_path(cwd, aliases)
+					local meta = meta_map[resolved] or meta_map[cwd]
+					if type(meta) == "table" and type(meta.repo) == "string" then
+						add(meta.repo)
+					else
+						local best_depth, best_repo = -1, nil
+						for path, m in meta_map do
+							if type(m) == "table" and type(m.repo) == "string" then
+								local root = if type(m.repoRoot) == "string" then worktree.canonical_path(m.repoRoot) else ""
+								local path_match = resolved == path or string.sub(resolved, 1, #path + 1) == path .. "/"
+								local root_match = root ~= "" and (resolved == root or string.sub(resolved, 1, #root + 1) == root .. "/")
+								local depth = if path_match then #path elseif root_match then #root else -1
+								if depth > best_depth then
+									best_depth, best_repo = depth, m.repo
+								end
+							end
+						end
+						for _, c in clone_paths do
+							local match = resolved == c.path or string.sub(resolved, 1, #c.path + 1) == c.path .. "/"
+							if match and #c.path > best_depth then
+								best_depth, best_repo = #c.path, c.repo
+							end
+						end
+						if best_repo ~= nil then
+							add(best_repo)
+						end
+					end
+				end
+			end
+		end
+	end
+	-- 2. Persisted recent history.
+	for _, repo in start_page.load_recent_repos() do
+		add(repo)
+	end
+	-- 3. Worktree metadata and settled threads, newest first.
+	local ranked: { { repo: string, at: number } } = {}
+	for _, entry in worktree.entries() do
+		local m = entry.meta
+		if type(m) == "table" and type(m.repo) == "string" then
+			local at = math.max(tonumber(m.settledAt) or 0, tonumber(m.createdAt) or 0)
+			table.insert(ranked, { repo = m.repo, at = at })
+		end
+	end
+	for _, rec in worktree.read_settled_entries() do
+		if type(rec) == "table" and type(rec.repo) == "string" then
+			local at = math.max(tonumber(rec.settledAt) or 0, tonumber(rec.createdAt) or 0)
+			table.insert(ranked, { repo = rec.repo, at = at })
+		end
+	end
+	table.sort(ranked, function(a, b)
+		if a.at ~= b.at then
+			return a.at > b.at
+		end
+		return a.repo < b.repo
+	end)
+	for _, item in ranked do
+		add(item.repo)
+		if #out >= start_page.RECENT_REPOS_MAX then
+			break
+		end
+	end
+	while #out > start_page.RECENT_REPOS_MAX do
+		table.remove(out)
+	end
+	return out
+end
+
+function start_page.refresh_recent_repos(state: State): { string }
+	state.recentRepos = start_page.compute_recent_repos(state)
+	return state.recentRepos
+end
+
+function start_page.record_recent_repo(state: State, repo: any)
+	if type(repo) ~= "string" or repo == "No project" or not util.repo_ok(repo) then
+		return
+	end
+	local next_list = util.push_recent_repo(start_page.load_recent_repos(), repo, start_page.RECENT_REPOS_MAX)
+	start_page.save_recent_repos(next_list)
+	start_page.refresh_recent_repos(state)
+end
+
+function start_page.start_default_repo(state: State): string
+	if type(state.recentRepos) == "table" then
+		for _, r in state.recentRepos do
+			if type(r) == "string" and r ~= "" and util.repo_ok(r) then
+				return r
+			end
+		end
+	end
+	if type(state.repos) == "table" then
+		for _, r in state.repos do
+			if type(r) == "string" and r ~= "" and util.repo_ok(r) then
+				return r
+			end
+		end
+	end
+	for _, c in start_page.start_clone_entries(state) do
+		if util.repo_ok(c.repo) then
+			return c.repo
+		end
+	end
+	return ""
+end
+
+function start_page.start_refresh(state: State)
+	start_page.refresh_recent_repos(state)
+	if not state.startRepoChosen then
+		state.startRepo = start_page.start_default_repo(state)
+		return
+	end
+	local known = start_page.start_repo_known(state, state.startRepo)
+	if known then
+		state.startRepo = known
+	else
+		state.startRepo = start_page.start_default_repo(state)
+	end
+end
+
 
 -- Host-side widget data: the count of open items from the last load.
 local widget_data = { loaded = false, count = 0, repos = 0, error = nil }
@@ -974,7 +1178,7 @@ function refresh_worktree_meta_batch(state: State, opts: any)
 		if check_pr and o.force_pr ~= true then
 			local key = worktree.canonical_path(entry.path)
 			if key ~= "" then
-				if now - (worktree_pr_checked[key] or 0) < WORKTREE_PR_CHECK_S then
+				if now - (worktree_pr_checked[key] or 0) < 5 * 60 then
 					check_pr = false
 				else
 					worktree_pr_checked[key] = now
@@ -1051,7 +1255,7 @@ local function fetch_list_shared(state: State, force: boolean, cb: (any, any, an
 	local key = util.repos_signature(state.repos) .. "|" .. current_bucket(state)
 	local now = os.time()
 	local cached = shared_list_cache[key]
-	if not force and cached and now - cached.at < SHARED_LIST_TTL_S then
+	if not force and cached and now - cached.at < 5 * 60 then
 		cb(copy_list_items(cached.items), cached.warnings, cached.fatal)
 		return
 	end
@@ -1508,6 +1712,7 @@ end
 
 local function open_detail(state: State, item: any)
 	local cx = state.cx
+	start_page.record_recent_repo(state, item and item.repo)
 	state.mode = "detail"
 	state.returnMode = "detail"
 	state.detailItem = item
@@ -1601,6 +1806,7 @@ end
 -- Opens an existing worktree agent tab. The default is idle (no prompt sent);
 -- pass mode "review" to start a read-only PR review in that worktree.
 local function open_existing_worktree(state: State, item: any, path: string, branch: string?, mode: string?)
+	start_page.record_recent_repo(state, item and item.repo)
 	local b = branch or item.headRefName or util.derive_branch_name(item)
 	if item.kind == "pr" and mode == "review" then
 		local seed = util.format_pr_review_message(item, "", body_for(state, item), b)
@@ -1745,6 +1951,7 @@ local function setup_create(state: State)
 	if not item or state.setupBusy then
 		return
 	end
+	start_page.record_recent_repo(state, item.repo)
 	local cleanSkill, skillErr = util.assert_skill_usable(state.setupSkill)
 	if skillErr then
 		state.setupError = skillErr
@@ -1931,6 +2138,7 @@ local function setup_open_existing(state: State)
 	if not item or not path or state.setupBusy then
 		return
 	end
+	start_page.record_recent_repo(state, item.repo)
 	local cleanSkill, skillErr = util.assert_skill_usable(state.setupSkill)
 	if skillErr then
 		state.setupError = skillErr
@@ -2040,19 +2248,32 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 			end
 		end
 		local entries: { any } = {}
-		if #state.repos > 0 then
-			for _, repo in state.repos do
-				local clone = clone_by_repo[string.lower(repo)]
-				table.insert(entries, {
-					repo = repo,
-					root = if clone then clone.path else nil,
-					missing = clone == nil,
-				})
+		local seen_entries: { [string]: boolean } = {}
+		local function add_entry(repo: any, root: any, missing: boolean)
+			if type(repo) ~= "string" or repo == "" or #repo > 200 or repo == "No project" or string.find(repo, "%c") then
+				return
 			end
-		else
-			for _, c in clones do
-				table.insert(entries, { repo = c.repo, root = c.path, missing = false })
+			local key = string.lower(repo)
+			if seen_entries[key] then
+				return
 			end
+			seen_entries[key] = true
+			table.insert(entries, {
+				repo = repo,
+				root = if type(root) == "string" then root else nil,
+				missing = missing,
+			})
+		end
+		for _, repo in state.repos do
+			local clone = clone_by_repo[string.lower(repo)]
+			add_entry(repo, if clone then clone.path else nil, clone == nil)
+		end
+		for _, c in clones do
+			add_entry(c.repo, c.path, false)
+		end
+		local wanted = util.trim(preselect_repo or "")
+		if wanted ~= "" and not seen_entries[string.lower(wanted)] then
+			add_entry(wanted, nil, true)
 		end
 		table.sort(entries, function(a: any, b: any): boolean
 			local la = string.lower(tostring(a.repo or ""))
@@ -2070,6 +2291,14 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 				if e.repo == wanted then
 					selected = e.repo
 					break
+				end
+			end
+			if selected == "" then
+				for _, e in entries do
+					if string.lower(tostring(e.repo or "")) == string.lower(wanted) then
+						selected = e.repo
+						break
+					end
 				end
 			end
 		end
@@ -2136,11 +2365,13 @@ local function scan_new_worktree_repos(state: State, preselect_repo: string?)
 	end)
 end
 
-local function open_new_worktree(state: State)
+local function open_new_worktree(state: State, preselect_repo: string?)
 	local cx = state.cx
+	local return_target = if state.mode == "start" then "start" else "list"
 	state.mode = "newWorktree"
-	state.returnMode = "list"
+	state.returnMode = return_target
 	state.nwNote = ""
+	state.nwSeedPrompt = nil
 	local provider_base, provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
 	state.nwProvider = provider_base
 	state.nwSandboxed = provider_sandboxed
@@ -2171,7 +2402,7 @@ local function open_new_worktree(state: State)
 		if not alive(state) or state.mode ~= "newWorktree" or state.nwDetectGen ~= detect_gen then
 			return
 		end
-		scan_new_worktree_repos(state, nil)
+		scan_new_worktree_repos(state, preselect_repo)
 	end
 	if type(cwd) == "string" and cwd ~= "" then
 		git.detect_repo(cwd, function(repo: string?)
@@ -2182,7 +2413,7 @@ local function open_new_worktree(state: State)
 			start_scan()
 		end)
 	else
-		scan_new_worktree_repos(state, nil)
+		scan_new_worktree_repos(state, preselect_repo)
 	end
 end
 
@@ -2192,7 +2423,8 @@ local function new_worktree_back(state: State)
 	state.nwDetectGen += 1
 	state.nwBaseGen += 1
 	state.wtCreateGen += 1
-	state.mode = "list"
+	local target = state.returnMode or "list"
+	state.returnMode = "list"
 	state.nwBusy = false
 	state.nwCloning = false
 	state.nwLoading = false
@@ -2202,7 +2434,16 @@ local function new_worktree_back(state: State)
 	state.nwRepoQuery = ""
 	state.nwRepoActive = nil
 	state.nwDetectedRepo = nil
+	state.nwSeedPrompt = nil
 	state.focus = nil
+	if target == "start" then
+		state.mode = "start"
+		if start_page.start_enter then
+			start_page.start_enter(state)
+			return
+		end
+	end
+	state.mode = "list"
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
 end
@@ -2260,6 +2501,8 @@ end
 
 local function open_new_repo(state: State)
 	local cx = state.cx
+	local prev = state.mode
+	state.nrReturn = if prev == "start" then "start" elseif prev == "newWorktree" then "newWorktree" else "list"
 	state.mode = "newRepo"
 	state.nrName = ""
 	state.nrRoot = if state.cloneRoots and state.cloneRoots[1] then state.cloneRoots[1] else "~/repo"
@@ -2279,19 +2522,33 @@ local function new_repo_back(state: State)
 	local cx = state.cx
 	state.wtCreateGen += 1
 	state.nrBusy = false
-	state.mode = "newWorktree"
+	state.nrError = nil
+	local target = state.nrReturn or "newWorktree"
+	state.nrReturn = "newWorktree"
 	state.focus = nil
+	if target == "start" then
+		state.mode = "start"
+		if start_page.start_enter then
+			start_page.start_enter(state)
+			return
+		end
+	end
+	state.mode = "newWorktree"
 	cx:frame({ { "focus", tern.json.null } })
 	cx:render()
 end
 
-local function start_open_list(state: State)
+local function start_open_list(state: State, prompt_override: string?)
 	local cx = state.cx
-	local prompt = util.trim(state.startPrompt or "")
+	local raw = if type(prompt_override) == "string" then prompt_override else (state.startPrompt or "")
+	local prompt = util.summarize_line(raw, max_len_for("query"))
 	state.query = prompt
 	state.selectedKey = nil
 	state.mode = "list"
 	state.focus = nil
+	state.startRepoOpen = false
+	state.startRepoQuery = ""
+	state.startRepoActive = nil
 	cx:frame({ { "focus", tern.json.null } })
 	sync_selection(state)
 	cx:render()
@@ -2304,21 +2561,497 @@ local function start_submit(state: State)
 	local mode = state.startMode or "worktree"
 	local prompt = util.trim(state.startPrompt or "")
 	state.startPrompt = ""
+	state.startPromptCursor = 0
+	state.startCompKind = nil
+	state.startCompQuery = ""
+	state.startCompItems = {}
+	state.startCompSelected = 1
+	state.startCompLoading = false
+	state.startCompMessage = nil
+	state.startCompDismissed = nil
+	state.startCompTriggerPos = nil
+	state.startCompCursorByte = nil
+	state.startRepoOpen = false
+	state.startRepoQuery = ""
+	state.startRepoActive = nil
 	state.focus = nil
 	if mode == "pr" then
-		start_open_list(state)
+		start_page.record_recent_repo(state, state.startRepo)
+		start_open_list(state, prompt)
 		return
 	end
 	if mode == "repo" then
+		local name = util.summarize_line(prompt, 100)
 		open_new_repo(state)
-		if prompt ~= "" and util.new_repo_name_ok(prompt) then
-			state.nrName = prompt
+		if name ~= "" and util.new_repo_name_ok(name) then
+			state.nrName = name
 		end
 		cx:render()
 		return
 	end
-	open_new_worktree(state)
-	state.nwNote = prompt
+	start_page.record_recent_repo(state, state.startRepo)
+	open_new_worktree(state, state.startRepo)
+	state.nwNote = util.summarize_line(prompt, 120)
+	state.nwSeedPrompt = if prompt ~= "" then prompt else nil
+	cx:render()
+end
+
+
+function start_page.start_repo_root(state: State, repo: string?): string?
+	if type(repo) ~= "string" or repo == "" then
+		return nil
+	end
+	local map = state.startClones
+	if type(map) ~= "table" then
+		return nil
+	end
+	return map[string.lower(repo)]
+end
+
+-- Start-page repository combobox: merged followed + local-clone + recent
+-- entries, driven by keys while open (the select never takes focus).
+function start_page.start_repo_entries(state: State): { any }
+	return util.start_repo_entries(state.repos, state.startCloneList, state.recentRepos, nil)
+end
+
+function start_page.start_repo_known(state: State, repo: any): string?
+	if type(repo) ~= "string" or repo == "" then
+		return nil
+	end
+	local key = string.lower(repo)
+	for _, e in start_page.start_repo_entries(state) do
+		if string.lower(e.repo) == key then
+			return e.repo
+		end
+	end
+	return nil
+end
+
+function start_page.start_repo_filtered(state: State): { string }
+	local out: { string } = {}
+	for _, e in util.start_repo_entries(state.repos, state.startCloneList, state.recentRepos, state.startRepoQuery or "") do
+		table.insert(out, e.repo)
+	end
+	return out
+end
+
+function start_page.start_repo_sync_active(state: State)
+	local repos = start_page.start_repo_filtered(state)
+	if #repos == 0 then
+		state.startRepoActive = nil
+		return
+	end
+	for _, repo in repos do
+		if repo == state.startRepoActive then
+			return
+		end
+	end
+	for _, repo in repos do
+		if repo == state.startRepo then
+			state.startRepoActive = repo
+			return
+		end
+	end
+	state.startRepoActive = repos[1]
+end
+
+function start_page.start_repo_open(state: State)
+	local cx = state.cx
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	start_page.start_comp_clear(state)
+	state.startRepoOpen = true
+	state.startRepoQuery = ""
+	state.startRepoActive = state.startRepo
+	start_page.start_repo_sync_active(state)
+	cx:render()
+end
+
+function start_page.start_repo_close(state: State)
+	local cx = state.cx
+	state.startRepoOpen = false
+	state.startRepoQuery = ""
+	state.startRepoActive = state.startRepo
+	state.focus = "startPrompt"
+	if FIELD_IDS.startPrompt then
+		cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+	end
+	cx:render()
+end
+
+function start_page.start_repo_move_active(state: State, delta: number): boolean
+	local repos = start_page.start_repo_filtered(state)
+	if #repos == 0 then
+		state.startRepoActive = nil
+		return false
+	end
+	local idx = 0
+	for i, repo in repos do
+		if repo == state.startRepoActive then
+			idx = i
+			break
+		end
+	end
+	if idx == 0 then
+		idx = if delta > 0 then 0 else 1
+	end
+	local target = math.clamp(idx + delta, 1, #repos)
+	state.startRepoActive = repos[target]
+	return true
+end
+
+function start_page.start_select_repo(state: State, raw_repo: any): boolean
+	local repo = start_page.start_repo_known(state, raw_repo)
+	if not repo then
+		return false
+	end
+	state.startRepo = repo
+	state.startRepoOpen = false
+	state.startRepoQuery = ""
+	state.startRepoActive = repo
+	state.startFilesGen = (state.startFilesGen or 0) + 1
+	state.startFileLoadingRoot = nil
+	state.startFilesRoot = nil
+	state.startFiles = nil
+	state.startFilesError = nil
+	state.startCompSelected = 1
+	state.startRepoChosen = true
+	start_page.record_recent_repo(state, repo)
+	if state.mode == "start" and state.startCompKind == "file" then
+		start_page.start_comp_sync(state)
+	end
+	state.focus = "startPrompt"
+	if FIELD_IDS.startPrompt then
+		state.cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+	end
+	state.cx:render()
+	return true
+end
+
+function start_page.start_enter(state: State)
+	start_page.start_refresh(state)
+	state.startRepoOpen = false
+	state.startRepoQuery = ""
+	state.startRepoActive = nil
+	state.startCompDismissed = nil
+	state.focus = "startPrompt"
+	start_page.start_scan_clones(state)
+	if FIELD_IDS.startPrompt then
+		state.cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+	end
+	state.cx:render()
+end
+
+function start_page.start_scan_clones(state: State)
+	state.startCloneGen = (state.startCloneGen or 0) + 1
+	local gen = state.startCloneGen
+	local cx = state.cx
+	git.scan_clones(state.cloneRoots, function(clones: any, scan_err: string?)
+		if not alive(state) or state.startCloneGen ~= gen then
+			return
+		end
+		local map: { [string]: string } = {}
+		local list: { { repo: string, path: string } } = {}
+		local seen_repos: { [string]: boolean } = {}
+		for _, c in (clones or {}) do
+			if type(c) == "table" then
+				local repo = c.repo
+				local path = c.path
+				if type(repo) == "string" and repo ~= "" and #repo <= 200 and repo ~= "No project"
+					and not string.find(repo, "%c") and type(path) == "string" and path ~= ""
+					and not string.find(path, "%c") then
+					local key = string.lower(repo)
+					if not seen_repos[key] then
+						seen_repos[key] = true
+						map[key] = path
+						table.insert(list, { repo = repo, path = path })
+					end
+				end
+			end
+		end
+		state.startClones = map
+		state.startCloneList = list
+		state.startCloneError = if scan_err and #list == 0 then util.safe_text(scan_err, 200) else nil
+		start_page.start_refresh(state)
+		if state.mode == "start" and state.startCompKind == "file" then
+			start_page.start_comp_sync(state)
+		end
+		if state.mode == "start" then
+			cx:render()
+		end
+	end)
+end
+
+function start_page.start_load_skills(state: State)
+	if type(state.startSkills) == "table" then
+		return
+	end
+	local home = if type(tern.getenv) == "function" then tern.getenv("HOME") or "" else ""
+	local skills: { any } = {}
+	local seen: { [string]: boolean } = {}
+	if type(home) == "string" and home ~= "" then
+		for _, root in { home .. "/.agents/skills", home .. "/.claude/skills", home .. "/.codex/skills" } do
+			local ok_list, names = pcall(tern.fs.list, root)
+			if ok_list and type(names) == "table" then
+				for _, raw in names do
+					if type(raw) == "string" and #raw <= 128 then
+						local name = util.sanitize_skill(raw)
+						if name ~= "" and name == raw and not seen[name] then
+							local skill_file = root .. "/" .. name .. "/SKILL.md"
+							local exists = false
+							pcall(function()
+								exists = tern.fs.exists(skill_file)
+							end)
+							if exists then
+								seen[name] = true
+								local desc = ""
+								local ok_read, body = pcall(tern.fs.read, skill_file, 4096)
+								if ok_read and type(body) == "string" then
+									local raw_desc = string.match(body, "description:%s*([^\r\n]+)") or ""
+									desc = util.summarize_line(raw_desc, 140)
+								end
+								table.insert(skills, {
+									label = name,
+									value = name,
+									detail = desc,
+									icon = "sparkle",
+								})
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	table.sort(skills, function(a: any, b: any): boolean
+		return string.lower(tostring(a.label or "")) < string.lower(tostring(b.label or ""))
+	end)
+	state.startSkills = skills
+end
+
+function start_page.start_load_files(state: State, root: string, cb: () -> ())
+	if state.startFilesRoot == root and type(state.startFiles) == "table" then
+		cb()
+		return
+	end
+	if state.startFileLoadingRoot == root then
+		return
+	end
+	state.startFilesGen = (state.startFilesGen or 0) + 1
+	local gen = state.startFilesGen
+	state.startFileLoadingRoot = root
+	state.startFilesError = nil
+	git.list_files(root, function(files: { string }, err: string?)
+		if not alive(state) or state.startFilesGen ~= gen then
+			return
+		end
+		if state.startFileLoadingRoot == root then
+			state.startFileLoadingRoot = nil
+		end
+		state.startFilesRoot = root
+		state.startFiles = files or {}
+		state.startFilesError = if err and err ~= "" then util.safe_text(err, 200) else nil
+		cb()
+	end)
+end
+
+function start_page.start_comp_token(prompt: string): (number?, string?, string?)
+	local pos, trig, query = string.match(prompt, "()([/@])([%w_./%-]*)$")
+	if not pos then
+		return nil, nil, nil
+	end
+	if pos > 1 then
+		local before = string.sub(prompt, pos - 1, pos - 1)
+		if before ~= " " and before ~= "\n" and before ~= "\t" then
+			return nil, nil, nil
+		end
+	end
+	return pos, trig, query or ""
+end
+
+function start_page.start_comp_clear(state: State)
+	state.startCompKind = nil
+	state.startCompQuery = ""
+	state.startCompItems = {}
+	state.startCompSelected = 1
+	state.startCompLoading = false
+	state.startCompMessage = nil
+	state.startCompTriggerPos = nil
+	state.startCompCursorByte = nil
+end
+
+function start_page.start_comp_sync(state: State)
+	local prompt = state.startPrompt or ""
+	if state.startCompDismissed ~= nil and state.startCompDismissed == prompt then
+		start_page.start_comp_clear(state)
+		return
+	end
+	local cursor = util.utf16_clamp(prompt, state.startPromptCursor)
+	local byte_cursor = util.utf16_to_byte(prompt, cursor)
+	local prefix = string.sub(prompt, 1, byte_cursor)
+	local pos, trig, query = start_page.start_comp_token(prefix)
+	if not pos or not trig then
+		start_page.start_comp_clear(state)
+		return
+	end
+	local kind = if trig == "/" then "skill" else "file"
+	state.startCompKind = kind
+	state.startCompQuery = query
+	state.startCompTriggerPos = pos
+	state.startCompCursorByte = byte_cursor
+	if kind == "skill" then
+		start_page.start_load_skills(state)
+		local q = string.lower(query)
+		local items: { any } = {}
+		for _, skill in (state.startSkills or {}) do
+			local label = tostring(skill.label or "")
+			if q == "" or string.find(string.lower(label), q, 1, true) ~= nil then
+				table.insert(items, skill)
+				if #items >= 50 then
+					break
+				end
+			end
+		end
+		state.startCompItems = items
+		state.startCompLoading = false
+		state.startCompMessage = if #items == 0
+			then (if #(state.startSkills or {}) == 0 then "No skills found under ~/.agents/skills" else "No matching skills")
+			else nil
+		state.startCompSelected = math.clamp(state.startCompSelected or 1, 1, math.max(#items, 1))
+		return
+	end
+	local root = start_page.start_repo_root(state, state.startRepo)
+	if state.startClones == nil then
+		state.startCompItems = {}
+		state.startCompLoading = true
+		state.startCompMessage = "Scanning local repositories…"
+		start_page.start_scan_clones(state)
+		return
+	end
+	if not root then
+		state.startCompItems = {}
+		state.startCompLoading = false
+		state.startCompMessage = if state.startRepo ~= ""
+			then "No local clone for " .. util.safe_text(state.startRepo, 120) .. ". Clone it first to attach files."
+			else "Follow a repository first to attach files."
+		return
+	end
+	local function show_files()
+		local files = if state.startFilesRoot == root and type(state.startFiles) == "table" then state.startFiles else {}
+		local q = string.lower(query)
+		local items: { any } = {}
+		for _, path in files do
+			local lower = string.lower(path)
+			if q == "" or string.find(lower, q, 1, true) ~= nil then
+				table.insert(items, {
+					label = path,
+					value = path,
+					detail = if string.find(lower, "/" .. q, 1, true) ~= nil then "path match" else "",
+					icon = "file",
+				})
+				if #items >= 60 then
+					break
+				end
+			end
+		end
+		state.startCompItems = items
+		state.startCompLoading = state.startFileLoadingRoot == root
+		state.startCompMessage = if state.startFilesError and state.startFilesError ~= ""
+			then "Could not list files: " .. util.safe_text(state.startFilesError, 140)
+			elseif state.startCompLoading and #items == 0
+			then "Loading files…"
+			elseif #items == 0
+			then "No matching files"
+			else nil
+		state.startCompSelected = math.clamp(state.startCompSelected or 1, 1, math.max(#items, 1))
+	end
+	if state.startFilesRoot == root and type(state.startFiles) == "table" then
+		show_files()
+		return
+	end
+	state.startCompItems = {}
+	state.startCompLoading = true
+	state.startCompMessage = "Loading files…"
+	start_page.start_load_files(state, root, function()
+		if state.mode == "start" and state.startCompKind == "file" then
+			start_page.start_comp_sync(state)
+			state.cx:render()
+		end
+	end)
+end
+
+function start_page.start_comp_move(state: State, delta: number): boolean
+	if not state.startCompKind then
+		return false
+	end
+	local items = state.startCompItems or {}
+	if #items == 0 then
+		return true
+	end
+	local idx = math.clamp(state.startCompSelected or 1, 1, #items)
+	state.startCompSelected = math.clamp(idx + delta, 1, #items)
+	return true
+end
+
+function start_page.start_comp_apply(state: State)
+	local kind = state.startCompKind
+	local item = (state.startCompItems or {})[state.startCompSelected or 1]
+	if not kind or not item then
+		return false
+	end
+	local prompt = state.startPrompt or ""
+	local cursor = util.utf16_clamp(prompt, state.startPromptCursor)
+	local byte_cursor = util.utf16_to_byte(prompt, cursor)
+	local pos = state.startCompTriggerPos or 0
+	local before = if pos > 0 then string.sub(prompt, 1, pos - 1) else ""
+	local after = string.sub(prompt, byte_cursor + 1)
+	local insert = if kind == "skill"
+		then util.format_skill_invoke(item.value) .. " "
+		else "@" .. tostring(item.value or "") .. " "
+	local next_text = before .. insert .. after
+	local limit = max_len_for("startPrompt")
+	if #next_text > limit then
+		next_text = util.truncate_utf8(next_text, limit)
+	end
+	state.startPrompt = next_text
+	state.startPromptCursor = util.utf16_clamp(next_text, util.byte_to_utf16(next_text, #before + #insert))
+	state.startCompDismissed = nil
+	start_page.start_comp_clear(state)
+	state.focus = "startPrompt"
+	local cx = state.cx
+	if FIELD_IDS.startPrompt then
+		cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+	end
+	return true
+end
+
+function start_page.start_comp_open(state: State, kind: string)
+	local cx = state.cx
+	if state.mode ~= "start" or (state.startMode or "worktree") ~= "worktree" then
+		return
+	end
+	local trigger = if kind == "skill" then "/" else "@"
+	local prompt = state.startPrompt or ""
+	local cursor = util.utf16_clamp(prompt, state.startPromptCursor)
+	local byte_cursor = util.utf16_to_byte(prompt, cursor)
+	local before = string.sub(prompt, 1, byte_cursor)
+	local after = string.sub(prompt, byte_cursor + 1)
+	local prepend_space = if before ~= "" and not string.match(before, "[%s]$") then " " else ""
+	local insert = prepend_space .. trigger
+	local next_text = before .. insert .. after
+	local limit = max_len_for("startPrompt")
+	if #next_text > limit then
+		next_text = util.truncate_utf8(next_text, limit)
+	end
+	state.startPrompt = next_text
+	state.startPromptCursor = util.utf16_clamp(next_text, util.byte_to_utf16(next_text, #before + #insert))
+	state.startCompDismissed = nil
+	state.startCompSelected = 1
+	state.focus = "startPrompt"
+	if FIELD_IDS.startPrompt then
+		cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+	end
+	start_page.start_comp_sync(state)
 	cx:render()
 end
 
@@ -2556,6 +3289,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 		return
 	end
 	local note = util.trim(state.nwNote or "")
+	start_page.record_recent_repo(state, entry.repo)
 	local provider = providers.combine(state.nwProvider, state.nwSandboxed == true)
 	local model = providers.normalize_model(provider, state.nwModel)
 	state.nwBusy = true
@@ -2607,8 +3341,16 @@ local function create_new_worktree(state: State, open_after: boolean)
 			map[key] = meta
 			worktree.write_meta_map(map)
 			state.nwBusy = false
+			local seed_prompt = util.trim(state.nwSeedPrompt or "")
+			state.nwSeedPrompt = nil
 			if open_after then
-				request_open_worktree(state, { repo = entry.repo, number = 0, kind = "worktree" }, path, branch, nil)
+				request_open_worktree(
+					state,
+					{ repo = entry.repo, number = 0, kind = "worktree" },
+					path,
+					branch,
+					if seed_prompt ~= "" then seed_prompt else nil
+				)
 			end
 			cx:toast("success", if open_after then "Worktree created; opening tab" else "Worktree created", branch .. " · " .. path)
 			state.mode = "list"
@@ -3778,8 +4520,8 @@ end
 
 local function open_settings(state: State)
 	local cx = state.cx
+	state.returnMode = if state.mode == "start" then "start" else "list"
 	state.mode = "settings"
-	state.returnMode = "list"
 	state.settingsReposText = table.concat(state.repos, "\n")
 	state.settingsRootsText = table.concat(state.cloneRoots, "\n")
 	-- Read live: another VM (or a hand edit) may have changed it since init.
@@ -3834,7 +4576,7 @@ end
 
 local function open_picker(state: State)
 	local cx = state.cx
-	state.pickerReturn = if state.mode == "settings" then "settings" else "list"
+	state.pickerReturn = if state.mode == "settings" then "settings" elseif state.mode == "start" then "start" else "list"
 	state.mode = "picker"
 	state.pickerDirty = false
 	state.pickerQuery = ""
@@ -3870,12 +4612,23 @@ local function picker_back(state: State)
 	state.pickerDirty = false
 	state.pickerGen += 1
 	state.pickerLoading = false
-	state.mode = state.pickerReturn or "list"
+	local target = state.pickerReturn or "list"
+	state.pickerReturn = "list"
+	state.mode = target
 	state.focus = nil
-	if state.mode == "settings" then
+	if target == "settings" then
 		state.settingsReposText = table.concat(state.repos, "\n")
 		if dirty then
 			state.settingsDirty = true
+		end
+	elseif target == "start" then
+		if dirty then
+			refresh_list(state, true, true)
+		end
+		cx:frame({ { "focus", tern.json.null } })
+		if start_page.start_enter then
+			start_page.start_enter(state)
+			return
 		end
 	else
 		state.selectedKey = nil
@@ -4003,6 +4756,21 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 	if not field then
 		return false
 	end
+	if field == "startPrompt" and state.startCompKind then
+		if key.name == "escape" then
+			state.startCompDismissed = state.startPrompt or ""
+			start_page.start_comp_clear(state)
+			return true
+		elseif key.name == "up" then
+			return start_page.start_comp_move(state, -1)
+		elseif key.name == "down" then
+			return start_page.start_comp_move(state, 1)
+		elseif (key.name == "enter" and not key.shift) or (key.name == "tab" and not key.shift) then
+			if start_page.start_comp_apply(state) then
+				return true
+			end
+		end
+	end
 	if key.name == "escape" then
 		focus_field(state, cx, nil)
 		return true
@@ -4025,11 +4793,137 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 		return false
 	end
 	local multiline = field == "comment" or field == "settingsRepos" or field == "settingsRoots" or field == "startPrompt"
+	if field == "startPrompt" then
+		local cur = get_field_text(state, field)
+		local cursor = util.utf16_clamp(cur, state.startPromptCursor)
+		local byte_cursor = util.utf16_to_byte(cur, cursor)
+		local function prompt_changed(text: string, next_cursor: number)
+			set_field_text(state, field, text)
+			state.startPromptCursor = util.utf16_clamp(text, next_cursor)
+			update_field_after_change(state, field)
+			state.startCompDismissed = nil
+			start_page.start_comp_sync(state)
+		end
+		local function insert_text(raw: string)
+			if raw == "" then
+				return
+			end
+			if #raw > 8192 then
+				raw = string.sub(raw, 1, 8192)
+			end
+			local clean = util.safe_text(raw, true)
+			clean = string.gsub(clean, "\r\n?", "\n")
+			if clean == "" then
+				return
+			end
+			local limit = max_len_for(field)
+			local before = string.sub(cur, 1, byte_cursor)
+			local after = string.sub(cur, byte_cursor + 1)
+			local room = limit - (#before + #after)
+			if room <= 0 then
+				return
+			end
+			if #clean > room then
+				clean = util.truncate_utf8(clean, room)
+			end
+			if clean == "" then
+				return
+			end
+			local next_text, next_cursor = util.utf16_splice(cur, cursor, cursor, clean)
+			prompt_changed(next_text, next_cursor)
+		end
+		if key.name == "enter" then
+			if key.shift then
+				insert_text("\n")
+			else
+				focus_field(state, cx, nil)
+				start_submit(state)
+			end
+			return true
+		elseif key.name == "left" then
+			state.startPromptCursor = util.utf16_prev(cur, cursor)
+			return true
+		elseif key.name == "right" then
+			state.startPromptCursor = util.utf16_next(cur, cursor)
+			return true
+		elseif key.name == "home" then
+			local line_start = 0
+			for i = byte_cursor, 1, -1 do
+				if string.byte(cur, i) == 10 then
+					line_start = i
+					break
+				end
+			end
+			state.startPromptCursor = util.byte_to_utf16(cur, line_start)
+			return true
+		elseif key.name == "end" then
+			local nl = string.find(cur, "\n", byte_cursor + 1, true)
+			local end_byte = if nl then nl - 1 else #cur
+			state.startPromptCursor = util.byte_to_utf16(cur, end_byte)
+			return true
+		elseif key.name == "up" or key.name == "down" then
+			local line_start = 0
+			for i = byte_cursor, 1, -1 do
+				if string.byte(cur, i) == 10 then
+					line_start = i
+					break
+				end
+			end
+			local col = util.utf16_len(string.sub(cur, line_start + 1, byte_cursor))
+			local target_byte = byte_cursor
+			if key.name == "up" then
+				if line_start > 0 then
+					local prev_end = line_start - 1
+					local prev_start = 0
+					for i = prev_end, 1, -1 do
+						if string.byte(cur, i) == 10 then
+							prev_start = i
+							break
+						end
+					end
+					local text = string.sub(cur, prev_start + 1, prev_end)
+					local units = math.min(col, util.utf16_len(text))
+					target_byte = prev_start + util.utf16_to_byte(text, units)
+				end
+			else
+				local nl = string.find(cur, "\n", byte_cursor + 1, true)
+				if nl then
+					local next_end = string.find(cur, "\n", nl + 1, true)
+					local end_pos = if next_end then next_end - 1 else #cur
+					local text = string.sub(cur, nl + 1, end_pos)
+					local units = math.min(col, util.utf16_len(text))
+					target_byte = nl + util.utf16_to_byte(text, units)
+				end
+			end
+			state.startPromptCursor = util.byte_to_utf16(cur, target_byte)
+			return true
+		elseif key.name == "backspace" then
+			if cursor > 0 then
+				local from = util.utf16_prev(cur, cursor)
+				local next_text, next_cursor = util.utf16_splice(cur, from, cursor, "")
+				prompt_changed(next_text, next_cursor)
+			end
+			return true
+		elseif key.name == "delete" then
+			if cursor < util.utf16_len(cur) then
+				local to = util.utf16_next(cur, cursor)
+				local next_text, next_cursor = util.utf16_splice(cur, cursor, to, "")
+				prompt_changed(next_text, next_cursor)
+			end
+			return true
+		end
+		local typed = key.text
+		if (key.name == "space" or key.name == "paste") and (typed == nil or typed == "") then
+			typed = " "
+		end
+		if typed and typed ~= "" and not key.alt then
+			insert_text(typed)
+			return true
+		end
+		return false
+	end
 	if key.name == "enter" then
-		if field == "startPrompt" and not key.shift then
-			focus_field(state, cx, nil)
-			start_submit(state)
-		elseif multiline then
+		if multiline then
 			local cur = get_field_text(state, field)
 			if #cur < max_len_for(field) then
 				set_field_text(state, field, cur .. "\n")
@@ -4231,7 +5125,9 @@ local function handle_detail_key(state: State, key: Key, cx: BlockCx): boolean
 end
 
 local function leave_settings(state: State, cx: BlockCx)
-	state.mode = "list"
+	local target = state.returnMode or "list"
+	state.returnMode = "list"
+	state.mode = target
 	state.focus = nil
 	state.selectedKey = nil
 	state.err = nil
@@ -4240,6 +5136,12 @@ local function leave_settings(state: State, cx: BlockCx)
 	cx:frame({ { "focus", tern.json.null } })
 	if dirty then
 		refresh_list(state, true, true)
+	end
+	if target == "start" then
+		if start_page.start_enter then
+			start_page.start_enter(state)
+			return
+		end
 	end
 	cx:render()
 end
@@ -4454,24 +5356,27 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		arm_poll(state, POLL_MS)
 	elseif act == "start.go" then
 		start_submit(state)
-	elseif act == "start.nextMode" then
-		local modes = { "worktree", "pr", "repo" }
-		local cur = state.startMode or "worktree"
-		local next_mode = "worktree"
-		for i, m in modes do
-			if m == cur then
-				next_mode = modes[(i % #modes) + 1]
-				break
+	elseif act == "start.mode" and type(value) == "string" then
+		if value == "pr" or value == "worktree" or value == "repo" then
+			state.startMode = value
+			state.startError = nil
+			state.startRepoOpen = false
+			state.startRepoQuery = ""
+			state.startRepoActive = nil
+			start_page.start_comp_clear(state)
+			state.startCompDismissed = nil
+			state.focus = "startPrompt"
+			if FIELD_IDS.startPrompt then
+				cx:frame({ { "focus", FIELD_IDS.startPrompt } })
 			end
-		end
-		state.startMode = next_mode
-		cx:render()
-	elseif type(act) == "string" and string.sub(act, 1, 11) == "start.mode=" then
-		local mode = string.sub(act, 12)
-		if mode == "pr" or mode == "worktree" or mode == "repo" then
-			state.startMode = mode
 			cx:render()
 		end
+	elseif act == "start.skills" then
+		start_page.start_comp_open(state, "skill")
+	elseif act == "start.files" then
+		start_page.start_comp_open(state, "file")
+	elseif act == "start.recent" and type(value) == "string" then
+		start_page.start_select_repo(state, value)
 	elseif act == "newWorktree" then
 		open_new_worktree(state)
 	elseif act == "newWorktree.back" then
@@ -4826,6 +5731,43 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		diff_handle_event(state, ev, cx)
 		return
 	end
+	if ev.ev == "toggle" and type(ev.open) == "boolean" and ev.open == true and state.focus then
+		state.focus = nil
+		cx:frame({ { "focus", tern.json.null } })
+	end
+	if ev.ev == "change" and type(ev.id) == "string" and ends_with(ev.id, "startRepo") then
+		if type(ev.value) == "string" then
+			start_page.start_select_repo(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "toggle" and type(ev.id) == "string" and ends_with(ev.id, "startRepo") then
+		if type(ev.open) == "boolean" then
+			if ev.open then
+				start_page.start_repo_open(state)
+			elseif state.startRepoOpen then
+				start_page.start_repo_close(state)
+			end
+		end
+		return
+	end
+	if state.mode == "start" and (ev.ev == "select" or ev.ev == "activate")
+		and type(ev.id) == "string" and ends_with(ev.id, "startcomp")
+		and type(ev.item) == "string" then
+		local idx = tonumber(string.match(ev.item, "%.c(%d+)$") or "")
+		if idx then
+			state.startCompSelected = idx
+			if ev.ev == "activate" then
+				start_page.start_comp_apply(state)
+			end
+			state.focus = "startPrompt"
+			if FIELD_IDS.startPrompt then
+				cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+			end
+			cx:render()
+		end
+		return
+	end
 	if ev.ev == "change" and ends_with(ev.id, "nwRepo") then
 		if type(ev.value) == "string" then
 			new_worktree_select_repo(state, ev.value)
@@ -5044,10 +5986,65 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 end
 
 local function block_key(state: State, key: Key, cx: BlockCx): boolean?
-	if state.focus then
+	if state.focus and not (state.mode == "start" and state.startRepoOpen) then
 		return handle_focus_key(state, key, cx)
 	end
 	if state.mode == "start" then
+		if state.startRepoOpen then
+			local k = key.name
+			if k == "escape" then
+				start_page.start_repo_close(state)
+				return true
+			elseif k == "up" then
+				if start_page.start_repo_move_active(state, -1) then
+					cx:render()
+				end
+				return true
+			elseif k == "down" then
+				if start_page.start_repo_move_active(state, 1) then
+					cx:render()
+				end
+				return true
+			elseif k == "enter" then
+				if state.startRepoActive then
+					start_page.start_select_repo(state, state.startRepoActive)
+				else
+					start_page.start_repo_close(state)
+				end
+				return true
+			elseif k == "backspace" then
+				state.startRepoQuery = remove_last_char(state.startRepoQuery or "")
+				start_page.start_repo_sync_active(state)
+				cx:render()
+				return true
+			elseif k == "tab" then
+				return true
+			else
+				local typed = key.text
+				if (k == "space" or k == "paste") and (typed == nil or typed == "") then
+					typed = " "
+				end
+				if typed and typed ~= "" and not key.ctrl and not key.meta and not key.alt then
+					typed = string.gsub(typed, "[\r\n]+", " ")
+					local q = (state.startRepoQuery or "") .. typed
+					if #q > 120 then
+						q = util.truncate_utf8(q, 120)
+					end
+					state.startRepoQuery = q
+					state.startRepoActive = nil
+					start_page.start_repo_sync_active(state)
+					cx:render()
+				end
+				return true
+			end
+		end
+		local k = key.name
+		local printable = key.text and key.text ~= "" and not key.ctrl and not key.meta and not key.alt
+		if printable or k == "enter" or k == "backspace" or k == "delete" or k == "left" or k == "right"
+			or k == "up" or k == "down" or k == "home" or k == "end" or k == "space" or k == "paste" or k == "tab" then
+			focus_field(state, cx, "startPrompt")
+			return handle_focus_key(state, key, cx)
+		end
 		return false
 	end
 	if state.mode == "diff" then
@@ -5215,11 +6212,45 @@ local def: BlockDef<State> = {
 		local allowed_repos = allowed_repo_set(state.repos)
 		state.startMode = "worktree"
 		state.startPrompt = ""
+		state.startPromptCursor = 0
 		state.startError = nil
+		state.startRepo = ""
+		state.startRepoChosen = false
+		state.startRepoOpen = false
+		state.startRepoQuery = ""
+		state.startRepoActive = nil
+		state.startSkills = nil
+		state.startClones = nil
+		state.startCloneList = {}
+		state.startCloneError = nil
+		state.startCloneGen = 0
+		state.startFilesRoot = nil
+		state.startFiles = nil
+		state.startFilesError = nil
+		state.startFileLoadingRoot = nil
+		state.startFilesGen = 0
+		state.startCompKind = nil
+		state.startCompQuery = ""
+		state.startCompItems = {}
+		state.startCompSelected = 1
+		state.startCompLoading = false
+		state.startCompMessage = nil
+		state.startCompDismissed = nil
+		state.startCompTriggerPos = nil
+		state.startCompCursorByte = nil
+		state.recentRepos = {}
+		state.nrReturn = "newWorktree"
 		state.itemsCache = load_items_cache(util.repos_signature(state.repos), allowed_repos)
 		reconcile_settled()
+		start_page.refresh_recent_repos(state)
+		state.startRepo = start_page.start_default_repo(state)
 		if start_mode then
+			state.focus = "startPrompt"
+			start_page.start_scan_clones(state)
 			cx:render()
+			if FIELD_IDS.startPrompt then
+				cx:frame({ { "focus", FIELD_IDS.startPrompt } })
+			end
 			return state
 		end
 		local bucket = current_bucket(state)

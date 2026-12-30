@@ -2664,6 +2664,123 @@ test("active_items_hide_settled_worktrees", function()
 	end
 end)
 
+-- Start-page helpers --------------------------------------------------------
+
+test("utf16_offsets_and_splice", function()
+	local s = "a😀é\nz"
+	eq(util.utf16_len(s), 6, "len")
+	eq(util.utf16_to_byte(s, 1), 1, "after a")
+	eq(util.utf16_to_byte(s, 3), 5, "after emoji")
+	eq(util.byte_to_utf16(s, 5), 3, "emoji bytes to units")
+	eq(util.utf16_clamp(s, 99), 6, "clamp high")
+	eq(util.utf16_clamp(s, -3), 0, "clamp low")
+	eq(util.utf16_clamp(s, nil), 6, "clamp nil")
+	eq(util.utf16_align(s, 2), 1, "align surrogate down")
+	eq(util.utf16_prev(s, 3), 1, "prev skips emoji")
+	eq(util.utf16_next(s, 1), 3, "next skips emoji")
+	eq(util.utf16_prev(s, 0), 0, "prev at zero")
+	eq(util.utf16_next(s, 6), 6, "next at end")
+	local out, caret = util.utf16_splice(s, 1, 3, "X")
+	eq(out, "aXé\nz", "splice replaces emoji")
+	eq(caret, 2, "splice caret")
+	local inserted, caret2 = util.utf16_splice("ab", 1, 1, "😀")
+	eq(inserted, "a😀b", "splice insert emoji")
+	eq(caret2, 3, "caret after emoji")
+	local removed, caret3 = util.utf16_splice("a😀b", 3, 1, "")
+	eq(removed, "ab", "splice backwards range")
+	eq(caret3, 1, "caret after delete")
+	eq(util.utf16_len(""), 0, "empty len")
+	eq(util.utf16_to_byte("", 3), 0, "empty to byte")
+	eq(util.utf16_splice(nil, 0, 0, "hi"), "hi", "nil source splice")
+end)
+
+test("summarize_line_collapses_and_bounds", function()
+	eq(util.summarize_line("  first\n\tsecond   line  ", 120), "first second line", "collapse")
+	eq(util.summarize_line("a\r\nb", 120), "a b", "crlf")
+	eq(util.summarize_line("😀😀😀😀", 2), "😀😀", "codepoint bound")
+	eq(util.summarize_line("😀😀😀", 2), "😀😀", "emoji not split")
+	eq(util.summarize_line("abc", 0), "", "zero limit")
+	eq(util.summarize_line(nil, 10), "", "nil text")
+	eq(#util.summarize_line(string.rep("word ", 100), 120) <= 120, true, "bounded length")
+	eq(string.find(util.summarize_line("one\ntwo\nthree", 120), "\n", 1, true), nil, "single line")
+end)
+
+test("recent_repos_parse_and_push", function()
+	local parsed = util.parse_recent_repos({
+		"acme/one",
+		"ACME/ONE",
+		"No project",
+		"bad",
+		"-x/repo",
+		"acme/two",
+		"acme/one",
+		123,
+	}, 2)
+	eq(#parsed, 2, "deduped and capped")
+	eq(parsed[1], "acme/one", "keeps first casing")
+	eq(parsed[2], "acme/two", "keeps second")
+	eq(#util.parse_recent_repos("nope"), 0, "non-table")
+	eq(#util.parse_recent_repos({ "acme/one" }, 0), 0, "zero max")
+	local pushed = util.push_recent_repo({ "acme/two", "acme/one" }, "ACME/ONE", 12)
+	eq(pushed[1], "ACME/ONE", "moves existing to front")
+	eq(#pushed, 2, "no duplicate after push")
+	local pushed_bad = util.push_recent_repo({ "acme/one" }, "No project", 12)
+	eq(#pushed_bad, 1, "rejects No project")
+	local pushed_new = util.push_recent_repo({ "acme/one" }, "acme/new", 2)
+	eq(#pushed_new, 2, "cap after push")
+	eq(pushed_new[1], "acme/new", "new first")
+	eq(pushed_new[2], "acme/one", "keeps previous")
+end)
+
+test("start_repo_entries_merges_and_filters", function()
+	local followed = { "acme/one", "acme/two", "bad" }
+	local clones = {
+		{ repo = "acme/two", path = "/tmp/two" },
+		{ repo = "local/three", path = "/tmp/three" },
+		{ repo = "No project", path = "/tmp/x" },
+		{ repo = "acme/one", path = "/tmp/one" },
+	}
+	local recent = { "acme/two", "acme/one", "No project" }
+	local all = util.start_repo_entries(followed, clones, recent, nil)
+	eq(#all, 3, "merged count")
+	eq(all[1].repo, "acme/two", "recent first")
+	eq(all[1].recent, true, "recent flag")
+	eq(all[1].is_local, true, "local flag from clone")
+	eq(all[2].repo, "acme/one", "second recent")
+	eq(all[2].is_local, true, "followed also local clone")
+	eq(all[3].repo, "local/three", "clone appended")
+	eq(all[3].recent, false, "clone not recent")
+	eq(all[3].is_local, true, "clone is_local")
+	local filtered = util.start_repo_entries(followed, clones, recent, "THREE")
+	eq(#filtered, 1, "query filters")
+	eq(filtered[1].repo, "local/three", "query match")
+	local by_name = util.start_repo_entries(followed, clones, recent, "one")
+	eq(#by_name, 1, "name match")
+	eq(by_name[1].repo, "acme/one", "name match repo")
+	local none = util.start_repo_entries(followed, clones, recent, "zzz")
+	eq(#none, 0, "no match")
+	local empty = util.start_repo_entries(nil, nil, nil, nil)
+	eq(#empty, 0, "empty inputs")
+end)
+
+test("normalize_settled_rejects_placeholder_repo", function()
+	local base = {
+		path = "/tmp/demo/.worktrees/wt",
+		repo = "acme/demo",
+		repoRoot = "/tmp/demo",
+		displayName = "Demo",
+		settledAt = 100,
+		settledReason = "manual",
+	}
+	eq(worktree.normalize_settled(base) ~= nil, true, "valid record")
+	local no_project = table.clone(base)
+	no_project.repo = "No project"
+	eq(worktree.normalize_settled(no_project), nil, "No project rejected")
+	local bare = table.clone(base)
+	bare.repo = "demo"
+	eq(worktree.normalize_settled(bare), nil, "bare repo rejected")
+end)
+
 -- Runner ---------------------------------------------------------------------
 
 local filter = ...
