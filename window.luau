@@ -1174,7 +1174,9 @@ end)
 local PANEL_MOUNT_ID = "branch"
 local PANEL_UI_ENTRY = "branch"
 local PANEL_POLL_MS = 5000
-local PANEL_PR_TTL = 60
+-- Re-query a PR's state at most this often; terminal PRs (merged/closed) are
+-- never polled again unless a user action forces a refresh.
+local PANEL_PR_TTL = 300
 local PANEL_NOTICE_MS = 10000
 
 local branch_panel: any = {
@@ -1242,6 +1244,51 @@ local function panel_meta_pr(meta: any): any
 		reviewDecision = "",
 		checks = {},
 	}
+end
+
+-- When a PR is merged/closed via the Git Tasks pane (or elsewhere), worktree
+-- metadata records the terminal state before the branch panel's own GitHub
+-- query refreshes. Prefer that newer terminal state over a cached/OPEN PR so
+-- the sidebar updates on the next poll.
+local function panel_meta_override(ctx: any, pr: any): any
+	local stored = panel_meta_pr(if type(ctx) == "table" then ctx.meta else nil)
+	if not stored then
+		return nil
+	end
+	local stored_state = worktree.parse_pr_state(stored.state)
+	if stored_state ~= "MERGED" and stored_state ~= "CLOSED" then
+		return nil
+	end
+	local current_number = if type(pr) == "table" then tonumber(pr.number) else nil
+	local current_state = if type(pr) == "table" then worktree.parse_pr_state(pr.state) else nil
+	if current_number ~= nil and current_number ~= stored.number then
+		return nil
+	end
+	if current_state ~= nil and current_state ~= "" and current_state ~= "OPEN" then
+		return nil
+	end
+	if current_state == stored_state then
+		return nil
+	end
+	local out: any = {}
+	if type(pr) == "table" then
+		for k, v in pr do
+			out[k] = v
+		end
+	else
+		for k, v in stored do
+			out[k] = v
+		end
+	end
+	out.number = stored.number
+	out.state = stored_state
+	if (type(out.url) ~= "string" or out.url == "") and stored.url ~= "" then
+		out.url = stored.url
+	end
+	if (type(out.title) ~= "string" or out.title == "") and type(stored.title) == "string" then
+		out.title = stored.title
+	end
+	return out
 end
 
 local function panel_sync_meta(ctx: any, pr: any): ()
@@ -2225,18 +2272,38 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 			return
 		end
 		local meta_pr = panel_meta_pr(ctx.meta)
-		if not force_pr and branch_panel.pr_key == pr_key then
-			panel_publish()
-			panel_finish_refresh()
-			return
-		end
 		local cached = branch_panel.pr_cache[pr_key]
 		local cache_fresh = type(cached) == "table" and type(cached.at) == "number"
 			and (os.time() - cached.at) <= PANEL_PR_TTL
+		local current_state = if type(branch_panel.pr) == "table"
+			then worktree.parse_pr_state(branch_panel.pr.state) else nil
+		local terminal_pr = current_state == "MERGED" or current_state == "CLOSED"
+		if not force_pr and branch_panel.pr_key == pr_key then
+			local overridden = panel_meta_override(ctx, branch_panel.pr or meta_pr)
+			if overridden ~= nil then
+				branch_panel.pr = overridden
+				local over_state = worktree.parse_pr_state(overridden.state)
+				terminal_pr = over_state == "MERGED" or over_state == "CLOSED"
+				if cache_fresh then
+					branch_panel.pr_cache[pr_key] = { at = os.time(), pr = overridden, err = nil }
+				end
+				panel_publish()
+			end
+			-- Never re-query a merged/closed PR, and never stack a second
+			-- request on top of one already in flight for this branch.
+			if cache_fresh or terminal_pr or branch_panel.pr_loading == true then
+				panel_finish_refresh()
+				return
+			end
+		end
 		if not force_pr and cache_fresh then
 			local cached_pr = cached.pr
 			if cached_pr == nil then
 				cached_pr = panel_meta_pr(ctx.meta)
+			end
+			local overridden = panel_meta_override(ctx, cached_pr)
+			if overridden ~= nil then
+				cached_pr = overridden
 			end
 			branch_panel.pr_key = pr_key
 			branch_panel.pr = cached_pr
@@ -2258,6 +2325,9 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 		branch_panel.pr_loading = true
 		branch_panel.pr_gen += 1
 		local pgen = branch_panel.pr_gen
+		-- Mark the attempt now so the 5 s checkout poll cannot fire another
+		-- GitHub request while this one is still running.
+		branch_panel.pr_cache[pr_key] = { at = os.time(), pr = branch_panel.pr, err = branch_panel.pr_err }
 		panel_publish()
 		panel_finish_refresh()
 		gh.pr_summary_for_branch(ctx.repo, branch, function(pr: any, err: string?)

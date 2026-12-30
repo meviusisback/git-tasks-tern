@@ -550,6 +550,50 @@ local function sync_attached_meta(state: State, path: string, meta: any)
 	end
 end
 
+-- Propagates a merged/closed PR state into worktree metadata for the
+-- detail worktree and any worktree item tracking that PR number, so the
+-- sidebar branch panel (which reads metadata every poll) hears about a
+-- merge done from the Git Tasks pane.
+local function sync_pr_state_to_worktree_meta(state: State, item: any, pr_state: any)
+	if not item or type(item.number) ~= "number" or item.number <= 0 then
+		return
+	end
+	local st = worktree.parse_pr_state(pr_state)
+	if st == nil or st == "" then
+		return
+	end
+	local paths: { [string]: boolean } = {}
+	if type(state.detailWorktree) == "string" and state.detailWorktree ~= "" then
+		paths[state.detailWorktree] = true
+	end
+	for _, it in (state.items or {}) do
+		if it.kind == "worktree" and it.prNumber == item.number and type(it.path) == "string" and it.path ~= "" then
+			paths[it.path] = true
+		end
+	end
+	local payload: any = {
+		number = item.number,
+		state = st,
+		title = item.title,
+		url = item.url,
+	}
+	if type(item.headRefName) == "string" and item.headRefName ~= "" then
+		payload.headRefName = item.headRefName
+	end
+	for path in paths do
+		if worktree.get_meta(path) ~= nil then
+			local ok, updated = pcall(function()
+				return worktree.apply_pr_sync(path, payload, function(): boolean
+					return alive(state)
+				end)
+			end)
+			if ok and updated then
+				sync_attached_meta(state, path, updated)
+			end
+		end
+	end
+end
+
 -- ---------------------------------------------------------------------------
 -- Bounded, sanitized per-view-bucket item cache
 -- ---------------------------------------------------------------------------
@@ -4532,6 +4576,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 				state.pendingMerge = nil
 				state.err = nil
 				cx:toast("success", "Merged " .. util.item_ref(item) .. " (" .. method .. ")")
+				sync_pr_state_to_worktree_meta(state, item, "MERGED")
 				local path = state.detailWorktree
 				local base = tostring(item.baseRefName or "")
 				if base == "" and type(state.detailCheckout) == "table" then
