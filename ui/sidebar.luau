@@ -133,6 +133,7 @@ local function update(ui, model)
 				kind = if is_group then "group" else "thread",
 				collapsed = collapsed,
 				busy = busy,
+				canMove = item.canMove == true,
 				tab = item.tab,
 				title = tostring(item.title or "Thread"),
 				meta = tostring(item.meta or ""),
@@ -533,6 +534,12 @@ return {
 						disabled = true,
 					})
 				else
+					if info.canMove == true then
+						table.insert(rows, {
+							id = "move:" .. tostring(index) .. tab_suffix,
+							label = "Move to repo…",
+						})
+					end
 					table.insert(rows, {
 						id = "settle:" .. tostring(index) .. tab_suffix,
 						label = "Settle thread",
@@ -572,6 +579,8 @@ return {
 				ui.send("panel", "action", "item:" .. index_s)
 			elseif action == "unsettle" then
 				ui.send("panel", "action", "unsettle:" .. index_s)
+			elseif action == "move" then
+				ui.send("panel", "action", "moveThread:" .. index_s .. ":" .. (tab_s or ""))
 			end
 			return
 		end

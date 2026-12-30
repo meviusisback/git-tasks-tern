@@ -19,6 +19,8 @@ local THREAD_MAX_SETTLED = 20
 local THREAD_DIRTY_TTL_S = 12
 local thread_dirty_cache: { [string]: { dirty: boolean, at: number } } = {}
 local thread_dirty_inflight: { [string]: boolean } = {}
+local thread_move_gen = 0
+local thread_move_inflight: { [number]: number } = {}
 local THREAD_PROJECT_MISS_TTL_S = 60
 local thread_project_cache: { [string]: { repo: string, root: string, at: number } } = {}
 local thread_project_inflight: { [string]: boolean } = {}
@@ -547,6 +549,11 @@ local function agent_command_base(command: string?): string
 	end
 	local token = string.match(command, "^%s*(%S+)") or ""
 	return (string.match(token, "([^/]+)$") or token) .. ""
+end
+
+-- Shell single-quote for a value appended to an agent command line.
+local function shell_quote_arg(value: string): string
+	return "'" .. string.gsub(tostring(value), "'", "'\\''") .. "'"
 end
 
 -- Finds the OMP session a settled thread was running so unsettle can
@@ -1842,12 +1849,24 @@ local function panel_agent_active(cx: any, path: string): string
 			wt_paths[k] = true
 		end
 	end
+	-- Renamed worktree folders leave a symlink at the old path (kept in the
+	-- alias map) and pane cwds may keep reporting that old path. Resolve it to
+	-- the current worktree path before deciding which checkout an agent is in.
+	for old in meta_aliases do
+		if type(old) == "string" then
+			wt_paths[old] = true
+		end
+	end
+	local target = worktree.resolve_alias_path(path, meta_aliases)
 	for _, agent in agents do
 		if type(agent) == "table" then
 			local state = tostring(agent.state or "")
 			if state == "working" or state == "waiting_input" then
 				local cwd = panel_clean_cwd(agent.cwd)
-				if cwd and worktree.cwd_in_checkout(cwd, path, wt_paths) then
+				if cwd then
+					cwd = worktree.resolve_alias_path(cwd, meta_aliases)
+				end
+				if cwd and worktree.cwd_in_checkout(cwd, target, wt_paths) then
 					if state == "working" then
 						working = true
 					else
@@ -3219,12 +3238,18 @@ local function thread_resolve_project(cwd: string): { repo: string, root: string
 		return nil
 	end
 	thread_project_inflight[cwd] = true
-	git.toplevel(cwd, function(root: string?, err: string?)
-		if err or not root then
-			thread_project_inflight[cwd] = nil
-			thread_project_cache[cwd] = { repo = "", root = "", at = os.time() }
-			return
-		end
+		git.toplevel(cwd, function(root: string?, err: string?)
+			if err or not root then
+				thread_project_inflight[cwd] = nil
+				local had = thread_project_cache[cwd] ~= nil
+				thread_project_cache[cwd] = { repo = "", root = "", at = os.time() }
+				-- Let the sidebar see the confirmed non-git state so it can
+				-- offer Move to repo on that thread.
+				if not had and type(schedule_thread_refresh) == "function" then
+					schedule_thread_refresh()
+				end
+				return
+			end
 		local key = worktree.canonical_path(root)
 		git.detect_repo(key, function(repo: string?)
 			thread_project_inflight[cwd] = nil
@@ -3425,6 +3450,16 @@ local function build_thread_model(cx: any): any
 			if not hidden_settled then
 			local agent_state = tostring(agent_states_by_tab[tab.id] or "")
 			local tab_busy = tab.busy == true or agent_state == "working" or agent_state == "waiting_input"
+			-- Non-git conversations (cwd confirmed not in any repo) with an
+			-- agent can be moved into a fresh worktree of a chosen repo.
+			local can_move = false
+			if key == "" and cwd ~= "" and cwd ~= "/" and type(meta) ~= "table"
+				and (entry_path == nil or entry_path == "") and agent_state ~= "" then
+				local project_cache = thread_project_cache[cwd]
+				if type(project_cache) == "table" and project_cache.repo == "" then
+					can_move = true
+				end
+			end
 			-- Grouping is based only on the tab's own checkout. The focused
 			-- branch-panel context is deliberately not used here: clicking a
 			-- tab must not reclassify that tab into another project group.
@@ -3553,6 +3588,7 @@ local function build_thread_model(cx: any): any
 				active = is_active,
 				busy = tab_busy,
 				agentState = agent_state,
+				canMove = can_move,
 				dirty = dirty,
 			}
 			local dedupe_key = if type(entry_path) == "string" and entry_path ~= "" then entry_path else ""
@@ -3626,6 +3662,7 @@ local function build_thread_model(cx: any): any
 						active = row.active,
 						busy = row.busy,
 						agentState = row.agentState,
+						canMove = row.canMove == true,
 						dirty = row.dirty == true,
 					})
 				end
@@ -4028,6 +4065,382 @@ local function thread_agent_blocks(cx: any, item: any, verb: string): boolean
 	return true
 end
 
+local function thread_tab_exists(cx: any, tab_id: number): any?
+	if not cx or type(tab_id) ~= "number" then
+		return nil
+	end
+	local ok, tabs = pcall(function()
+		return cx.session:tabs()
+	end)
+	if not ok or type(tabs) ~= "table" then
+		return nil
+	end
+	for _, tab in tabs do
+		if type(tab) == "table" and tab.id == tab_id then
+			return tab
+		end
+	end
+	return nil
+end
+
+local function thread_tab_agent(cx: any, tab_id: number): any?
+	if not cx or type(tab_id) ~= "number" then
+		return nil
+	end
+	local ok_get, agents_cx = pcall(function()
+		return cx.agents
+	end)
+	if not ok_get or agents_cx == nil then
+		return nil
+	end
+	local ok, agents = pcall(function()
+		return agents_cx:list()
+	end)
+	if not ok or type(agents) ~= "table" then
+		return nil
+	end
+	local pane_tabs: { [any]: any } = {}
+	local ok_p, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_p and type(panes) == "table" then
+		for _, pane in panes do
+			if type(pane) == "table" and pane.pane ~= nil and pane.tab ~= nil then
+				pane_tabs[pane.pane] = pane.tab
+			end
+		end
+	end
+	local rank: { [string]: number } = { working = 4, waiting_input = 3, idle = 2, exited = 1 }
+	local best: any = nil
+	local best_rank = -1
+	for _, agent in agents do
+		if type(agent) == "table" and pane_tabs[agent.pane] == tab_id then
+			local state = tostring(agent.state or "")
+			local r = rank[state] or 0
+			if best == nil or r > best_rank then
+				best = agent
+				best_rank = r
+			end
+		end
+	end
+	return best
+end
+
+local function thread_clone_roots(): { string }
+	local roots = util.parse_root_array(tern.kv.get("cloneRoots"))
+	if roots and #roots > 0 then
+		return roots
+	end
+	return table.clone(util.DEFAULT_CLONE_ROOTS)
+end
+
+-- A non-git omp chat can continue in the new worktree by resuming its
+-- session file with the new directory passed explicitly. Other agents have
+-- no session handle in Tern and start a fresh conversation there.
+local function thread_move_resume_command(command: string?, session_file: any, new_path: string): string?
+	if type(command) ~= "string" or command == "" then
+		return nil
+	end
+	local base = agent_command_base(command)
+	if base ~= "omp" and base ~= "omp-sandboxed" and string.sub(base, 1, 4) ~= "omp-" then
+		return nil
+	end
+	if type(session_file) ~= "string" or session_file == "" or string.find(session_file, "[%c]") then
+		return nil
+	end
+	if string.sub(session_file, 1, 1) ~= "/" then
+		return nil
+	end
+	local resumed = command .. " --resume=" .. shell_quote_arg(session_file)
+	if new_path ~= "" and not string.find(new_path, "[%c]") then
+		resumed ..= " --cwd=" .. shell_quote_arg(new_path)
+	end
+	return resumed
+end
+
+local function thread_move_cleanup(tab_id: number, gen: number): ()
+	if thread_move_inflight[tab_id] == gen then
+		thread_move_inflight[tab_id] = nil
+	end
+end
+
+local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): ()
+	if unloaded or not cx then
+		return
+	end
+	if thread_move_inflight[tab_id] ~= nil then
+		return
+	end
+	local tab = thread_tab_exists(cx, tab_id)
+	if type(tab) ~= "table" then
+		thread_toast(cx, "error", "Thread is no longer open")
+		return
+	end
+	local agent = thread_tab_agent(cx, tab_id)
+	if type(agent) ~= "table" then
+		thread_toast(cx, "error", "No agent conversation in this thread")
+		return
+	end
+	if agent.state == "working" or agent.state == "waiting_input" or tab.busy == true then
+		thread_toast(cx, "warning", "Agent is working", "Wait for the agent to finish before moving the thread")
+		return
+	end
+	local cwd = panel_clean_cwd(item.cwd)
+	if not cwd then
+		thread_toast(cx, "error", "Thread has no working folder")
+		return
+	end
+	local repo_root = tostring(choice.root or "")
+	if repo_root == "" or string.find(repo_root, "[%c]") then
+		thread_toast(cx, "error", "Invalid repository")
+		return
+	end
+	local repo_label = if type(choice.repo) == "string" and choice.repo ~= ""
+		then worktree.safe_text(choice.repo, 200)
+		else worktree.safe_text(util.basename(repo_root), 200)
+	local title = worktree.safe_text(item.title or "", 80)
+	if title == "" or title == "Thread" then
+		title = worktree.initial_display_name("", repo_label)
+	end
+	local base_command = clean_command(if type(agent.command) == "string" then agent.command else nil)
+	if not base_command then
+		base_command = configured_agent_command(cx)
+	end
+	local session_file = if type(agent.omp_session_file) == "string" then agent.omp_session_file else nil
+	local old_pane = tonumber(tab.pane)
+	thread_move_gen += 1
+	local gen = thread_move_gen
+	thread_move_inflight[tab_id] = gen
+	local function guard(): boolean
+		return not unloaded and thread_move_gen == gen
+	end
+	local function finish_err(msg: string)
+		if not guard() then
+			return
+		end
+		thread_move_cleanup(tab_id, gen)
+		thread_toast(cx, "error", "Could not move thread", msg)
+	end
+	local function proceed(base: string?)
+		if not guard() then
+			return
+		end
+		local seed = table.concat({ repo_root, tostring(tab_id), cwd, title, tostring(tern.now()), tostring(gen) }, "|")
+		local short_id = string.sub(tostring(tern.sha256(seed)), 1, 8)
+		local preferred = worktree.provisional_branch(title, short_id)
+		local fallback = "wt/" .. short_id
+		worktree.choose_unique_branch(repo_root, preferred, fallback, guard, function(branch: string?, branch_err: string?)
+			if not guard() then
+				return
+			end
+			if branch_err or not branch then
+				finish_err(branch_err or "Could not pick a branch name")
+				return
+			end
+			git.create_isolated_worktree(repo_root, { short_id = short_id, branch = branch, base_ref = base, guard = guard }, function(new_path: string?, err: string?)
+				if not guard() then
+					return
+				end
+				if err or not new_path then
+					finish_err(err or "Could not create worktree")
+					return
+				end
+				local key = worktree.canonical_path(new_path)
+				if key == "" or not worktree.meta_key_ok(key) then
+					finish_err("Invalid worktree path")
+					return
+				end
+				local meta = worktree.new_meta({
+					repo = repo_label,
+					repoRoot = worktree.canonical_path(repo_root),
+					displayName = title,
+					nameSource = "auto",
+					provisionalBranch = true,
+					threadTitle = title,
+					createdAt = os.time(),
+				})
+				if meta then
+					local map = worktree.read_meta_map()
+					map[key] = meta
+					worktree.write_meta_map(map)
+				end
+				load_meta_cache()
+				tern.timer(0, function(live_cx: any)
+					if unloaded or not live_cx or thread_move_gen ~= gen then
+						thread_move_cleanup(tab_id, gen)
+						return
+					end
+					local resumed_command = thread_move_resume_command(base_command, session_file, key)
+					local launch_command = resumed_command or base_command
+					local created: any = nil
+					if launch_command then
+						local launch = { cwd = key, command = launch_command }
+						local ok_open, result = pcall(function()
+							return live_cx.layout:new_tab(launch)
+						end)
+						if ok_open and result ~= nil then
+							created = result
+						end
+					end
+					if created == nil then
+						local ok_plain, result = pcall(function()
+							return live_cx.layout:new_tab({ cwd = key })
+						end)
+						if ok_plain and result ~= nil then
+							created = result
+						end
+					end
+					if created == nil then
+						thread_move_cleanup(tab_id, gen)
+						thread_panel.model_sig = ""
+						thread_refresh(live_cx)
+						thread_toast(live_cx, "error", "Worktree created, but the thread could not be reopened", key)
+						return
+					end
+					local created_tab: number? = nil
+					pcall(function()
+						if live_cx.session ~= nil and type(live_cx.session.tab_of) == "function" then
+							created_tab = live_cx.session:tab_of(created)
+						end
+					end)
+					if created_tab and title ~= "" and live_cx.layout ~= nil and type(live_cx.layout.name_tab) == "function" then
+						local named = pcall(function()
+							live_cx.layout:name_tab(created_tab, title)
+						end)
+						if named then
+							auto_tab_names[created_tab] = title
+						end
+					end
+					local closed_old = false
+					local old_tab_now = thread_tab_exists(live_cx, tab_id)
+					if type(old_tab_now) == "table" then
+						local state_now = thread_item_agent_state(live_cx, { tab = tab_id })
+						if old_tab_now.busy ~= true and state_now ~= "working" and state_now ~= "waiting_input" then
+							thread_close_tab(live_cx, {
+								tab = tab_id,
+								pane = tonumber(old_tab_now.pane) or old_pane,
+							})
+							closed_old = true
+						end
+					end
+					if closed_old and live_cx.layout ~= nil and type(live_cx.layout.focus) == "function" then
+						pcall(function()
+							live_cx.layout:focus(created)
+						end)
+					end
+					thread_move_cleanup(tab_id, gen)
+					sync_after_open(live_cx)
+					refresh_window_titles(live_cx)
+					if created_tab and type(ensure_git_tasks_in_tab) == "function" then
+						pcall(ensure_git_tasks_in_tab, live_cx, created_tab)
+					end
+					thread_panel.model_sig = ""
+					thread_refresh(live_cx)
+					if type(panel_publish) == "function" then
+						pcall(panel_publish)
+					end
+					tern.timer(0, function(cx2: any)
+						if cx2 and not unloaded then
+							panel_refresh(cx2, { force_pr = false })
+						end
+					end)
+					local note = if resumed_command ~= nil
+						then nil
+						elseif launch_command ~= nil then "Started a fresh chat there"
+						else "Opened a shell there"
+					thread_toast(live_cx, "success", "Moved thread to " .. repo_label, note or key)
+					if not closed_old then
+						thread_toast(live_cx, "warning", "Old tab kept", "The old thread was still busy or could not be closed")
+					end
+				end)
+			end)
+		end)
+	end
+	git.detect_base_ref(repo_root, function(base: string?)
+		if not guard() then
+			return
+		end
+		proceed(base)
+	end)
+end
+
+local function thread_move_prompt(cx: any, item: any): ()
+	if unloaded or not cx or type(item) ~= "table" then
+		return
+	end
+	if item.canMove ~= true then
+		return
+	end
+	if thread_agent_blocks(cx, item, "moving the thread") then
+		return
+	end
+	local tab_id = tonumber(item.tab)
+	if not tab_id then
+		return
+	end
+	if thread_move_inflight[tab_id] ~= nil then
+		return
+	end
+	local agent = thread_tab_agent(cx, tab_id)
+	if type(agent) ~= "table" then
+		thread_toast(cx, "error", "No agent conversation in this thread")
+		return
+	end
+	git.scan_clones(thread_clone_roots(), function(clones: any, scan_err: string?)
+		if unloaded then
+			return
+		end
+		local choices: { any } = {}
+		local seen: { [string]: boolean } = {}
+		if type(clones) == "table" then
+			for _, clone in clones do
+				if type(clone) == "table" and type(clone.path) == "string" then
+					local root = clone.path
+					if root ~= "" and not string.find(root, "[%c]") and not seen[root] then
+						seen[root] = true
+						local repo = if type(clone.repo) == "string" and clone.repo ~= "" then clone.repo else util.basename(root)
+						table.insert(choices, {
+							label = worktree.safe_text(repo, 200),
+							detail = worktree.safe_text(root, 500),
+							repo = repo,
+							root = root,
+						})
+					end
+				end
+			end
+		end
+		table.sort(choices, function(a: any, b: any): boolean
+			return tostring(a.label) < tostring(b.label)
+		end)
+		tern.timer(0, function(live_cx: any)
+			if unloaded or not live_cx then
+				return
+			end
+			if #choices == 0 then
+				thread_toast(live_cx, "error", "No local repositories to move to", scan_err or "Clone a repository in a clone folder first")
+				return
+			end
+			local pick_ok = pcall(function()
+				live_cx:pick({
+					placeholder = "Move thread to repository",
+					icon = "folder",
+					action = "move thread",
+					items = choices,
+				}):next(function(choice: any, _err: any, pick_cx: any)
+					if unloaded or type(choice) ~= "table" then
+						return
+					end
+					local use_cx = if pick_cx ~= nil then pick_cx else live_cx
+					thread_move_do(use_cx, item, tab_id, choice)
+				end)
+			end)
+			if not pick_ok then
+				thread_toast(live_cx, "error", "Could not open the repository picker")
+			end
+		end)
+	end)
+end
+
 local function thread_event(ev: any, cx: any): ()
 	if thread_panel.unloaded or type(ev) ~= "table" then
 		return
@@ -4049,6 +4462,11 @@ local function thread_event(ev: any, cx: any): ()
 		if not thread_agent_blocks(cx, close_item, "closing the tab") then
 			thread_close_tab(cx, close_item)
 		end
+		return
+	end
+	local move_item = thread_action_item(value, "moveThread:")
+	if move_item then
+		thread_move_prompt(cx, move_item)
 		return
 	end
 	local settle_item = thread_action_item(value, "settleThread:")
