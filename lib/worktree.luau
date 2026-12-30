@@ -325,11 +325,65 @@ for _, provider in providers.LIST do
 end
 
 -- True when a pane title is only a bare agent provider/wrapper command name
--- (e.g. "omp-sandboxed", "omp", "codex --sandbox workspace-write") rather than
--- a task-specific thread title.
+-- (e.g. "omp-sandboxed", "omp", "omp-2", "omp-sandboxed-3",
+-- "codex --sandbox workspace-write") rather than a task-specific thread title.
 function worktree.is_generic_agent_title(raw: any): boolean
 	local slug = worktree.folder_slug(raw, 40)
-	return slug ~= "" and GENERIC_AGENT_SLUGS[slug] == true
+	if slug == "" then
+		return false
+	end
+	if GENERIC_AGENT_SLUGS[slug] == true then
+		return true
+	end
+	local base = string.match(slug, "^(.-)%-%d+$")
+	return base ~= nil and GENERIC_AGENT_SLUGS[base] == true
+end
+
+local GENERIC_SHELL_SLUGS: { [string]: boolean } = {
+	sh = true,
+	bash = true,
+	zsh = true,
+	fish = true,
+	dash = true,
+	ash = true,
+	nu = true,
+	nushell = true,
+	pwsh = true,
+	powershell = true,
+	terminal = true,
+	shell = true,
+}
+
+-- True when a terminal pane title is only a shell name, a generic agent
+-- command, a bare 8-char hex worktree ID (e.g. "d74c0bc7"), or the basename
+-- of one of the checkout's current/historical paths.
+function worktree.is_generic_terminal_title(raw: any, paths: { string }?): boolean
+	local cleaned = worktree.clean_pane_title(raw, 80)
+	if cleaned == "" or string.find(cleaned, "[%w]") == nil then
+		return true
+	end
+	if worktree.is_generic_agent_title(cleaned) then
+		return true
+	end
+	local slug = worktree.folder_slug(cleaned, 40)
+	if slug == "" or GENERIC_SHELL_SLUGS[slug] == true then
+		return true
+	end
+	local low = string.lower(util.trim(cleaned))
+	if string.match(low, "^[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$") ~= nil then
+		return true
+	end
+	if type(paths) == "table" then
+		for _, p in paths do
+			if type(p) == "string" and p ~= "" then
+				local base = util.basename(worktree.canonical_path(p))
+				if base ~= "" and (string.lower(base) == low or worktree.folder_slug(base, 40) == slug) then
+					return true
+				end
+			end
+		end
+	end
+	return false
 end
 
 local function folder_name_ok(name: any): boolean
@@ -376,7 +430,7 @@ function worktree.folder_rename_allowed(meta: any, info: any): (boolean, string?
 	if not folder_name_ok(new_name) then
 		return false, "invalid folder name"
 	end
-	if GENERIC_AGENT_SLUGS[new_name] then
+	if worktree.is_generic_agent_title(new_name) then
 		return false, "generic agent title"
 	end
 	if new_name == old_name then

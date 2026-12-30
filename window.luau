@@ -1383,6 +1383,7 @@ local branch_panel: any = {
 	busy = false,
 	busy_label = "",
 	agent_active = "",
+	has_agent = false,
 	notice = nil,
 	notice_gen = 0,
 	notice_timer = nil,
@@ -1538,9 +1539,23 @@ local settle_runtime: any = {
 	active_blocked = {},
 }
 
+local panel_agent_active: any = nil
+
 local function pane_active(pane: any): boolean
-	return type(pane) == "table"
-		and (pane.busy == true or (pane.alert ~= nil and pane.alert ~= false))
+	if type(pane) ~= "table" or pane.kind == "plugin" then
+		return false
+	end
+	if pane.busy == true then
+		return true
+	end
+	-- Notification/completion badges set pane.alert on idle panes; only treat
+	-- explicit active-work/input states as blocking settlement.
+	if type(pane.alert) == "string" then
+		local low = string.lower(pane.alert)
+		return low == "working" or low == "waiting" or low == "waiting_input"
+			or low == "needs_input" or low == "input" or low == "running"
+	end
+	return false
 end
 
 local function settle_window_panes(cx: any, path: string, cb: (any?, string?) -> ())
@@ -1589,6 +1604,7 @@ local function settle_window_panes(cx: any, path: string, cb: (any?, string?) ->
 			local pane = entry.pane
 			table.insert(resolved_panes, {
 				pane = pane.pane,
+				kind = pane.kind,
 				resolved_cwd = resolved[entry.index],
 				title = pane.title,
 				program = pane.program,
@@ -1663,6 +1679,10 @@ local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, a
 					finish({ active = true, settled = meta.settledAt ~= nil, deleted = false }, nil, live_cx)
 					return
 				end
+			end
+			if type(panel_agent_active) == "function" and panel_agent_active(live_cx, path) ~= "" then
+				finish({ active = true, settled = meta.settledAt ~= nil, deleted = false }, nil, live_cx)
+				return
 			end
 			local closed = 0
 			if live_cx and live_cx.layout ~= nil and type(live_cx.layout.close) == "function" then
@@ -1767,12 +1787,19 @@ settle_scan = function(cx: any, opts: any): ()
 	end)
 end
 
+local panel_has_agent_pane: any = nil
+
 local function panel_run_settle(cx: any): ()
 	if branch_panel.busy then
 		return
 	end
 	local ctx = branch_panel.context
 	if type(ctx) ~= "table" or not worktree.meta_key_ok(ctx.path) then
+		return
+	end
+	if type(panel_has_agent_pane) == "function" and not panel_has_agent_pane(cx) then
+		panel_set_notice("info", "Only agent threads can be settled")
+		panel_publish()
 		return
 	end
 	local path = ctx.path
@@ -1804,7 +1831,7 @@ local function panel_run_settle(cx: any): ()
 			if err then
 				panel_set_notice("bad", tostring(err))
 			elseif result and result.active == true then
-				panel_set_notice("bad", "Thread has active work; stop or finish it before settling")
+				panel_set_notice("warn", "Thread has active work; stop or finish it before settling")
 			elseif result and result.cleanupScheduled == true then
 				settled_ok = true
 				panel_set_notice("ok", "Thread settled; cleanup runs after a few days")
@@ -1953,7 +1980,7 @@ local function thread_run_settle(cx: any, path: any): ()
 		end
 		if matches_branch then
 			local tone = if err then "bad"
-				elseif result and result.active == true then "bad"
+				elseif result and result.active == true then "warn"
 				elseif result and result.settled == true then "ok"
 				else "bad"
 			panel_set_notice(tone, text .. (if sub and sub ~= "" then "; " .. sub else ""))
@@ -1995,7 +2022,7 @@ local function panel_clean_cwd(raw: any): string?
 	return clean
 end
 
-local function panel_agent_active(cx: any, path: string): string
+panel_agent_active = function(cx: any, path: string): string
 	if not cx or path == "" then
 		return ""
 	end
@@ -2057,6 +2084,51 @@ local function panel_agent_active(cx: any, path: string): string
 		return "waiting_input"
 	end
 	return ""
+end
+
+panel_has_agent_pane = function(cx: any): boolean
+	if not cx then
+		return false
+	end
+	local ok_id, id = pcall(function()
+		return cx.session:focused()
+	end)
+	if not ok_id or type(id) ~= "number" then
+		return false
+	end
+	local ok_pane, pane = pcall(function()
+		return cx.session:pane(id)
+	end)
+	if not ok_pane or type(pane) ~= "table" then
+		return false
+	end
+	if pane.kind == "agent" then
+		return true
+	end
+	local tab_id = pane.tab
+	if type(tab_id) ~= "number" then
+		local ok_tab, mapped = pcall(function()
+			return cx.session:tab_of(id)
+		end)
+		if ok_tab and type(mapped) == "number" then
+			tab_id = mapped
+		end
+	end
+	if type(tab_id) ~= "number" then
+		return false
+	end
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok_panes or type(panes) ~= "table" then
+		return false
+	end
+	for _, candidate in panes do
+		if type(candidate) == "table" and candidate.tab == tab_id and candidate.kind == "agent" then
+			return true
+		end
+	end
+	return false
 end
 
 local function panel_focused_cwd(cx: any): string?
@@ -2256,7 +2328,7 @@ local function panel_build_model(): any
 		end
 	end
 	local settled_thread = type(ctx.meta) == "table" and ctx.meta.settledAt ~= nil
-	if type(ctx.meta) == "table" and not settled_thread and worktree.meta_key_ok(ctx.path) then
+	if type(ctx.meta) == "table" and not settled_thread and p.has_agent == true and worktree.meta_key_ok(ctx.path) then
 		local pos = #actions_out + 1
 		for i, action in actions_out do
 			if action.id == "open-folder" or action.id == "refresh" then
@@ -2453,6 +2525,7 @@ local function panel_set_inactive(): ()
 	branch_panel.pr_key = ""
 	branch_panel.pr_loading = false
 	branch_panel.agent_active = ""
+	branch_panel.has_agent = false
 	if branch_panel.poll_timer then
 		branch_panel.poll_timer:cancel()
 		branch_panel.poll_timer = nil
@@ -2621,8 +2694,10 @@ local function panel_refresh_now(cx: any, opts: any): ()
 	end
 	if branch_panel.context and branch_panel.context.cwd == cwd then
 		local agent_now = panel_agent_active(cx, tostring(branch_panel.context.path or ""))
-		if agent_now ~= branch_panel.agent_active then
+		local has_agent_now = panel_has_agent_pane(cx)
+		if agent_now ~= branch_panel.agent_active or has_agent_now ~= branch_panel.has_agent then
 			branch_panel.agent_active = agent_now
+			branch_panel.has_agent = has_agent_now
 			branch_panel.model_sig = ""
 			panel_publish()
 		end
@@ -2646,6 +2721,7 @@ local function panel_refresh_now(cx: any, opts: any): ()
 		branch_panel.pr_key = ""
 		branch_panel.pr_gen += 1
 		branch_panel.agent_active = ""
+		branch_panel.has_agent = false
 		panel_clear_notice()
 		panel_run_checkout(ctx, gen, force_pr)
 		tern.timer(0, function(live_cx: any)
@@ -2653,8 +2729,10 @@ local function panel_refresh_now(cx: any, opts: any): ()
 				return
 			end
 			local agent_now = panel_agent_active(live_cx, tostring(ctx.path or ""))
-			if agent_now ~= branch_panel.agent_active then
+			local has_agent_now = panel_has_agent_pane(live_cx)
+			if agent_now ~= branch_panel.agent_active or has_agent_now ~= branch_panel.has_agent then
 				branch_panel.agent_active = agent_now
+				branch_panel.has_agent = has_agent_now
 				branch_panel.model_sig = ""
 				panel_publish()
 			end
@@ -3160,11 +3238,11 @@ local function thread_tab_cwd(tab: any, panes: { any }): string
 	return worktree.thread_tab_cwd(tab, panes)
 end
 
--- The tab's live pane title (agent pane first, then terminal), the exact
--- string the pane header shows.
-local function thread_tab_pane_title(panes: any, tab_id: number): string
+-- The tab's live pane titles (agent pane, terminal pane), matching the
+-- strings shown in the pane headers.
+local function thread_tab_pane_titles(panes: any, tab_id: number): (string, string)
 	if type(panes) ~= "table" then
-		return ""
+		return "", ""
 	end
 	local agent_title = ""
 	local terminal_title = ""
@@ -3178,7 +3256,7 @@ local function thread_tab_pane_title(panes: any, tab_id: number): string
 			end
 		end
 	end
-	return if agent_title ~= "" then agent_title else terminal_title
+	return agent_title, terminal_title
 end
 
 local function worktree_titles_for_window(cx: any): { [string]: { title: string, rank: number } }
@@ -3201,9 +3279,23 @@ local function worktree_titles_for_window(cx: any): { [string]: { title: string,
 			local cwd = thread_tab_cwd(tab, panes)
 			local path, meta = lookup_worktree(cwd)
 			if path and type(meta) == "table" and meta.settledAt == nil then
-				local raw = thread_tab_pane_title(panes, tab.id)
-				local title = worktree.clean_pane_title(raw, 80)
-				if title ~= "" and string.find(title, "[%w]") ~= nil and not worktree.is_generic_agent_title(title) then
+				local agent_raw, terminal_raw = thread_tab_pane_titles(panes, tab.id)
+				local title = ""
+				if agent_raw ~= "" then
+					local cleaned = worktree.clean_pane_title(agent_raw, 80)
+					if cleaned ~= "" and string.find(cleaned, "[%w]") ~= nil
+						and not worktree.is_generic_agent_title(cleaned) then
+						title = cleaned
+					end
+				elseif terminal_raw ~= "" and meta.nameSource ~= "pr" then
+					local cleaned = worktree.clean_pane_title(terminal_raw, 80)
+					local paths = worktree.omp_session_paths(path, meta_aliases)
+					table.insert(paths, cwd)
+					if cleaned ~= "" and not worktree.is_generic_terminal_title(cleaned, paths) then
+						title = cleaned
+					end
+				end
+				if title ~= "" then
 					local rank = if tab.id == active then 2 else 0
 					local cur = out[path]
 					if not cur or rank > cur.rank then
@@ -3696,7 +3788,8 @@ local function reconcile_threads(cx: any): ()
 			local meta = entry.meta
 			if type(meta) == "table" and meta.settledAt ~= nil then
 				local target = path
-				local has_thread = false
+				local has_agent = false
+				local has_terminal = false
 				local plugins: { number } = {}
 				for _, row in pane_rows do
 					local pane = row.pane
@@ -3704,14 +3797,16 @@ local function reconcile_threads(cx: any): ()
 					if cwd ~= "" and target ~= ""
 						and (cwd == target or string.sub(cwd, 1, #target + 1) == target .. "/")
 						and worktree.cwd_in_checkout(cwd, target, wt_paths) then
-						if pane.kind == "terminal" or pane.kind == "agent" then
-							has_thread = true
+						if pane.kind == "agent" then
+							has_agent = true
+						elseif pane.kind == "terminal" then
+							has_terminal = true
 						elseif pane.kind == "plugin" then
 							table.insert(plugins, pane.pane)
 						end
 					end
 				end
-				if has_thread then
+				if has_agent then
 					local updated = worktree.update_meta(path, nil, function(m: any): any
 						m.settledAt = nil
 						m.settledReason = nil
@@ -3729,7 +3824,7 @@ local function reconcile_threads(cx: any): ()
 						settle_runtime.active_blocked[path] = nil
 						changed = true
 					end
-				else
+				elseif not has_terminal then
 					for _, id in plugins do
 						table.insert(close_panes, id)
 					end
@@ -3793,7 +3888,40 @@ local function build_thread_model(cx: any): any
 		if type(tab) == "table" and type(tab.id) == "number" then
 			local cwd = thread_tab_cwd(tab, panes)
 			local entry_path, meta, key, group_root = thread_match_project(cwd, entries_sorted)
-			local hidden_settled = type(meta) == "table" and meta.settledAt ~= nil
+			local agent_pane_title = ""
+			local terminal_pane_title = ""
+			local has_agent_pane = false
+			local has_terminal_pane = false
+			local is_start_tab = false
+			if type(panes) == "table" then
+				for _, pane in panes do
+					if type(pane) == "table" and pane.tab == tab.id then
+						if pane.kind == "agent" then
+							has_agent_pane = true
+						elseif pane.kind == "terminal" then
+							has_terminal_pane = true
+						elseif pane.kind == "plugin" then
+							local block_kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind or pane.program
+							if block_kind == "git-tasks.start" or tostring(pane.title or "") == "Git Tasks · start" then
+								is_start_tab = true
+							end
+						end
+						if type(pane.title) == "string" then
+							local pane_title_text = worktree.safe_text(pane.title, 80)
+							if pane_title_text ~= "" and pane.kind == "agent" and agent_pane_title == "" then
+								agent_pane_title = pane_title_text
+							elseif pane_title_text ~= "" and pane.kind == "terminal" and terminal_pane_title == "" then
+								terminal_pane_title = pane_title_text
+							end
+						end
+					end
+				end
+			end
+			-- Hide settled worktrees from Active unless the user opened a plain
+			-- terminal tab inside that checkout (keep it reachable without
+			-- unsettling the archived PR thread or treating it as an agent thread).
+			local settled_meta = type(meta) == "table" and meta.settledAt ~= nil
+			local hidden_settled = settled_meta and not (has_terminal_pane and not has_agent_pane)
 			if not hidden_settled then
 			local agent_state = tostring(agent_states_by_tab[tab.id] or "")
 			local tab_busy = tab.busy == true or agent_state == "working" or agent_state == "waiting_input"
@@ -3822,44 +3950,16 @@ local function build_thread_model(cx: any): any
 			if tab_name ~= "" and tab_name == meta_name and worktree.is_placeholder_name(meta) then
 				tab_name = ""
 			end
-			-- The sidebar row title is the tab's live pane title, exactly
-			-- what the pane header shows: the agent pane's title when there
-			-- is one, else the terminal pane's (stable regardless of which
-			-- pane is focused; tab.title is the focused pane's and flips to
-			-- e.g. the Git Tasks block's own title). Custom tab names and
-			-- worktree metadata (auto commit/dirty summaries, PR names) are
-			-- only fallbacks for panes with no title of their own.
+			-- Prefer a real (non-generic) agent pane title to match its header.
+			-- Without one (e.g. a terminal-only tab whose title is the shell's
+			-- folder/symlink basename such as "d74c0bc7"), prefer the tab name
+			-- and worktree metadata over the raw terminal title.
 			local _, hook_meta = lookup_worktree(cwd)
 			local hook_name = live_meta_name(hook_meta)
-			local agent_pane_title = ""
-			local terminal_pane_title = ""
-			local has_agent_pane = false
-			local is_start_tab = false
-			if type(panes) == "table" then
-				for _, pane in panes do
-					if type(pane) == "table" and pane.tab == tab.id then
-						if pane.kind == "agent" then
-							has_agent_pane = true
-						end
-						if pane.kind == "plugin" then
-							local block_kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind or pane.program
-							if block_kind == "git-tasks.start" or tostring(pane.title or "") == "Git Tasks · start" then
-								is_start_tab = true
-							end
-						end
-						if type(pane.title) == "string" then
-							local pane_title_text = worktree.safe_text(pane.title, 80)
-							if pane_title_text ~= "" and pane.kind == "agent" and agent_pane_title == "" then
-								agent_pane_title = pane_title_text
-							elseif pane_title_text ~= "" and pane.kind == "terminal" and terminal_pane_title == "" then
-								terminal_pane_title = pane_title_text
-							end
-						end
-					end
-				end
-			end
-			local pane_title = if agent_pane_title ~= "" then agent_pane_title else terminal_pane_title
-			local title = pane_title
+			local clean_agent_title = if agent_pane_title ~= "" and not worktree.is_generic_agent_title(agent_pane_title)
+				then agent_pane_title
+				else ""
+			local title = clean_agent_title
 			if title == "" then
 				title = tab_name
 			end
@@ -3868,6 +3968,12 @@ local function build_thread_model(cx: any): any
 			end
 			if title == "" then
 				title = meta_name
+			end
+			if title == "" then
+				title = agent_pane_title
+			end
+			if title == "" then
+				title = terminal_pane_title
 			end
 			if title == "" then
 				title = worktree.safe_text(tab.title or "", 80)
