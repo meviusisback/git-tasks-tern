@@ -36,6 +36,7 @@ local thread_panel = {
 local thread_refresh: any = nil
 local schedule_thread_refresh: any = nil
 local schedule_worktree_title_sync: any = nil
+local schedule_agent_finished_refresh: any = nil
 local thread_close_tab: any = nil
 local focus_after_settle: any = nil
 local thread_refresh_pending = false
@@ -229,8 +230,13 @@ local function create_tasks_split(cx: WindowCx, tab_id: number, target: number, 
 	return created
 end
 
+local meta_all: { [string]: any } = {}
 local meta_cache: { [string]: any } = {}
+local meta_entries: { { path: string, meta: any } } = {}
+local meta_entries_by_len: { { path: string, meta: any } } = {}
+local meta_entry_by_path: { [string]: { path: string, meta: any } } = {}
 local meta_aliases: { [string]: string } = {}
+local meta_batch_depth = 0
 local auto_tab_names: { [number]: string } = {}
 local last_meta_sig = ""
 local meta_loaded = false
@@ -343,28 +349,83 @@ local function load_meta_cache(): boolean
 	if not ok or type(raw) ~= "table" then
 		raw = {}
 	end
+	local all: { [string]: any } = {}
 	local cache: { [string]: any } = {}
+	local entries: { { path: string, meta: any } } = {}
+	local entry_by_path: { [string]: { path: string, meta: any } } = {}
 	local parts: { string } = {}
 	for k, v in raw do
 		if type(k) == "string" and type(v) == "table" then
 			local key = worktree.canonical_path(k)
 			if worktree.meta_key_ok(k) and key == k then
 				local norm = worktree.normalize_meta(v)
-				if norm and norm.displayName ~= "" then
-					cache[key] = norm
-					table.insert(parts, key .. "=" .. norm.displayName .. ":" .. tostring(norm.prNumber or ":nil") .. ":" .. tostring(norm.prState or ":nil"))
+				if norm then
+					all[key] = norm
+					local entry = { path = key, meta = norm }
+					table.insert(entries, entry)
+					entry_by_path[key] = entry
+					if norm.displayName ~= "" then
+						cache[key] = norm
+						table.insert(parts, key .. "=" .. norm.displayName .. ":" .. tostring(norm.prNumber or ":nil") .. ":" .. tostring(norm.prState or ":nil"))
+					end
 				end
 			end
 		end
 	end
 	table.sort(parts)
+	table.sort(entries, function(a, b)
+		return a.path < b.path
+	end)
+	local entries_by_len = table.clone(entries)
+	table.sort(entries_by_len, function(a, b)
+		return #a.path > #b.path
+	end)
 	local sig = table.concat(parts, "|")
 	local changed = not meta_loaded or sig ~= last_meta_sig
+	meta_all = all
 	meta_cache = cache
+	meta_entries = entries
+	meta_entries_by_len = entries_by_len
+	meta_entry_by_path = entry_by_path
 	meta_aliases = worktree.read_alias_map()
 	last_meta_sig = sig
 	meta_loaded = true
 	return changed
+end
+
+-- Refresh steps share one metadata snapshot per hook call so the KV map is
+-- read and normalized once instead of once per helper.
+local function ensure_meta_cache(): boolean
+	if meta_batch_depth > 0 and meta_loaded then
+		return false
+	end
+	return load_meta_cache()
+end
+
+local function with_meta_batch(fn: () -> (), meta_preloaded: boolean?): boolean
+	local outer = meta_batch_depth == 0
+	local changed = false
+	if outer and meta_preloaded ~= true then
+		changed = load_meta_cache()
+	end
+	meta_batch_depth += 1
+	local ok, err = pcall(fn)
+	meta_batch_depth -= 1
+	if not ok then
+		error(err, 0)
+	end
+	return changed
+end
+
+local function cached_meta_lookup(path: any): any?
+	local key = worktree.canonical_path(path)
+	if key == "" then
+		return nil
+	end
+	if next(meta_aliases) ~= nil then
+		key = worktree.resolve_alias_path(key, meta_aliases)
+	end
+	return meta_all[key]
 end
 
 local function lookup_worktree(cwd: any): (string?, any?)
@@ -435,12 +496,13 @@ local function sync_open_tabs(cx: WindowCx)
 end
 
 local function refresh_window_titles(cx: WindowCx?)
-	load_meta_cache()
-	if cx then
-		sync_open_tabs(cx)
-	else
-		pcall(tern.chrome.refresh)
-	end
+	with_meta_batch(function()
+		if cx then
+			sync_open_tabs(cx)
+		else
+			pcall(tern.chrome.refresh)
+		end
+	end)
 end
 
 local function schedule_meta_poll()
@@ -452,19 +514,22 @@ local function schedule_meta_poll()
 		if unloaded then
 			return
 		end
-		if load_meta_cache() and cx then
-			sync_open_tabs(cx)
-		end
-		if cx and settle_scan then
-			settle_scan(cx, {})
-		end
-		if cx and type(thread_refresh) == "function" then
-			thread_refresh(cx)
-		end
-		if cx and type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
-		schedule_meta_poll()
+		local changed = load_meta_cache()
+		with_meta_batch(function()
+			if changed and cx then
+				sync_open_tabs(cx)
+			end
+			if cx and settle_scan then
+				settle_scan(cx, {})
+			end
+			if cx and type(thread_refresh) == "function" then
+				thread_refresh(cx)
+			end
+			if cx and type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+			schedule_meta_poll()
+		end, true)
 	end)
 end
 
@@ -491,6 +556,10 @@ tern.on("window_start", function(cx: WindowCx)
 end)
 
 tern.on("agent_finished", function(_ev: any, cx: WindowCx)
+	if type(schedule_agent_finished_refresh) == "function" then
+		schedule_agent_finished_refresh(cx)
+		return
+	end
 	refresh_window_titles(cx)
 	if type(schedule_worktree_title_sync) == "function" then
 		schedule_worktree_title_sync()
@@ -1543,7 +1612,9 @@ local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, a
 		cb(nil, "already settling", nil)
 		return
 	end
-	local meta = worktree.get_meta(path)
+	local meta = if type(opts) == "table" and type(opts.meta) == "table"
+		then opts.meta
+		else worktree.get_meta(path)
 	if type(meta) ~= "table" then
 		cb(nil, "missing worktree metadata", nil)
 		return
@@ -1633,13 +1704,10 @@ local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, a
 	end)
 end
 
-settle_scan = function(cx: any, opts: any): ()
-	if branch_panel.unloaded or not cx then
-		return
-	end
+local function settle_scan_now(cx: any, opts: any): ()
 	local o = opts or {}
 	local only = if type(o.path) == "string" and o.path ~= "" then worktree.canonical_path(o.path) else nil
-	for _, entry in worktree.entries() do
+	for _, entry in meta_entries do
 		local path = entry.path
 		local meta = entry.meta
 		if only == nil or path == only then
@@ -1658,7 +1726,7 @@ settle_scan = function(cx: any, opts: any): ()
 					and not settle_runtime.inflight[path]
 					and not panel_busy_here then
 						settle_runtime.tried[path] = sig
-						settle_one(cx, path, { auto = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+						settle_one(cx, path, { auto = true, reason = reason, meta = meta }, function(result: any, err: string?, live_cx: any)
 						if branch_panel.unloaded then
 							return
 						end
@@ -1690,6 +1758,15 @@ settle_scan = function(cx: any, opts: any): ()
 	end
 end
 
+settle_scan = function(cx: any, opts: any): ()
+	if branch_panel.unloaded or not cx then
+		return
+	end
+	with_meta_batch(function()
+		settle_scan_now(cx, opts)
+	end)
+end
+
 local function panel_run_settle(cx: any): ()
 	if branch_panel.busy then
 		return
@@ -1717,7 +1794,7 @@ local function panel_run_settle(cx: any): ()
 	settle_runtime.tried[path] = nil
 	settle_runtime.active_blocked[path] = nil
 		local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
-		settle_one(cx, path, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+		settle_one(cx, path, { manual = true, reason = reason, meta = meta }, function(result: any, err: string?, live_cx: any)
 			if branch_panel.unloaded then
 				return
 			end
@@ -1833,7 +1910,7 @@ local function thread_run_settle(cx: any, path: any): ()
 	settle_runtime.tried[key] = nil
 	settle_runtime.active_blocked[key] = nil
 	local reason = worktree.settle_reason_for_pr(meta.prState) or "manual"
-	settle_one(cx, key, { manual = true, reason = reason }, function(result: any, err: string?, live_cx: any)
+		settle_one(cx, key, { manual = true, reason = reason, meta = meta }, function(result: any, err: string?, live_cx: any)
 		if branch_panel.unloaded then
 			return
 		end
@@ -1939,7 +2016,7 @@ local function panel_agent_active(cx: any, path: string): string
 	-- Worktrees live under <main>/.worktrees/<id>, so a prefix check would
 	-- count an agent working in a linked worktree as working on the main
 	-- checkout too. Only agents whose own checkout is `path` count.
-	load_meta_cache()
+	ensure_meta_cache()
 	local wt_paths: { [string]: boolean } = {}
 	for k in meta_cache do
 		if type(k) == "string" then
@@ -2035,7 +2112,7 @@ local function panel_focused_cwd(cx: any): string?
 end
 
 local function panel_context_for(cwd: string, cb: (any) -> ()): ()
-	load_meta_cache()
+	ensure_meta_cache()
 	local meta_path, meta = lookup_worktree(cwd)
 	if meta_path and meta then
 		local repo = if type(meta.repo) == "string" then meta.repo else ""
@@ -2515,10 +2592,7 @@ local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 	end)
 end
 
-panel_refresh = function(cx: any, opts: any): ()
-	if branch_panel.unloaded or not branch_panel.mounted or not cx then
-		return
-	end
+local function panel_refresh_now(cx: any, opts: any): ()
 	-- Do not poll the checkout mid-action: after commit the push is still
 	-- running, and publishing that intermediate state flips the button to
 	-- "Push" before the flow finishes and refreshes to the real result.
@@ -2585,6 +2659,15 @@ panel_refresh = function(cx: any, opts: any): ()
 				panel_publish()
 			end
 		end)
+	end)
+end
+
+panel_refresh = function(cx: any, opts: any): ()
+	if branch_panel.unloaded or not branch_panel.mounted or not cx then
+		return
+	end
+	with_meta_batch(function()
+		panel_refresh_now(cx, opts)
 	end)
 end
 
@@ -3404,37 +3487,61 @@ local function sync_worktree_titles(cx: any): ()
 	if unloaded or cx == nil then
 		return
 	end
-	load_meta_cache()
-	local desired = worktree_titles_for_window(cx)
-	local changed = false
-	for path, want in desired do
-		local meta = meta_cache[path]
-		if type(meta) == "table" and meta.nameSource ~= "manual" then
-			local title = want.title
-			local can_name = meta.nameSource ~= "pr"
-			if meta.threadTitle ~= title or (can_name and meta.displayName ~= title) then
-				local updated = worktree.update_meta(path, nil, function(m: any)
-					m.threadTitle = title
-					if m.nameSource ~= "manual" and m.nameSource ~= "pr" then
-						m.displayName = title
-						m.nameSource = "auto"
+	with_meta_batch(function()
+		ensure_meta_cache()
+		local desired = worktree_titles_for_window(cx)
+		local updates: { [string]: any } = {}
+		local folder_jobs: { any } = {}
+		local changed = false
+		for path, want in desired do
+			local meta = meta_cache[path]
+			if type(meta) == "table" and meta.nameSource ~= "manual" then
+				local title = want.title
+				local can_name = meta.nameSource ~= "pr"
+				local next_meta = meta
+				if meta.threadTitle ~= title or (can_name and meta.displayName ~= title) then
+					local copy = table.clone(meta)
+					copy.threadTitle = title
+					if copy.nameSource ~= "manual" and copy.nameSource ~= "pr" then
+						copy.displayName = title
+						copy.nameSource = "auto"
 					end
-					return m
-				end)
-				if updated then
-					meta_cache[path] = updated
-					meta = updated
-					changed = true
+					local norm = worktree.normalize_meta(copy)
+					if norm then
+						updates[path] = norm
+						next_meta = norm
+						changed = true
+					end
+				end
+				if next_meta.nameSource == "auto" then
+					table.insert(folder_jobs, { path = path, meta = next_meta, title = title })
 				end
 			end
-			if meta.nameSource == "auto" then
-				sync_worktree_folder(path, meta, title)
+		end
+		if changed then
+			local map = table.clone(meta_all)
+			for path, meta in updates do
+				if type(map[path]) == "table" then
+					map[path] = meta
+				end
+			end
+			worktree.write_meta_map(map)
+			for path, meta in updates do
+				meta_cache[path] = meta
+				meta_all[path] = meta
+				local entry = meta_entry_by_path[path]
+				if entry then
+					entry.meta = meta
+				end
 			end
 		end
-	end
-	if changed then
-		refresh_window_titles(cx)
-	end
+		for _, job in folder_jobs do
+			sync_worktree_folder(job.path, job.meta, job.title)
+		end
+		if changed then
+			refresh_window_titles(cx)
+		end
+	end)
 end
 
 schedule_worktree_title_sync = function(): ()
@@ -3562,7 +3669,7 @@ local function reconcile_threads(cx: any): ()
 	end
 	thread_reconcile_busy = true
 	local ok = pcall(function()
-		load_meta_cache()
+		ensure_meta_cache()
 		local ok_panes, panes = pcall(function()
 			return cx.session:panes()
 		end)
@@ -3571,30 +3678,36 @@ local function reconcile_threads(cx: any): ()
 		end
 		local changed = false
 		local close_panes: { number } = {}
-		local wt_entries = worktree.entries()
+		local wt_entries = meta_entries
 		local wt_paths: { [string]: boolean } = {}
 		for _, entry in wt_entries do
-			local key = worktree.canonical_path(entry.path)
-			if key ~= "" then
-				wt_paths[key] = true
+			if entry.path ~= "" then
+				wt_paths[entry.path] = true
+			end
+		end
+		local pane_rows: { any } = {}
+		for _, pane in panes do
+			if type(pane) == "table" and type(pane.pane) == "number" then
+				table.insert(pane_rows, { pane = pane, cwd = thread_canonical_cwd(pane.cwd) })
 			end
 		end
 		for _, entry in wt_entries do
 			local path = entry.path
 			local meta = entry.meta
 			if type(meta) == "table" and meta.settledAt ~= nil then
-				local target = worktree.canonical_path(path)
+				local target = path
 				local has_thread = false
 				local plugins: { number } = {}
-				for _, pane in panes do
-					if type(pane) == "table" and type(pane.pane) == "number" then
-						local cwd = thread_canonical_cwd(pane.cwd)
-						if cwd ~= "" and target ~= "" and worktree.cwd_in_checkout(cwd, target, wt_paths) then
-							if pane.kind == "terminal" or pane.kind == "agent" then
-								has_thread = true
-							elseif pane.kind == "plugin" then
-								table.insert(plugins, pane.pane)
-							end
+				for _, row in pane_rows do
+					local pane = row.pane
+					local cwd = row.cwd
+					if cwd ~= "" and target ~= ""
+						and (cwd == target or string.sub(cwd, 1, #target + 1) == target .. "/")
+						and worktree.cwd_in_checkout(cwd, target, wt_paths) then
+						if pane.kind == "terminal" or pane.kind == "agent" then
+							has_thread = true
+						elseif pane.kind == "plugin" then
+							table.insert(plugins, pane.pane)
 						end
 					end
 				end
@@ -3655,7 +3768,7 @@ local function persist_thread_groups(): ()
 end
 
 local function build_thread_model(cx: any): any
-	load_meta_cache()
+	ensure_meta_cache()
 	local tabs: { any } = {}
 	local panes: { any } = {}
 	local ok_tabs, raw_tabs = pcall(function()
@@ -3672,11 +3785,7 @@ local function build_thread_model(cx: any): any
 	end
 	local agent_states_by_tab = thread_agent_states(cx)
 	local active_tab = active_tab_id(cx)
-	local entries = worktree.entries()
-	local entries_sorted = table.clone(entries)
-	table.sort(entries_sorted, function(a, b)
-		return #a.path > #b.path
-	end)
+	local entries_sorted = meta_entries_by_len
 	local groups: { [string]: any } = {}
 	local group_list: { any } = {}
 	local seen_threads: { [string]: any } = {}
@@ -3930,7 +4039,7 @@ local function build_thread_model(cx: any): any
 	local entries = {}
 	for _, rec in worktree.read_settled_entries() do
 		local repo_ok = type(rec.repo) == "string" and rec.repo ~= "No project" and util.repo_ok(rec.repo)
-		local meta = worktree.get_meta(rec.path)
+		local meta = cached_meta_lookup(rec.path)
 		if repo_ok and (type(meta) ~= "table" or meta.settledAt ~= nil) then
 			table.insert(entries, rec)
 		end
@@ -3967,10 +4076,7 @@ local function build_thread_model(cx: any): any
 	}
 end
 
-thread_refresh = function(cx: any): ()
-	if thread_panel.unloaded or not thread_panel.mounted or not cx then
-		return
-	end
+local function thread_refresh_now(cx: any): ()
 	reconcile_threads(cx)
 	local model = build_thread_model(cx)
 	local ok, sig = pcall(tern.json.encode, model)
@@ -3980,6 +4086,15 @@ thread_refresh = function(cx: any): ()
 	end
 	thread_panel.model_sig = key
 	tern.ui.update(THREAD_MOUNT_ID, model)
+end
+
+thread_refresh = function(cx: any): ()
+	if thread_panel.unloaded or not thread_panel.mounted or not cx then
+		return
+	end
+	with_meta_batch(function()
+		thread_refresh_now(cx)
+	end)
 end
 
 -- After a manual settle: focus the first active thread in the sidebar list;
@@ -5146,77 +5261,109 @@ if panel_available() then
 			end)
 		end
 	end)
+	local agent_finished_refresh_pending = false
+	schedule_agent_finished_refresh = function(): ()
+		if agent_finished_refresh_pending or unloaded then
+			return
+		end
+		agent_finished_refresh_pending = true
+		tern.timer(0, function(live_cx: any)
+			agent_finished_refresh_pending = false
+			if not live_cx or unloaded then
+				return
+			end
+			with_meta_batch(function()
+				refresh_window_titles(live_cx)
+				panel_refresh(live_cx, { force_pr = false })
+				thread_refresh(live_cx)
+				if type(schedule_worktree_title_sync) == "function" then
+					schedule_worktree_title_sync()
+				end
+				if type(settle_scan) == "function" then
+					settle_scan(live_cx, { panes_changed = true })
+				end
+			end)
+		end)
+	end
 	tern.on("focus", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
-		if type(settle_scan) == "function" then
-			settle_scan(cx, { panes_changed = true })
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+			if type(settle_scan) == "function" then
+				settle_scan(cx, { panes_changed = true })
+			end
+		end)
 	end)
 	tern.on("cwd", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+		end)
 	end)
 	tern.on("pane_created", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+		end)
 	end)
 	tern.on("pane_closed", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(settle_scan) == "function" then
-			settle_scan(cx, { panes_changed = true })
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(settle_scan) == "function" then
+				settle_scan(cx, { panes_changed = true })
+			end
+		end)
 	end)
 	tern.on("tab_created", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+		end)
 	end)
 	tern.on("tab_closed", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+		end)
 	end)
 	tern.on("title", function(_ev: any, cx: any)
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
-	end)
-	tern.on("agent_finished", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
-		if type(settle_scan) == "function" then
-			settle_scan(cx, { panes_changed = true })
-		end
+		with_meta_batch(function()
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+		end)
 	end)
 	tern.on("agent_state", function(_ev: any, cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+		end)
 	end)
 	tern.on("window_start", function(cx: any)
-		panel_refresh(cx, { force_pr = false })
-		thread_refresh(cx)
-		if type(schedule_worktree_title_sync) == "function" then
-			schedule_worktree_title_sync()
-		end
-		if type(settle_scan) == "function" then
-			settle_scan(cx, { panes_changed = true })
-		end
+		with_meta_batch(function()
+			panel_refresh(cx, { force_pr = false })
+			thread_refresh(cx)
+			if type(schedule_worktree_title_sync) == "function" then
+				schedule_worktree_title_sync()
+			end
+			if type(settle_scan) == "function" then
+				settle_scan(cx, { panes_changed = true })
+			end
+		end)
 	end)
 	tern.on("unload", function(_cx: any)
 		branch_panel.unloaded = true
