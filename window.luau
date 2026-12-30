@@ -2224,7 +2224,7 @@ local function panel_schedule_poll(): ()
 		if branch_panel.unloaded then
 			return
 		end
-		if cx then
+		if cx and not branch_panel.busy then
 			panel_refresh(cx, { force_pr = false })
 		else
 			panel_schedule_poll()
@@ -2270,6 +2270,12 @@ end
 local function panel_run_checkout(ctx: any, gen: number, force_pr: boolean): ()
 	git.checkout_state(ctx.path, { repo = ctx.repo }, function(st: any)
 		if branch_panel.unloaded or gen ~= branch_panel.gen then
+			return
+		end
+		-- A poll that was already in flight when an action started must not
+		-- publish the half-finished state (e.g. commit done, push pending).
+		if branch_panel.busy then
+			panel_finish_refresh()
 			return
 		end
 		if type(st) ~= "table" then
@@ -2395,6 +2401,13 @@ end
 
 panel_refresh = function(cx: any, opts: any): ()
 	if branch_panel.unloaded or not branch_panel.mounted or not cx then
+		return
+	end
+	-- Do not poll the checkout mid-action: after commit the push is still
+	-- running, and publishing that intermediate state flips the button to
+	-- "Push" before the flow finishes and refreshes to the real result.
+	if branch_panel.busy then
+		panel_schedule_poll()
 		return
 	end
 	if type(opts) == "table" and opts.force_pr == true then

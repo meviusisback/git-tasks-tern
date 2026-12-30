@@ -1561,14 +1561,23 @@ function git.run_flow(item: any, path: string, branch: string, state: any, actio
 					next_step()
 				end)
 			end
+			local function fallback_body(): string
+				local title_text = util.trim(tostring(title or ""))
+				if title_text == "" then
+					return "Created from the Git Tasks branch panel."
+				end
+				return "## Summary\n\n" .. title_text
+			end
 			local function with_info()
 				git.collect_pr_info(path, base_full, function(info: any)
 					git.agent_pr_description(path, branch, base, item, {
 						info = info,
 						agentCommand = o.agentCommand,
 					}, function(body: string?, err: string?, agent_title: string?)
+						-- A flaky/timed-out description agent must not block the
+						-- PR itself: fall back to a minimal body and let gh create it.
 						if err or not body or body == "" then
-							fail(err or "PR description agent failed")
+							create_pr(fallback_body(), nil)
 							return
 						end
 						create_pr(body, agent_title)
