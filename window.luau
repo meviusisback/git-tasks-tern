@@ -51,6 +51,32 @@ local dismissed_tabs: { [number]: boolean } = {}
 local last_focused_pane: number? = nil
 local last_active_tab: number? = nil
 
+local function pane_tab_id(cx: any, pane_id: any): number?
+	if not cx or type(pane_id) ~= "number" then
+		return nil
+	end
+	local ok, tab_id = pcall(function()
+		return cx.session:tab_of(pane_id)
+	end)
+	if ok and type(tab_id) == "number" then
+		return tab_id
+	end
+	local ok_panes, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if ok_panes and type(panes) == "table" then
+		for _, p in panes do
+			if type(p) == "table" and p.pane == pane_id then
+				local tab = tonumber(p.tab)
+				if tab ~= nil then
+					return tab
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function active_tab_id(cx: WindowCx): number?
 	local ok, focused = pcall(function()
 		return cx.session:focused()
@@ -798,6 +824,33 @@ local function focused_pane_and_cwd(cx: WindowCx): (number?, any?)
 	return focused, nil
 end
 
+local function target_spans_tab_width(cx: WindowCx, tab_id: number, target: number): boolean?
+	local ok_layout, layout = pcall(function()
+		return cx.session:layout(tab_id)
+	end)
+	if not ok_layout or type(layout) ~= "table" then
+		return nil
+	end
+	local function walk(node: any, full_width: boolean): boolean?
+		if type(node) ~= "table" then
+			return nil
+		end
+		if tonumber(node.pane) == target then
+			return full_width
+		end
+		local child_full = full_width
+		if tostring(node.split) == "right" then
+			child_full = false
+		end
+		local left = walk(node[1], child_full)
+		if left ~= nil then
+			return left
+		end
+		return walk(node[2], child_full)
+	end
+	return walk(layout.root, true)
+end
+
 local function ensure_tab_has_tasks(
 	cx: WindowCx,
 	active: number,
@@ -883,7 +936,8 @@ local function ensure_tab_has_tasks(
 					end)
 					return
 				end
-				local base_cols = if single_pane and tab_cols > 0
+				local spans_full = single_pane or target_spans_tab_width(live_cx, active, target) == true
+				local base_cols = if spans_full and tab_cols > 0
 					then tab_cols
 					elseif dim then dim.cols
 					else nil
@@ -1469,7 +1523,7 @@ local function settle_window_panes(cx: any, path: string, cb: (any?, string?) ->
 			end
 		end
 		cb(worktree.matching_panes_resolved({ target }, resolved_panes, wt_paths), nil)
-	end)
+	end, nil, true)
 end
 
 local function settle_one(cx: any, path: string, opts: any, cb: (any, string?, any?) -> ())
@@ -3049,7 +3103,119 @@ local function worktree_titles_for_window(cx: any): { [string]: { title: string,
 end
 
 local title_sync_busy: { [string]: boolean } = {}
+local stray_repair_busy: { [string]: boolean } = {}
 local title_sync_pending = false
+
+-- A worktree folder moved by git but whose metadata stayed at the old path
+-- (or whose old-path symlink is missing) leaves the tab checkout path dead:
+-- the Git Tasks card disappears and later renames never run. Recover the
+-- moved path from git's admin gitdir entry, restore the alias symlink and
+-- relocate metadata so the normal title sync can continue.
+local function repair_stray_worktree(path: string, meta: any): boolean
+	local key = worktree.canonical_path(path)
+	if key == "" or not worktree.meta_key_ok(key) then
+		return false
+	end
+	if stray_repair_busy[key] then
+		return true
+	end
+	if type(meta) ~= "table" or type(meta.repoRoot) ~= "string" then
+		return false
+	end
+	local repo_root = worktree.canonical_path(meta.repoRoot)
+	if repo_root == "" then
+		return false
+	end
+	local admin_dir = repo_root .. "/.git/worktrees"
+	local ok_names, names = pcall(tern.fs.list, admin_dir)
+	if not ok_names or type(names) ~= "table" then
+		return false
+	end
+	local aliases = worktree.read_alias_map()
+	local base = util.basename(key)
+	local target: string? = nil
+	for _, name in names do
+		if type(name) == "string" and name ~= "" then
+			local legacy = repo_root .. "/.worktrees/" .. name
+			local resolved = worktree.resolve_alias_path(legacy, aliases)
+			if name == base or legacy == key or resolved == key then
+				local gfile = admin_dir .. "/" .. name .. "/gitdir"
+				local ok_read, raw = pcall(tern.fs.read, gfile, 4096)
+				if ok_read and type(raw) == "string" then
+					local gitdir = util.trim(raw)
+					local cand = string.match(gitdir, "^(.*)/%.git$")
+					if cand and cand ~= "" then
+						cand = worktree.canonical_path(cand)
+						local prefix = repo_root .. "/.worktrees/"
+						if cand ~= key and worktree.meta_key_ok(cand)
+							and string.sub(cand, 1, #prefix) == prefix then
+							local exists = false
+							pcall(function()
+								exists = tern.fs.exists(cand)
+							end)
+							if exists then
+								target = cand
+								break
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	local dest = target
+	if not dest then
+		return false
+	end
+	stray_repair_busy[key] = true
+	local function done(ok: boolean)
+		stray_repair_busy[key] = nil
+		if not ok then
+			return
+		end
+		load_meta_cache()
+		tern.timer(0, function(live_cx: WindowCx?)
+			if live_cx and not unloaded then
+				if type(schedule_worktree_title_sync) == "function" then
+					schedule_worktree_title_sync()
+				end
+				if type(thread_refresh) == "function" then
+					thread_refresh(live_cx)
+				end
+				if type(panel_refresh) == "function" then
+					panel_refresh(live_cx, { force_pr = false })
+				end
+			end
+		end)
+	end
+	local function finish_meta(link_err: string?)
+		if link_err then
+			done(false)
+			return
+		end
+		local moved = worktree.relocate_meta(key, dest, function(m: any)
+			m.autoFolder = true
+			return m
+		end)
+		if moved then
+			done(true)
+			return
+		end
+		local map = worktree.read_meta_map()
+		if type(map[dest]) == "table" then
+			local map_aliases = worktree.read_alias_map()
+			map_aliases[dest] = nil
+			map_aliases[key] = dest
+			worktree.write_alias_map(map_aliases)
+			done(true)
+			return
+		end
+		done(false)
+	end
+	pcall(tern.fs.remove, key)
+	git.make_symlink(util.basename(dest), key, finish_meta)
+	return true
+end
 
 local function sync_worktree_folder(path: string, meta: any, title: string): ()
 	if title_sync_busy[path] then
@@ -3057,6 +3223,16 @@ local function sync_worktree_folder(path: string, meta: any, title: string): ()
 	end
 	local repo_root = if type(meta.repoRoot) == "string" then meta.repoRoot else ""
 	if repo_root == "" then
+		return
+	end
+	local path_exists = false
+	pcall(function()
+		path_exists = tern.fs.exists(path)
+	end)
+	if not path_exists then
+		if repair_stray_worktree(path, meta) then
+			return
+		end
 		return
 	end
 	local current_name = util.basename(path)
@@ -3145,7 +3321,21 @@ local function sync_worktree_folder(path: string, meta: any, title: string): ()
 					pcall(function()
 						tern.fs.remove(old_path)
 					end)
-					git.move_worktree(repo_root, new_path, old_path, function(_err: string?)
+					git.move_worktree(repo_root, new_path, old_path, function(rb_err: string?)
+						if rb_err then
+							-- Keep the moved folder reachable so stray recovery can
+							-- restore metadata from git's admin gitdir later.
+							git.make_symlink(new_name, old_path, function(_link_err: string?)
+								done()
+								load_meta_cache()
+								tern.timer(0, function(live_cx: WindowCx?)
+									if live_cx and not unloaded and type(schedule_worktree_title_sync) == "function" then
+										schedule_worktree_title_sync()
+									end
+								end)
+							end)
+							return
+						end
 						done()
 					end)
 					return
@@ -4001,15 +4191,7 @@ local function thread_unsettle(cx: any, index: number, on_opened: ((any, number,
 			return
 		end
 		-- new_tab returns the new pane; name_tab takes the tab id.
-		local created_tab: number? = nil
-		if type(use_cx.session) == "table" and type(use_cx.session.tab_of) == "function" then
-			local ok_tab, tab_id = pcall(function()
-				return use_cx.session:tab_of(created)
-			end)
-			if ok_tab and type(tab_id) == "number" then
-				created_tab = tab_id
-			end
-		end
+		local created_tab = pane_tab_id(use_cx, created)
 		if created_tab and restored ~= "" and not restored_placeholder
 			and use_cx.layout ~= nil and type(use_cx.layout.name_tab) == "function" then
 			local named = pcall(function()
@@ -4022,15 +4204,7 @@ local function thread_unsettle(cx: any, index: number, on_opened: ((any, number,
 		finish_unsettled(use_cx, created, created_tab)
 	end
 	if reopened then
-		local focused_tab: number? = nil
-		if focused and type(cx.session) == "table" and type(cx.session.tab_of) == "function" then
-			local ok_tab, tab_id = pcall(function()
-				return cx.session:tab_of(focused)
-			end)
-			if ok_tab and type(tab_id) == "number" then
-				focused_tab = tab_id
-			end
-		end
+		local focused_tab = if focused then pane_tab_id(cx, focused) else nil
 		finish_unsettled(cx, focused, focused_tab)
 	else
 		local command = configured_agent_command(cx)
@@ -4085,22 +4259,30 @@ local function open_pr_pane(cx: any, owner_pane: number, url: any, on_done: ((an
 	local tries = 0
 	local function place(use_cx: any)
 		local new_pane: number? = nil
+		local new_tab: number? = nil
 		pcall(function()
 			local panes = use_cx.session:panes()
 			if type(panes) == "table" then
 				for _, p in panes do
 					if type(p) == "table" and type(p.pane) == "number" and not before[p.pane] then
-						if owner_tab == nil or p.tab == owner_tab then
+						if p.tab == owner_tab or new_pane == nil then
 							new_pane = p.pane
+							new_tab = tonumber(p.tab)
 						end
 					end
 				end
 			end
-			if new_pane ~= nil and use_cx.layout ~= nil and type(use_cx.layout.move) == "function" then
-				use_cx.layout:move(new_pane, owner_pane, "down", { focus = false })
+			if new_pane ~= nil then
+				if new_tab ~= nil and owner_tab ~= nil and new_tab ~= owner_tab
+					and use_cx.layout ~= nil and type(use_cx.layout.move_to_tab) == "function" then
+					use_cx.layout:move_to_tab(new_pane, owner_tab, { focus = false })
+				end
+				if use_cx.layout ~= nil and type(use_cx.layout.move) == "function" then
+					use_cx.layout:move(new_pane, owner_pane, "down", { focus = false })
+				end
 			end
 		end)
-		if new_pane == nil and tries < 4 then
+		if new_pane == nil and tries < 10 then
 			tries += 1
 			tern.timer(60, function(next_cx: any?)
 				if next_cx then
@@ -4146,7 +4328,7 @@ local function thread_open_settled(cx: any, index: number): ()
 		return
 	end
 	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, tab_id: number?)
-		local id = tonumber(tab_id)
+		local id = tonumber(tab_id) or pane_tab_id(use_cx, opened_pane)
 		local function pin_tasks(live_cx: any)
 			if id ~= nil then
 				ensure_tab_has_tasks(live_cx, id, 0, opened_pane)
@@ -4472,12 +4654,7 @@ local function thread_move_do(cx: any, item: any, tab_id: number, choice: any): 
 						thread_toast(live_cx, "error", "Worktree created, but the thread could not be reopened", key)
 						return
 					end
-					local created_tab: number? = nil
-					pcall(function()
-						if live_cx.session ~= nil and type(live_cx.session.tab_of) == "function" then
-							created_tab = live_cx.session:tab_of(created)
-						end
-					end)
+					local created_tab: number? = pane_tab_id(live_cx, created)
 					if created_tab and title ~= "" and live_cx.layout ~= nil and type(live_cx.layout.name_tab) == "function" then
 						local named = pcall(function()
 							live_cx.layout:name_tab(created_tab, title)

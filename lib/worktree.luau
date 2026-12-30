@@ -544,7 +544,7 @@ end
 
 -- Resolves every path to a physical (symlink-free) existing directory path.
 -- Fails closed when any path is invalid, missing, or not a directory.
-function worktree.resolve_physical_paths(paths: { string }, guard: (() -> boolean)?, cb: (any, string?) -> (), run_override: any?)
+function worktree.resolve_physical_paths(paths: { string }, guard: (() -> boolean)?, cb: (any, string?) -> (), run_override: any?, allow_missing: boolean?)
 	local function live(): boolean
 		return not guard or guard()
 	end
@@ -605,11 +605,14 @@ done
 		local out: { string } = {}
 		for i = 1, #paths do
 			local value = resolved[i] or ""
-			if value == "" or string.sub(value, 1, 1) ~= "/" or string.find(value, "[%z\r\n]") or worktree.has_dotdot(value) or worktree.safe_text(value, 2000) ~= value then
+			if value == "" and allow_missing then
+				out[i] = ""
+			elseif value == "" or string.sub(value, 1, 1) ~= "/" or string.find(value, "[%z\r\n]") or worktree.has_dotdot(value) or worktree.safe_text(value, 2000) ~= value then
 				cb(nil, "could not resolve path: " .. tostring(worktree.safe_text(paths[i], 200)))
 				return
+			else
+				out[i] = worktree.canonical_path(value)
 			end
-			out[i] = worktree.canonical_path(value)
 		end
 		cb(out, nil)
 	end
@@ -1498,11 +1501,21 @@ function worktree.relocate_meta(old_path: any, new_path: any, fn: ((any) -> any)
 	end
 	local map = worktree.read_meta_map()
 	local old = map[old_key]
-	if not old then
+	local existing = map[new_key]
+	if not old and not existing then
 		return nil, "missing metadata"
 	end
-	if map[new_key] ~= nil then
-		return nil, "target metadata exists"
+	-- A concurrent metadata ensure (branch panel adopting the moved path) or
+	-- a repeated rename can leave metadata at the target already. Treat that
+	-- as success instead of rolling the folder move back.
+	if not old then
+		local aliases = worktree.read_alias_map()
+		aliases[new_key] = nil
+		if old_key ~= new_key then
+			aliases[old_key] = new_key
+		end
+		worktree.write_alias_map(aliases)
+		return existing, nil
 	end
 	local moved = copy_meta(old)
 	if fn then
@@ -1511,6 +1524,18 @@ function worktree.relocate_meta(old_path: any, new_path: any, fn: ((any) -> any)
 	local norm = worktree.normalize_meta(moved)
 	if not norm then
 		return nil, "invalid metadata"
+	end
+	if type(existing) == "table" then
+		-- Keep fields the target already recorded (for example a PR state
+		-- written during the move) unless the moved metadata has them.
+		for k, v in existing do
+			if norm[k] == nil then
+				norm[k] = v
+			end
+		end
+		if norm.autoFolder == nil and type(existing.autoFolder) == "boolean" then
+			norm.autoFolder = existing.autoFolder
+		end
 	end
 	map[old_key] = nil
 	map[new_key] = norm
