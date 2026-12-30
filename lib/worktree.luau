@@ -312,6 +312,26 @@ function worktree.folder_slug(title: any, max_len: number?): string
 	return worktree.slugify(worktree.clean_pane_title(title, max_len or 80), max_len or 40)
 end
 
+local GENERIC_AGENT_SLUGS: { [string]: boolean } = {}
+for _, provider in providers.LIST do
+	if provider.id ~= providers.DEFAULT_ID then
+		for _, candidate in { provider.id, provider.base, provider.command } do
+			local slug = worktree.folder_slug(candidate, 40)
+			if slug ~= "" then
+				GENERIC_AGENT_SLUGS[slug] = true
+			end
+		end
+	end
+end
+
+-- True when a pane title is only a bare agent provider/wrapper command name
+-- (e.g. "omp-sandboxed", "omp", "codex --sandbox workspace-write") rather than
+-- a task-specific thread title.
+function worktree.is_generic_agent_title(raw: any): boolean
+	local slug = worktree.folder_slug(raw, 40)
+	return slug ~= "" and GENERIC_AGENT_SLUGS[slug] == true
+end
+
 local function folder_name_ok(name: any): boolean
 	if type(name) ~= "string" or name == "" or name == "." or name == ".." then
 		return false
@@ -355,6 +375,9 @@ function worktree.folder_rename_allowed(meta: any, info: any): (boolean, string?
 	local new_name = tostring(i.newName or "")
 	if not folder_name_ok(new_name) then
 		return false, "invalid folder name"
+	end
+	if GENERIC_AGENT_SLUGS[new_name] then
+		return false, "generic agent title"
 	end
 	if new_name == old_name then
 		return false, "unchanged"
