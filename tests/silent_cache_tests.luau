@@ -188,6 +188,7 @@ local function make_env()
 		exists = false,
 		json_table = {},
 		frames = {},
+		process_opts = {},
 	}
 	env.ui = make_ui()
 	local function timer(ms: number, cb: () -> ())
@@ -251,6 +252,7 @@ local function make_env()
 		end,
 		fs = {
 			exists = function(path: string)
+				env.fs_exists_calls = (env.fs_exists_calls or 0) + 1
 				if env.fs_exists and path then
 					return env.fs_exists[path] == true
 				end
@@ -260,19 +262,31 @@ local function make_env()
 				return (env.fs_lists and env.fs_lists[path]) or {}
 			end,
 			read = function(path: string, _max: number?)
+				env.fs_read_calls = (env.fs_read_calls or 0) + 1
 				if env.fs_read_errors and path and env.fs_read_errors[path] then
 					error(env.fs_read_errors[path])
 				end
-				return (env.fs_reads and env.fs_reads[path]) or ""
+				if env.fs_reads and path and env.fs_reads[path] ~= nil then
+					return env.fs_reads[path]
+				end
+				return env.read_default or ""
+			end,
+			write = function(path: string, text: string)
+				env.fs_reads = env.fs_reads or {}
+				env.fs_reads[path] = text
+				env.fs_exists = env.fs_exists or {}
+				env.fs_exists[path] = true
 			end,
 			mkdir = function(path: string)
 				table.insert(env.opened, path)
 			end,
-			remove = function() end,
+			remove = function()
+			end,
 		},
 		process = {
 			run = function(argv: { string }, opts: any, cb: (any) -> ())
 				table.insert(env.calls, argv)
+				table.insert(env.process_opts, opts)
 				if env.process_handler then
 					env.process_handler(argv, opts, cb)
 				else
@@ -2393,11 +2407,11 @@ test("start_image_paste_validation_modes_and_empty_clipboard", function()
 	local state = new_start_host(env)
 
 	host_def.key(state, { name = "paste", text = "" }, env.cx)
-	check("empty paste explains clipboard image limit", type(state.startError) == "string" and string.find(state.startError, "Tern plugin panes", 1, true) ~= nil, tostring(state.startError))
+	check("empty paste explains Wayland clipboard requirement", type(state.startError) == "string" and string.find(state.startError, "WAYLAND_DISPLAY", 1, true) ~= nil, tostring(state.startError))
 	eq("empty paste does not insert space", state.startPrompt, "")
 	eq("empty paste attaches nothing", #state.startImages, 0)
 	local view = views.start(state, env.cx)
-	check("empty paste error visible", tree_has_text(view.main, "Clipboard images can't be read"))
+	check("empty paste error visible", tree_has_text(view.main, "WAYLAND_DISPLAY"))
 
 	host_def.key(state, { name = "paste", text = "line one\nline two" }, env.cx)
 	eq("multiline text paste preserved", state.startPrompt, "line one\nline two")
@@ -2462,6 +2476,341 @@ test("start_image_paste_validation_modes_and_empty_clipboard", function()
 	host_def.key(state, { name = "paste", text = ninth }, env.cx)
 	eq("ninth image rejected at cap", #state.startImages, 8)
 	check("cap error shown", type(state.startError) == "string" and string.find(state.startError, "up to 8 images", 1, true) ~= nil, tostring(state.startError))
+end)
+
+local function make_clipboard_env(): any
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.getenv_map = {
+		WAYLAND_DISPLAY = "wayland-1",
+		XDG_RUNTIME_DIR = "/run/user/1000",
+		HOME = "/home/alice",
+	}
+	env.fs_exists = { ["/usr/bin/wl-paste"] = true }
+	env.fs_reads = {}
+	env.clip_types = "image/png\n"
+	env.clip_bytes = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "rest"
+	env.clip_saves = {}
+	env.clip_read_mimes = {}
+	env.clip_async = {}
+	env.process_handler = function(argv: { string }, opts: any, cb: (any) -> ())
+		local first = argv[1] or ""
+		if first == "/usr/bin/wl-paste" or first == "wl-paste" then
+			if argv[2] == "--list-types" then
+				if env.clip_list_spawn_error then
+					error(env.clip_list_spawn_error, 0)
+				end
+				if env.clip_hold_list then
+					table.insert(env.clip_async, { kind = "list", cb = cb })
+					return
+				end
+				cb(env.clip_list_result or { status = 0, stdout = env.clip_types, stderr = "", timed_out = false })
+				return
+			end
+			if argv[2] == "--no-newline" and argv[3] == "--type" then
+				table.insert(env.clip_read_mimes, argv[4])
+				if env.clip_read_spawn_error then
+					error(env.clip_read_spawn_error, 0)
+				end
+				cb(env.clip_read_result or { status = 0, stdout = env.clip_bytes, stderr = "", timed_out = false })
+				return
+			end
+		end
+		if first == "/bin/sh" and argv[2] == "-c" and argv[4] == "git-tasks-paste" then
+			local path = argv[6]
+			table.insert(env.clip_saves, { argv = argv, opts = opts, dir = argv[5], path = path })
+			if env.clip_save_status and env.clip_save_status ~= 0 then
+				cb({ status = env.clip_save_status, stdout = "", stderr = "", timed_out = false })
+				return
+			end
+			if env.clip_save_timeout then
+				cb({ status = -1, stdout = "", stderr = "", timed_out = true })
+				return
+			end
+			env.fs_exists[path] = true
+			env.fs_reads[path] = if env.clip_save_bytes ~= nil then env.clip_save_bytes else (opts and opts.stdin or "")
+			cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+			return
+		end
+		local q = query_arg(argv)
+		if q then
+			env.json_table = graphql_response_for(q)
+			cb({ status = 0, stdout = "{}", stderr = "", timed_out = false })
+			return
+		end
+		cb({ status = 0, stdout = "", stderr = "", timed_out = false })
+	end
+	return env
+end
+
+test("start_clipboard_paste_happy_path_mimes", function()
+	local cases = {
+		{ mime = "image/png", ext = "png", bytes = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "png-body" },
+		{ mime = "image/jpeg", ext = "jpg", bytes = string.char(255, 216, 255) .. "jpg-body" },
+		{ mime = "image/gif", ext = "gif", bytes = "GIF89a" .. "gif-body" },
+		{ mime = "image/webp", ext = "webp", bytes = "RIFF1234WEBP" .. "webp-body" },
+	}
+	for _, case in cases do
+		local env = make_clipboard_env()
+		env.clip_types = "text/plain\nimage/svg+xml\n" .. case.mime .. "\n"
+		env.clip_bytes = case.bytes
+		local state = new_start_host(env)
+		env.calls = {}
+		env.process_opts = {}
+		local renders_before = env.renders
+		host_def.key(state, { name = "paste", text = "" }, env.cx)
+		eq("clipboard attached " .. case.mime, #state.startImages, 1)
+		local img = state.startImages[1]
+		if not img then
+			return
+		end
+		eq("clipboard mime " .. case.mime, img.mime, case.mime)
+		eq("clipboard size " .. case.mime, img.size, #case.bytes)
+		eq("clipboard name " .. case.mime, img.name, string.match(img.path, "([^/]+)$"))
+		eq("clipboard prompt untouched " .. case.mime, state.startPrompt, "")
+		eq("clipboard error cleared " .. case.mime, state.startError, nil)
+		eq("clipboard pending cleared " .. case.mime, state.startClipPending, false)
+		check(
+			"clipboard path under runtime dir " .. case.mime,
+			string.match(img.path, "^/run/user/1000/git%-tasks%-tern%-paste/clipboard%-%d+%-%d+%." .. case.ext .. "$") ~= nil,
+			img.path
+		)
+		check("clipboard pill rendered " .. case.mime, find_node(views.start(state, env.cx).main, "i1") ~= nil)
+		check("clipboard render called " .. case.mime, env.renders > renders_before)
+		eq("clipboard read mime " .. case.mime, env.clip_read_mimes[1], case.mime)
+		local list_call, read_call, save_call, save_opts = nil, nil, nil, nil
+		for i, call in env.calls do
+			if call[1] == "/usr/bin/wl-paste" and call[2] == "--list-types" then
+				list_call = call
+			elseif call[1] == "/usr/bin/wl-paste" and call[2] == "--no-newline" then
+				read_call = call
+			elseif call[1] == "/bin/sh" and call[4] == "git-tasks-paste" then
+				save_call = call
+				save_opts = env.process_opts[i]
+			end
+		end
+		check("clipboard list call " .. case.mime, list_call ~= nil)
+		check("clipboard read call " .. case.mime, read_call ~= nil and read_call[3] == "--type" and read_call[4] == case.mime)
+		check("clipboard save call " .. case.mime, save_call ~= nil)
+		if save_call then
+			eq("clipboard save dir " .. case.mime, save_call[5], "/run/user/1000/git-tasks-tern-paste")
+			eq("clipboard save path " .. case.mime, save_call[6], img.path)
+			eq("clipboard save stdin " .. case.mime, save_opts and save_opts.stdin, case.bytes)
+			local script = save_call[3]
+			has("clipboard save script umask " .. case.mime, script, "umask 077")
+			has("clipboard save script dir symlink " .. case.mime, script, "[ -L \"$dir\" ]")
+			has("clipboard save script file symlink " .. case.mime, script, "[ -L \"$file\" ]")
+			has("clipboard save script dir mode " .. case.mime, script, "chmod 700")
+			has("clipboard save script file mode " .. case.mime, script, "chmod 600")
+			has("clipboard save script noclobber " .. case.mime, script, "set -C")
+			has("clipboard save script prune " .. case.mime, script, "-mmin +10080")
+			lacks("clipboard save script no path interpolation " .. case.mime, script, img.path)
+			lacks("clipboard save script no mime interpolation " .. case.mime, script, case.mime)
+		end
+		host_def.key(state, { name = "enter" }, env.cx)
+		eq("clipboard seed path " .. case.mime, state.nwSeedPrompt, "Attached image files:\n- " .. img.path)
+	end
+end)
+
+test("start_clipboard_paste_type_selection_and_fallbacks", function()
+	local env = make_clipboard_env()
+	env.clip_types = "image/webp\nimage/svg+xml\nimage/gif\nimage/png\n"
+	env.clip_bytes = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "x"
+	local state = new_start_host(env)
+	env.calls = {}
+	host_def.key(state, { name = "paste", text = "" }, env.cx)
+	eq("clipboard priority picks png", state.startImages[1] and state.startImages[1].mime, "image/png")
+	eq("clipboard priority read mime", env.clip_read_mimes[1], "image/png")
+
+	local env2 = make_clipboard_env()
+	env2.clip_types = "image/svg+xml\ntext/plain\n"
+	local state2 = new_start_host(env2)
+	env2.calls = {}
+	host_def.key(state2, { name = "paste", text = "" }, env2.cx)
+	check("svg only rejected", type(state2.startError) == "string" and string.find(state2.startError, "does not contain a supported image", 1, true) ~= nil, tostring(state2.startError))
+	eq("svg only attaches nothing", #state2.startImages, 0)
+	eq("svg only does not read image", #env2.clip_read_mimes, 0)
+	eq("svg only does not save", #env2.clip_saves, 0)
+
+	local env3 = make_clipboard_env()
+	env3.clip_types = "image/png\n"
+	env3.clip_bytes = "GIF89a12"
+	local state3 = new_start_host(env3)
+	env3.calls = {}
+	host_def.key(state3, { name = "paste", text = "" }, env3.cx)
+	check("magic mismatch rejected", type(state3.startError) == "string" and string.find(state3.startError, "does not match", 1, true) ~= nil, tostring(state3.startError))
+	eq("magic mismatch attaches nothing", #state3.startImages, 0)
+	eq("magic mismatch does not save", #env3.clip_saves, 0)
+
+	local env4 = make_clipboard_env()
+	env4.clip_bytes = ""
+	local state4 = new_start_host(env4)
+	host_def.key(state4, { name = "paste", text = "" }, env4.cx)
+	check("empty clipboard image rejected", type(state4.startError) == "string" and string.find(state4.startError, "empty", 1, true) ~= nil, tostring(state4.startError))
+	eq("empty clipboard image attaches nothing", #state4.startImages, 0)
+
+	local env5 = make_clipboard_env()
+	env5.clip_bytes = string.rep("A", 10 * 1024 * 1024 + 1)
+	local state5 = new_start_host(env5)
+	env5.calls = {}
+	host_def.key(state5, { name = "paste", text = "" }, env5.cx)
+	check("oversize clipboard rejected", type(state5.startError) == "string" and string.find(state5.startError, "larger than 10 MB", 1, true) ~= nil, tostring(state5.startError))
+	eq("oversize clipboard attaches nothing", #state5.startImages, 0)
+	eq("oversize clipboard does not save", #env5.clip_saves, 0)
+
+	local env6 = make_clipboard_env()
+	env6.clip_read_result = { status = 1, stdout = "", stderr = "read failed", timed_out = false }
+	local state6 = new_start_host(env6)
+	env6.calls = {}
+	host_def.key(state6, { name = "paste", text = "" }, env6.cx)
+	check("read non-zero rejected", type(state6.startError) == "string" and string.find(state6.startError, "Could not read the clipboard image", 1, true) ~= nil, tostring(state6.startError))
+	eq("read non-zero attaches nothing", #state6.startImages, 0)
+
+	local env7 = make_clipboard_env()
+	env7.clip_list_spawn_error = "No such file or directory"
+	local state7 = new_start_host(env7)
+	env7.calls = {}
+	host_def.key(state7, { name = "paste", text = "" }, env7.cx)
+	check("missing wl-paste fallback", type(state7.startError) == "string" and string.find(state7.startError, "wl-paste", 1, true) ~= nil, tostring(state7.startError))
+	eq("missing wl-paste attaches nothing", #state7.startImages, 0)
+
+	local env8 = make_clipboard_env()
+	env8.getenv_map = { XDG_RUNTIME_DIR = "/run/user/1000", HOME = "/home/alice" }
+	local state8 = new_start_host(env8)
+	env8.calls = {}
+	host_def.key(state8, { name = "paste", text = "" }, env8.cx)
+	check("no Wayland session fallback", type(state8.startError) == "string" and string.find(state8.startError, "WAYLAND_DISPLAY", 1, true) ~= nil, tostring(state8.startError))
+	eq("no Wayland session runs no process", #env8.calls, 0)
+	eq("no Wayland session attaches nothing", #state8.startImages, 0)
+
+	local env9 = make_clipboard_env()
+	env9.getenv_map = { WAYLAND_DISPLAY = "wayland-1", HOME = "/home/alice" }
+	local state9 = new_start_host(env9)
+	env9.calls = {}
+	host_def.key(state9, { name = "paste", text = "" }, env9.cx)
+	check(
+		"clipboard falls back to HOME cache dir",
+		state9.startImages[1] ~= nil and string.match(state9.startImages[1].path, "^/home/alice/%.cache/git%-tasks%-tern%-paste/clipboard%-%d+%-%d+%.png$") ~= nil,
+		state9.startImages[1] and state9.startImages[1].path or tostring(state9.startError)
+	)
+
+	host_def.event(state, { ev = "action", act = "start.mode", value = "pr" }, env.cx)
+	env.calls = {}
+	host_def.key(state, { name = "paste", text = "" }, env.cx)
+	eq("clipboard paste rejected outside worktree mode", state.startError, "Images can only be attached in New worktree mode.")
+	eq("mode clipboard paste runs no process", #env.calls, 0)
+end)
+
+test("start_clipboard_paste_private_temp_failures", function()
+	local env = make_clipboard_env()
+	env.clip_save_status = 42
+	local state = new_start_host(env)
+	env.calls = {}
+	host_def.key(state, { name = "paste", text = "" }, env.cx)
+	check("symlink save refusal shown", type(state.startError) == "string" and string.find(state.startError, "private regular file", 1, true) ~= nil, tostring(state.startError))
+	eq("symlink save refusal attaches nothing", #state.startImages, 0)
+	eq("symlink save refusal clears pending", state.startClipPending, false)
+
+	local env2 = make_clipboard_env()
+	env2.clip_save_status = 43
+	local state2 = new_start_host(env2)
+	host_def.key(state2, { name = "paste", text = "" }, env2.cx)
+	check("save failure shown", type(state2.startError) == "string" and string.find(state2.startError, "Could not save", 1, true) ~= nil, tostring(state2.startError))
+	eq("save failure attaches nothing", #state2.startImages, 0)
+
+	local env3 = make_clipboard_env()
+	env3.clip_save_timeout = true
+	local state3 = new_start_host(env3)
+	host_def.key(state3, { name = "paste", text = "" }, env3.cx)
+	check("save timeout shown", type(state3.startError) == "string" and string.find(state3.startError, "Timed out saving", 1, true) ~= nil, tostring(state3.startError))
+
+	local env4 = make_clipboard_env()
+	env4.clip_save_bytes = string.char(137, 80, 78, 71, 13, 10, 26, 10) .. "different-bytes"
+	local state4 = new_start_host(env4)
+	host_def.key(state4, { name = "paste", text = "" }, env4.cx)
+	check("saved image verification failure shown", type(state4.startError) == "string" and string.find(state4.startError, "Could not verify", 1, true) ~= nil, tostring(state4.startError))
+	eq("saved image verification failure attaches nothing", #state4.startImages, 0)
+end)
+
+test("start_clipboard_paste_cap_and_async_guards", function()
+	local env = make_clipboard_env()
+	local state = new_start_host(env)
+	local paths = {}
+	for i = 1, 8 do
+		local path = "/tmp/fill" .. tostring(i) .. ".png"
+		env.fs_exists[path] = true
+		env.fs_reads[path] = env.clip_bytes
+		table.insert(paths, path)
+	end
+	host_def.key(state, { name = "paste", text = table.concat(paths, "\n") }, env.cx)
+	eq("eight fill images attached", #state.startImages, 8)
+	env.calls = {}
+	env.process_opts = {}
+	host_def.key(state, { name = "paste", text = "" }, env.cx)
+	check("cap error before wl-paste", type(state.startError) == "string" and string.find(state.startError, "up to 8 images", 1, true) ~= nil, tostring(state.startError))
+	eq("cap blocks all clipboard processes", #env.calls, 0)
+	eq("cap keeps existing images", #state.startImages, 8)
+
+	local env2 = make_clipboard_env()
+	env2.clip_hold_list = true
+	local state2 = new_start_host(env2)
+	env2.calls = {}
+	host_def.key(state2, { name = "paste", text = "" }, env2.cx)
+	eq("async clipboard pending", state2.startClipPending, true)
+	eq("async clipboard started one list call", #env2.calls, 1)
+	host_def.key(state2, { name = "paste", text = "" }, env2.cx)
+	eq("second paste while pending is ignored", #env2.calls, 1)
+	eq("async callback captured", #env2.clip_async, 1)
+	host_def.event(state2, { ev = "action", act = "start.mode", value = "pr" }, env2.cx)
+	eq("mode switch clears pending", state2.startClipPending, false)
+	host_def.event(state2, { ev = "action", act = "start.mode", value = "worktree" }, env2.cx)
+	if env2.clip_async[1] then
+		env2.clip_async[1].cb({ status = 0, stdout = "image/png", stderr = "", timed_out = false })
+	end
+	eq("stale async result ignored after mode round-trip", #state2.startImages, 0)
+	eq("stale async result does not read image", #env2.clip_read_mimes, 0)
+	env2.clip_async = {}
+	env2.calls = {}
+	host_def.key(state2, { name = "paste", text = "" }, env2.cx)
+	eq("pending before submit", state2.startClipPending, true)
+	host_def.key(state2, { name = "enter" }, env2.cx)
+	eq("submit opens new worktree", state2.mode, "newWorktree")
+	eq("submit clears pending", state2.startClipPending, false)
+	if env2.clip_async[1] then
+		env2.clip_async[1].cb({ status = 0, stdout = "image/png", stderr = "", timed_out = false })
+	end
+	eq("stale async result ignored after submit", #state2.startImages, 0)
+end)
+
+test("start_image_paste_f1_caps_before_file_reads", function()
+	local env = make_env()
+	env.kv.repos = { "acme/one" }
+	env.process_handler = empty_process(env)
+	local state = new_start_host(env)
+	local paths = {}
+	for i = 1, 9 do
+		table.insert(paths, "/tmp/over" .. tostring(i) .. ".png")
+	end
+	env.fs_exists_calls = 0
+	env.fs_read_calls = 0
+	host_def.key(state, { name = "paste", text = table.concat(paths, "\n") }, env.cx)
+	check("nine image candidates rejected at cap", type(state.startError) == "string" and string.find(state.startError, "up to 8 images", 1, true) ~= nil, tostring(state.startError))
+	eq("nine candidates attach nothing", #state.startImages, 0)
+	eq("nine candidates do not read files", env.fs_read_calls, 0)
+	eq("nine candidates do not stat candidate paths", env.fs_exists_calls, 0)
+
+	local long = "/tmp/" .. string.rep("a", 40000) .. ".png"
+	env.fs_exists_calls = 0
+	env.fs_read_calls = 0
+	host_def.key(state, { name = "paste", text = long }, env.cx)
+	check("oversized path paste rejected", type(state.startError) == "string" and string.find(state.startError, "Pasted image paths are too long.", 1, true) ~= nil, tostring(state.startError))
+	eq("oversized path paste attaches nothing", #state.startImages, 0)
+	eq("oversized path paste does not read files", env.fs_read_calls, 0)
+	eq("oversized path paste does not stat paths", env.fs_exists_calls, 0)
+
+	local huge_text = string.rep("plain words ", 4000)
+	host_def.key(state, { name = "paste", text = huge_text }, env.cx)
+	eq("ordinary large text paste still inserts prompt", #state.startPrompt, 2000)
 end)
 
 test("start_recent_ranking_live_panes_and_start_tab_skip", function()
