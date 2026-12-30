@@ -921,8 +921,10 @@ fi
 end
 
 function git.commit_title(item: any, branch: string?): string
-	local summary_title = type(item) == "table"
-		and (item.nameSource == "summary" or (type(item.meta) == "table" and item.meta.nameSource == "summary"))
+	local meta_source = if type(item) == "table" and type(item.meta) == "table" then item.meta.nameSource else nil
+	local summary_title = type(item) == "table" and item.nameSource ~= "manual" and meta_source ~= "manual"
+		and item.nameSource ~= "pr" and meta_source ~= "pr"
+		and (item.nameSource == "summary" or meta_source == "summary" or util.is_file_summary_name(item.title))
 	local raw = if item and item.title and item.title ~= "" and not summary_title then item.title else string.gsub(tostring(branch or ""), "[/_%-]+", " ")
 	raw = string.gsub(tostring(raw or ""), "[%c]+", " ")
 	raw = util.trim(string.gsub(raw, "%s+", " "))

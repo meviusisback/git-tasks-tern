@@ -421,6 +421,28 @@ function util.basename(path: string): string
 	return last or s
 end
 
+-- True for names in exactly the shapes worktree.summarize_changes generates
+-- ("Add <file>", "<file>, <file> (+N)", "Update <dir>/ (N files)"). Those are
+-- changed-file lists, not titles, whatever nameSource stored them under:
+-- metas written before summary provenance existed carry nameSource "auto".
+function util.is_file_summary_name(name: any): boolean
+	local s = util.trim(tostring(name or ""))
+	if s == "" then
+		return false
+	end
+	if string.match(s, "^Update %S+/ %(%d+ files%)$") then
+		return true
+	end
+	local core = string.match(s, "^(.+) %(%+%d+%)$") or s
+	if string.match(core, "^(%S+), (%S+)$") then
+		return true
+	end
+	if string.match(core, "^Add (%S+)$") or string.match(core, "^Edit (%S+)$") then
+		return true
+	end
+	return false
+end
+
 function util.derive_branch_name(item: any): string
 	local raw = tostring(item and item.title or ""):lower()
 	local slug = string.gsub(raw, "[^a-z0-9]+", "-")

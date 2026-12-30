@@ -163,7 +163,15 @@ function worktree.is_placeholder_name(meta: any): boolean
 	if name == "" then
 		return true
 	end
+	if util.is_file_summary_name(name) then
+		return true
+	end
 	return name == worktree.fallback_display(meta.repo)
+end
+
+-- Shape check for changed-files names (see util.is_file_summary_name).
+function worktree.is_file_summary_name(name: any): boolean
+	return util.is_file_summary_name(name)
 end
 
 function worktree.initial_display_name(note: any, repo: any): string

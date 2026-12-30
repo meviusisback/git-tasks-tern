@@ -117,6 +117,10 @@ test("placeholder_name_detects_generic_fallback", function()
 	eq(worktree.is_placeholder_name(meta(worktree.fallback_display(repo), "manual")), false, "manual override")
 	eq(worktree.is_placeholder_name(meta("#12 Fix split diff", "pr")), false, "pr name")
 	eq(worktree.is_placeholder_name(meta("a.luau, b.luau (+1)", "summary")), true, "changed-files summary")
+	eq(worktree.is_placeholder_name(meta("Gh.luau, git.luau (+3)")), true, "legacy auto summary name")
+	eq(worktree.is_placeholder_name(meta("Add split diff viewer")), false, "spaced title is not a file summary")
+	eq(worktree.is_file_summary_name("Update src/ (2 files)"), true, "common-dir summary")
+	eq(worktree.is_file_summary_name("Fix the thing"), false, "plain title")
 	eq(worktree.is_placeholder_name(nil), false, "missing meta")
 end)
 
@@ -1587,6 +1591,10 @@ test("commit_title_ignores_file_summary_names", function()
 	eq(git.commit_title({ kind = "worktree", title = "branch.css, branch.luau (+1)", meta = { nameSource = "summary" } }, "wt/49a5a591"), "wt 49a5a591")
 	eq(git.commit_title({ kind = "worktree", title = "Fix the thing", nameSource = "auto" }, "wt/x"), "Fix the thing")
 	eq(git.commit_title({ kind = "worktree", title = "Fix the thing", nameSource = "manual" }, "wt/x"), "Fix the thing")
+	-- Legacy metas stored before summary provenance: nameSource is "auto",
+	-- so the guard must catch the shape itself.
+	eq(git.commit_title({ kind = "worktree", title = "Gh.luau, git.luau (+3)", nameSource = "auto" }, "wt/7fd3d5ed"), "wt 7fd3d5ed")
+	eq(git.commit_title({ kind = "worktree", title = "a.luau, b.luau (+1)", nameSource = "manual" }, "wt/x"), "a.luau, b.luau (+1)", "manual summary-shaped name kept")
 end)
 
 test("pr_agent_body_sanitizes_and_bounds_output", function()
