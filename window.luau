@@ -1979,6 +1979,8 @@ local function panel_build_model(): any
 		tone = tostring(p.notice.tone or "muted"),
 		text = panel_text(p.notice.text, 240),
 	} else nil
+	local raw_repo = if type(ctx.repo) == "string" then ctx.repo else ""
+	local repo_url = if util.repo_ok(raw_repo) then "https://github.com/" .. raw_repo else ""
 
 	return {
 		active = true,
@@ -1988,7 +1990,8 @@ local function panel_build_model(): any
 		agentActive = agent_active,
 		agentWorking = agent_active == "working",
 		agentWaiting = agent_active == "waiting_input",
-		repo = panel_text(ctx.repo or "", 80),
+		repo = panel_text(raw_repo, 80),
+		repoUrl = repo_url,
 		branch = panel_text(if branch ~= "" then branch else "detached", 80),
 		detached = branch == "",
 		summary = summary,
@@ -2565,6 +2568,21 @@ local function panel_action(id: string, cx: any): ()
 	end
 	if id == "open-pr" then
 		panel_open_pr(cx)
+		return
+	end
+	if id == "open-repo" then
+		local ctx = branch_panel.context
+		local repo = if ctx and type(ctx.repo) == "string" then ctx.repo else ""
+		if util.repo_ok(repo) then
+			local target = util.external_url("https://github.com/" .. repo)
+			if target then
+				cx:open(target)
+			end
+		else
+			pcall(function()
+				cx:toast("error", "No GitHub repository to open.")
+			end)
+		end
 		return
 	end
 	if branch_panel.busy then

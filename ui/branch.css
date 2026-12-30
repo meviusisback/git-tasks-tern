@@ -40,7 +40,8 @@
 	cursor: pointer;
 }
 
-.bp-head:focus-visible,
+.bp-gh:focus-visible,
+.bp-chev:focus-visible,
 .bp-primary:focus-visible,
 .bp-menu-btn:focus-visible {
 	outline: 2px solid var(--accent, #3d6fff);
@@ -80,6 +81,26 @@
 	white-space: nowrap;
 }
 
+.bp-gh {
+	flex: none;
+	margin: 0;
+	padding: 4px 7px;
+	border: 0;
+	border-radius: 5px;
+	background: var(--fill-2, rgba(127, 127, 127, 0.14));
+	color: var(--t2);
+	font-family: inherit;
+	font-size: 11px;
+	font-weight: 500;
+	line-height: 1;
+	cursor: pointer;
+}
+
+.bp-gh:hover {
+	background: var(--fill-3, rgba(127, 127, 127, 0.22));
+	color: var(--t1);
+}
+
 .bp-branch-row {
 	display: flex;
 	align-items: baseline;
@@ -113,9 +134,20 @@
 
 .bp-chev {
 	flex: none;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 4px;
+	background: none;
 	color: var(--t3);
+	font-family: inherit;
 	font-size: 11px;
 	line-height: 1;
+	cursor: pointer;
+}
+
+.bp-chev:hover {
+	color: var(--t1);
 }
 
 .bp-body {
