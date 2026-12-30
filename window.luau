@@ -4246,6 +4246,15 @@ local function thread_move_resume_command(command: string?, session_file: any, n
 	if string.sub(session_file, 1, 1) ~= "/" then
 		return nil
 	end
+	-- omp reports a session path before the file is written (a fresh chat
+	-- with no turns has none); resuming a missing path exits with code 1.
+	local session_exists = false
+	pcall(function()
+		session_exists = tern.fs.exists(session_file)
+	end)
+	if not session_exists then
+		return nil
+	end
 	local resumed = command .. " --resume=" .. shell_quote_arg(session_file)
 	if new_path ~= "" and not string.find(new_path, "[%c]") then
 		resumed ..= " --cwd=" .. shell_quote_arg(new_path)
