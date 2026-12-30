@@ -538,16 +538,7 @@ end
 -- Leading icons/symbols are dropped before comparing thread titles: OMP
 -- writes its title as "󰨇 BAR: …" while a renamed tab may hold "BAR: …".
 local function thread_title_key(raw: any): string
-	local s = tostring(raw or "")
-	local i = 1
-	while i <= #s do
-		local b = string.byte(s, i)
-		if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
-			break
-		end
-		i += 1
-	end
-	return string.lower(string.sub(s, i)) .. ""
+	return worktree.pane_title_key(raw)
 end
 
 local function agent_command_base(command: string?): string
@@ -560,15 +551,22 @@ end
 
 -- Finds the OMP session a settled thread was running so unsettle can
 -- reopen it with `--resume=<id>` instead of a fresh instance. OMP keeps one
--- JSONL per session under ~/.omp/agent/sessions/<cwd slug>/, its first
--- line a title record; only that line is read (awk nextfile). Calls back
--- with the command to run (resumed when found, `command` otherwise) and a
--- fresh cx for the callback.
-local function omp_resume_command(command: string?, path: string, title: string, cb: (string?, any, boolean?) -> ()): ()
+-- JSONL per session per cwd under ~/.omp/agent/sessions/<slug>/; the first
+-- line is its title and the second its session record with cwd. Search both
+-- the current path and its renamed-folder aliases, then prefer a same-cwd
+-- session (matching title first when several threads share a checkout) so
+-- PR-titled or moved worktrees still resume their own history.
+local function omp_resume_command(
+	command: string?,
+	path: string,
+	title: string,
+	wanted_title: string?,
+	cb: (string?, any, boolean?) -> ()
+): ()
 	local function plain()
 		cb(command, nil, true)
 	end
-	if not command or path == "" or title == "" then
+	if not command or path == "" then
 		plain()
 		return
 	end
@@ -586,63 +584,67 @@ local function omp_resume_command(command: string?, path: string, title: string,
 		plain()
 		return
 	end
-	local rel = path
-	if string.sub(path, 1, #home + 1) == home .. "/" then
-		rel = string.sub(path, #home + 2)
-	end
-	rel = string.gsub(rel, "^/+", "")
-	local slug = "-" .. string.gsub(rel, "[/\\]+", "-")
-	local dir = home .. "/.omp/agent/sessions/" .. slug
-	local ok_list, names = pcall(tern.fs.list, dir)
-	if not ok_list or type(names) ~= "table" then
-		plain()
-		return
-	end
+	local aliases = worktree.read_alias_map()
+	local variants = worktree.omp_session_paths(path, aliases)
+	local session_root = home .. "/.omp/agent/sessions"
 	local files: { string } = {}
-	for _, name in names do
-		if type(name) == "string" and string.sub(name, -6) == ".jsonl" then
-			table.insert(files, dir .. "/" .. name)
+	local seen: { [string]: boolean } = {}
+	for _, variant in variants do
+		local dir = session_root .. "/" .. worktree.omp_session_slug(variant, home)
+		local ok_list, names = pcall(tern.fs.list, dir)
+		if ok_list and type(names) == "table" then
+			for _, name in names do
+				if type(name) == "string" and string.sub(name, -6) == ".jsonl" then
+					local file = dir .. "/" .. name
+					if not seen[file] then
+						seen[file] = true
+						table.insert(files, file)
+					end
+				end
+			end
 		end
 	end
 	if #files == 0 then
 		plain()
 		return
 	end
-	local want = thread_title_key(title)
 	local awk_script = [=[
 FNR == 1 {
+  t = ""
   p = index($0, "\"type\":\"title\"")
   q = index($0, "\"title\":\"")
   if (p > 0 && q > 0) {
     v = substr($0, q + 9)
     e = index(v, "\"")
-    if (e > 0) {
-      v = substr(v, 1, e - 1)
-      while (length(v) > 0) {
-        c = substr(v, 1, 1)
-        if (c ~ /[A-Za-z0-9]/) break
-        v = substr(v, 2)
-      }
-      if (tolower(v) == tolower(t)) print FILENAME
+    if (e > 0) t = substr(v, 1, e - 1)
+  }
+  next
+}
+FNR == 2 {
+  c = ""
+  if (index($0, "\"type\":\"session\"") > 0) {
+    q = index($0, "\"cwd\":\"")
+    if (q > 0) {
+      v = substr($0, q + 7)
+      e = index(v, "\"")
+      if (e > 0) c = substr(v, 1, e - 1)
     }
   }
+  print FILENAME "\t" t "\t" c
   nextfile
 }
 ]=]
-	local argv = { "awk", "-v", "t=" .. want, awk_script }
-	for _, f in files do
-		table.insert(argv, f)
+	local argv = { "awk", awk_script }
+	for _, file in files do
+		table.insert(argv, file)
 	end
 	local ok_run = pcall(function()
-		tern.process.run(argv, { timeout_ms = 800 }, function(result: any, fresh_cx: any)
+		tern.process.run(argv, { timeout_ms = 1500 }, function(result: any, fresh_cx: any)
 			local best: string? = nil
 			if type(result) == "table" and not result.timed_out and not result.spawn_error
 				and (tonumber(result.status) or 1) == 0 then
-				for line in string.gmatch(tostring(result.stdout or ""), "[^\n]+") do
-					if best == nil or line > best then
-						best = line
-					end
-				end
+				local records = worktree.omp_session_records_parse(result.stdout)
+				best = worktree.omp_pick_session(records, path, aliases, wanted_title or title)
 			end
 			local id = if best then string.match(best, "_([%w%-]+)%.jsonl$") else nil
 			if id and string.match(id, "^[%w%-]+$") then
@@ -1425,7 +1427,14 @@ local function settle_window_panes(cx: any, path: string, cb: (any?, string?) ->
 				alert = pane.alert,
 			})
 		end
-		cb(worktree.matching_panes_resolved({ target }, resolved_panes), nil)
+		local wt_paths: { [string]: boolean } = {}
+		for _, entry in worktree.entries() do
+			local key = worktree.canonical_path(entry.path)
+			if key ~= "" then
+				wt_paths[key] = true
+			end
+		end
+		cb(worktree.matching_panes_resolved({ target }, resolved_panes, wt_paths), nil)
 	end)
 end
 
@@ -3214,9 +3223,6 @@ end
 -- again (unsettle it), while a settled worktree with only a leftover Git Tasks
 -- block closes that orphan block so it cannot take over the whole tab.
 local thread_reconcile_busy = false
-local function thread_pane_in_path(cwd: string, target: string): boolean
-	return cwd == target or string.sub(cwd, 1, #target + 1) == target .. "/"
-end
 
 local function reconcile_threads(cx: any): ()
 	if thread_reconcile_busy or branch_panel.unloaded or not cx then
@@ -3233,7 +3239,15 @@ local function reconcile_threads(cx: any): ()
 		end
 		local changed = false
 		local close_panes: { number } = {}
-		for _, entry in worktree.entries() do
+		local wt_entries = worktree.entries()
+		local wt_paths: { [string]: boolean } = {}
+		for _, entry in wt_entries do
+			local key = worktree.canonical_path(entry.path)
+			if key ~= "" then
+				wt_paths[key] = true
+			end
+		end
+		for _, entry in wt_entries do
 			local path = entry.path
 			local meta = entry.meta
 			if type(meta) == "table" and meta.settledAt ~= nil then
@@ -3243,7 +3257,7 @@ local function reconcile_threads(cx: any): ()
 				for _, pane in panes do
 					if type(pane) == "table" and type(pane.pane) == "number" then
 						local cwd = thread_canonical_cwd(pane.cwd)
-						if cwd ~= "" and target ~= "" and thread_pane_in_path(cwd, target) then
+						if cwd ~= "" and target ~= "" and worktree.cwd_in_checkout(cwd, target, wt_paths) then
 							if pane.kind == "terminal" or pane.kind == "agent" then
 								has_thread = true
 							elseif pane.kind == "plugin" then
@@ -3873,7 +3887,9 @@ local function thread_unsettle(cx: any, index: number): ()
 		finish_unsettled(cx)
 	else
 		local command = configured_agent_command(cx)
-		omp_resume_command(command, path, restored, function(resumed_command: string?, fresh_cx: any, sync: boolean?)
+		local resume_title = if type(meta) == "table" and type(meta.threadTitle) == "string" and meta.threadTitle ~= ""
+			then meta.threadTitle else restored
+		omp_resume_command(command, path, restored, resume_title, function(resumed_command: string?, fresh_cx: any, sync: boolean?)
 			local use_cx = if sync then cx else fresh_cx
 			if use_cx == nil then
 				return

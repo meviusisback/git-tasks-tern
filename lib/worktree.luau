@@ -174,6 +174,108 @@ function worktree.is_file_summary_name(name: any): boolean
 	return util.is_file_summary_name(name)
 end
 
+-- Case-insensitive comparison key for a pane/thread title: skips a leading
+-- run of non-alphanumeric characters (status icon glyphs, '#', ...).
+function worktree.pane_title_key(raw: any): string
+	local s = tostring(raw or "")
+	local i = 1
+	while i <= #s do
+		local b = string.byte(s, i)
+		if (b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122) then
+			break
+		end
+		i += 1
+	end
+	return string.lower(string.sub(s, i)) .. ""
+end
+
+-- OMP stores sessions under ~/.omp/agent/sessions/<slug>, where the slug is
+-- the cwd relative to $HOME with path separators turned into dashes.
+function worktree.omp_session_slug(path: any, home: any): string
+	local p = worktree.canonical_path(path)
+	local h = worktree.canonical_path(home)
+	if h ~= "" and (p == h or string.sub(p, 1, #h + 1) == h .. "/") then
+		p = string.sub(p, #h + 2)
+	end
+	p = string.gsub(p, "^/+", "")
+	return "-" .. string.gsub(p, "[/\\]+", "-")
+end
+
+-- Every historical path of a worktree (canonical current path plus former
+-- renamed paths from the alias map) that may hold its OMP session folder.
+function worktree.omp_session_paths(path: any, aliases: any): { string }
+	local target = worktree.resolve_alias_path(worktree.canonical_path(path), aliases)
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local function add(p: any)
+		local k = worktree.canonical_path(p)
+		if k ~= "" and not seen[k] then
+			seen[k] = true
+			table.insert(out, k)
+		end
+	end
+	add(target)
+	add(path)
+	if type(aliases) == "table" then
+		for old in aliases do
+			if worktree.resolve_alias_path(old, aliases) == target then
+				add(old)
+			end
+		end
+	end
+	return out
+end
+
+-- Parses the tab-separated (file, title, cwd) lines produced by the OMP
+-- session header scan.
+function worktree.omp_session_records_parse(text: any): { any }
+	local out: { any } = {}
+	for line in string.gmatch(tostring(text or ""), "[^\r\n]+") do
+		local file, title, cwd = string.match(line, "^([^\t]*)\t([^\t]*)\t(.*)$")
+		if file and file ~= "" then
+			table.insert(out, { file = file, title = title or "", cwd = cwd or "" })
+		end
+	end
+	return out
+end
+
+-- Picks the session file for a worktree: prefer a same-cwd match whose
+-- title matches (several threads can share a checkout), then the newest
+-- same-cwd session, then a title match anywhere in the scanned dirs.
+-- Filenames start with an ISO timestamp, so string order is recency order.
+function worktree.omp_pick_session(records: any, path: any, aliases: any, wanted_title: any): string?
+	if type(records) ~= "table" then
+		return nil
+	end
+	local target = worktree.resolve_alias_path(worktree.canonical_path(path), aliases)
+	local want = worktree.pane_title_key(wanted_title)
+	local best_cwd: string? = nil
+	local best_cwd_title: string? = nil
+	local best_title: string? = nil
+	for _, rec in records do
+		if type(rec) == "table" then
+			local file = tostring(rec.file or "")
+			if file ~= "" then
+				local cwd = worktree.canonical_path(rec.cwd)
+				local cwd_match = cwd ~= "" and worktree.resolve_alias_path(cwd, aliases) == target
+				local title_match = want ~= "" and rec.title ~= nil and worktree.pane_title_key(rec.title) == want
+				if cwd_match then
+					if best_cwd == nil or file > best_cwd then
+						best_cwd = file
+					end
+					if title_match and (best_cwd_title == nil or file > best_cwd_title) then
+						best_cwd_title = file
+					end
+				end
+				if title_match and (best_title == nil or file > best_title) then
+					best_title = file
+				end
+			end
+		end
+	end
+	return best_cwd_title or best_cwd or best_title
+end
+
 -- Pane titles start with a status/icon glyph (e.g. "󰌹 LINK: ..."): drop a
 -- leading run of non-ASCII bytes and spaces so the worktree name and folder
 -- slug carry the readable text. Titles with no ASCII word left stay whole.
@@ -549,7 +651,7 @@ end
 -- Compares only physical (already symlink-resolved) pane cwd paths against
 -- physical target paths; callers must use check_active_panes or
 -- resolve_physical_paths first.
-function worktree.matching_panes_resolved(target_paths: any, resolved_panes: any): { any }
+function worktree.matching_panes_resolved(target_paths: any, resolved_panes: any, worktree_paths: { [string]: boolean }?): { any }
 	local targets: { [string]: boolean } = {}
 	if type(target_paths) == "table" then
 		for _, p in target_paths do
@@ -575,7 +677,7 @@ function worktree.matching_panes_resolved(target_paths: any, resolved_panes: any
 				local c = worktree.canonical_path(raw)
 				local hit = false
 				for target in targets do
-					if c == target or string.sub(c, 1, #target + 1) == target .. "/" then
+					if worktree.cwd_in_checkout(c, target, worktree_paths) then
 						hit = true
 						break
 					end

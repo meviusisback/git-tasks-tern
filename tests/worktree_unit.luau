@@ -2036,6 +2036,51 @@ test("new_repo_name_validation", function()
 	eq(util.new_repo_name_ok(string.rep("a", 100)), true)
 end)
 
+test("matching_panes_resolved_excludes_nested_worktrees", function()
+	local wts = { ["/repo/.worktrees/a"] = true }
+	local panes = {
+		{ pane = 1, resolved_cwd = "/repo" },
+		{ pane = 2, resolved_cwd = "/repo/.worktrees/a" },
+		{ pane = 3, resolved_cwd = "/repo/src" },
+	}
+	local hit = worktree.matching_panes_resolved({ "/repo" }, panes, wts)
+	eq(#hit, 2)
+	eq(hit[1].pane, 1)
+	eq(hit[2].pane, 3)
+	local hit_wt = worktree.matching_panes_resolved({ "/repo/.worktrees/a" }, panes, wts)
+	eq(#hit_wt, 1)
+	eq(hit_wt[1].pane, 2)
+end)
+
+test("omp_session_helpers_resume_by_cwd_and_alias", function()
+	eq(worktree.pane_title_key("#19 branch.css, branch.luau"), "19 branch.css, branch.luau")
+	eq(worktree.pane_title_key("󰌹 LINK: Add GitHub repo link to sidebar"), "link: add github repo link to sidebar")
+	eq(worktree.omp_session_slug("/home/u/repo/x/.worktrees/abc", "/home/u"), "-repo-x-.worktrees-abc")
+	eq(worktree.omp_session_slug("/opt/other/repo", "/home/u"), "-opt-other-repo")
+	local aliases = {
+		["/home/u/repo/x/.worktrees/old"] = "/home/u/repo/x/.worktrees/new",
+	}
+	local variants = worktree.omp_session_paths("/home/u/repo/x/.worktrees/new", aliases)
+	eq(#variants, 2)
+	eq(variants[1], "/home/u/repo/x/.worktrees/new")
+	eq(variants[2], "/home/u/repo/x/.worktrees/old")
+	local records = worktree.omp_session_records_parse(table.concat({
+		"/s/2026-01-01_a.jsonl\t󰌹 LINK: old\t/home/u/repo/x/.worktrees/old",
+		"/s/2026-02-01_b.jsonl\tOTHER\t/home/u/repo/x/.worktrees/old",
+		"",
+	}, "\n"))
+	eq(#records, 2)
+	eq(worktree.omp_pick_session(records, "/home/u/repo/x/.worktrees/new", aliases, "LINK: old"), "/s/2026-01-01_a.jsonl")
+	eq(worktree.omp_pick_session(records, "/home/u/repo/x/.worktrees/new", aliases, "#19 PR title"), "/s/2026-02-01_b.jsonl")
+	eq(worktree.omp_pick_session(records, "/home/u/repo/other", aliases, "nope"), nil)
+	eq(worktree.omp_pick_session(records, "/home/u/repo/other", aliases, "LINK: old"), "/s/2026-01-01_a.jsonl")
+	local newer = {
+		{ file = "/s/2026-01-01_a.jsonl", title = "x", cwd = "/w" },
+		{ file = "/s/2026-02-01_b.jsonl", title = "y", cwd = "/w" },
+	}
+	eq(worktree.omp_pick_session(newer, "/w", {}, "zzz"), "/s/2026-02-01_b.jsonl")
+end)
+
 test("provider_model_flag_normalize_and_command", function()
 	eq(providers.model_flag("omp"), "--model=")
 	eq(providers.model_flag("pi"), "--model")
