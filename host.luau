@@ -96,6 +96,8 @@ local function retire(state: State)
 	state.cleanupGen += 1
 	state.startCloneGen = (state.startCloneGen or 0) + 1
 	state.startFilesGen = (state.startFilesGen or 0) + 1
+	state.startClipGen = (state.startClipGen or 0) + 1
+	state.startClipPending = false
 	state.diffGen = (state.diffGen or 0) + 1
 	state.diffLoading = false
 end
@@ -228,6 +230,7 @@ end
 start_page.START_IMAGE_MAX = 8
 start_page.START_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 start_page.START_IMAGE_PATH_MAX = 1024
+start_page.START_PASTE_TEXT_MAX = 32 * 1024
 
 local START_IMAGE_MIMES = {
 	png = "image/png",
@@ -238,6 +241,41 @@ local START_IMAGE_MIMES = {
 }
 local PNG_MAGIC = string.char(137, 80, 78, 71, 13, 10, 26, 10)
 local JPEG_MAGIC = string.char(255, 216, 255)
+
+local clipboard = {}
+clipboard.DIR_NAME = "git-tasks-tern-paste"
+clipboard.TYPES_MAX_BYTES = 4096
+clipboard.TYPES_TIMEOUT_MS = 2000
+clipboard.READ_TIMEOUT_MS = 5000
+clipboard.SAVE_TIMEOUT_MS = 5000
+clipboard.MIME_ORDER = { "image/png", "image/jpeg", "image/gif", "image/webp" }
+clipboard.EXT = {
+	["image/png"] = "png",
+	["image/jpeg"] = "jpg",
+	["image/gif"] = "gif",
+	["image/webp"] = "webp",
+}
+clipboard.EXE_CANDIDATES = { "/usr/bin/wl-paste", "/usr/local/bin/wl-paste", "/bin/wl-paste" }
+clipboard.seq = 0
+-- Fixed helper: no interpolated values; paths arrive as positional args and
+-- image bytes over stdin. Creates a 0700 user-owned directory, refuses
+-- symlinked directories/files, writes a 0600 non-existing file, and prunes
+-- our own clipboard-* files older than 7 days (10080 minutes).
+clipboard.SAVE_SCRIPT = [=[
+umask 077
+dir=$1
+file=$2
+if [ -L "$dir" ]; then exit 42; fi
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then exit 42; fi
+mkdir -p -- "$dir" 2>/dev/null || exit 43
+if [ -L "$dir" ] || [ ! -d "$dir" ]; then exit 42; fi
+chmod 700 -- "$dir" 2>/dev/null || exit 42
+if [ -e "$file" ] || [ -L "$file" ]; then exit 44; fi
+find "$dir" -mindepth 1 -maxdepth 1 -type f \( -name 'clipboard-*.png' -o -name 'clipboard-*.jpg' -o -name 'clipboard-*.gif' -o -name 'clipboard-*.webp' \) -mmin +10080 -delete 2>/dev/null || true
+set -C
+cat > "$file" || exit 43
+chmod 600 -- "$file" 2>/dev/null || exit 43
+]=]
 
 local function start_image_ext(path: string): (string?, string?)
 	local base = string.match(path, "([^/]+)$") or path
@@ -360,6 +398,245 @@ local function start_image_display_name(path: string): string
 	return name
 end
 
+function clipboard.attach_entries(state: State, entries: { any }): boolean
+	local images = start_page.start_images(state)
+	local fresh: { any } = {}
+	local seen: { [string]: boolean } = {}
+	for _, entry in entries do
+		if not seen[entry.path] then
+			seen[entry.path] = true
+			local duplicate = false
+			for _, existing in images do
+				if existing.path == entry.path then
+					duplicate = true
+					break
+				end
+			end
+			if not duplicate then
+				table.insert(fresh, entry)
+			end
+		end
+	end
+	if #images + #fresh > start_page.START_IMAGE_MAX then
+		state.startError = "You can attach up to " .. tostring(start_page.START_IMAGE_MAX) .. " images."
+		return false
+	end
+	for _, entry in fresh do
+		state.startImageSeq = (tonumber(state.startImageSeq) or 0) + 1
+		entry.id = "i" .. tostring(state.startImageSeq)
+		table.insert(images, entry)
+	end
+	state.startError = nil
+	return true
+end
+
+function clipboard.cancel(state: State)
+	state.startClipGen = (tonumber(state.startClipGen) or 0) + 1
+	state.startClipPending = false
+end
+
+function clipboard.base(raw: any): string?
+	if type(raw) ~= "string" or raw == "" or #raw > 512 then
+		return nil
+	end
+	if string.sub(raw, 1, 1) ~= "/" then
+		return nil
+	end
+	if string.find(raw, "[%z\1-\31\127]") or worktree.has_dotdot(raw) then
+		return nil
+	end
+	local canon = worktree.canonical_path(raw)
+	if canon == "" or canon == "/" then
+		return nil
+	end
+	return canon
+end
+
+function clipboard.dir(): string?
+	local runtime = clipboard.base(tern.getenv("XDG_RUNTIME_DIR"))
+	if runtime then
+		return runtime .. "/" .. clipboard.DIR_NAME
+	end
+	local home = clipboard.base(tern.getenv("HOME"))
+	if home then
+		return home .. "/.cache/" .. clipboard.DIR_NAME
+	end
+	return nil
+end
+
+function clipboard.exe(): string
+	for _, path in clipboard.EXE_CANDIDATES do
+		local ok, exists = pcall(tern.fs.exists, path)
+		if ok and exists then
+			return path
+		end
+	end
+	return "wl-paste"
+end
+
+function clipboard.run(argv: { string }, opts: any, cb: (any) -> ())
+	local done = false
+	local function finish(result: any)
+		if done then
+			return
+		end
+		done = true
+		cb(result)
+	end
+	local ok, err = pcall(function()
+		tern.process.run(argv, opts, function(result: any)
+			finish(result)
+		end)
+	end)
+	if not ok then
+		finish({ status = -1, stdout = "", stderr = "", timed_out = false, spawn_error = tostring(err) })
+	end
+end
+
+function clipboard.pick_mime(raw: any): string?
+	if type(raw) ~= "string" or #raw == 0 or #raw > clipboard.TYPES_MAX_BYTES then
+		return nil
+	end
+	local available: { [string]: boolean } = {}
+	for line in string.gmatch(raw, "[^\r\n]+") do
+		local value = string.lower(util.trim(line))
+		if value ~= "" and #value <= 128 then
+			available[value] = true
+		end
+	end
+	for _, mime in clipboard.MIME_ORDER do
+		if available[mime] then
+			return mime
+		end
+	end
+	return nil
+end
+
+function clipboard.filename(dir: string, ext: string): string
+	local now = os.time()
+	for _ = 1, 1000 do
+		clipboard.seq += 1
+		local path = dir .. "/clipboard-" .. tostring(now) .. "-" .. tostring(clipboard.seq) .. "." .. ext
+		local ok, exists = pcall(tern.fs.exists, path)
+		if not ok or not exists then
+			return path
+		end
+	end
+	clipboard.seq += 1
+	return dir .. "/clipboard-" .. tostring(now) .. "-" .. tostring(clipboard.seq) .. "." .. ext
+end
+
+function clipboard.live(state: State, gen: number): boolean
+	if (tonumber(state.startClipGen) or 0) ~= gen then
+		return false
+	end
+	if state.mode ~= "start" or (state.startMode or "worktree") ~= "worktree" then
+		return false
+	end
+	return alive(state)
+end
+
+function clipboard.fail(state: State, gen: number, message: string)
+	if not clipboard.live(state, gen) then
+		return
+	end
+	state.startClipPending = false
+	state.startError = message
+	state.cx:render()
+end
+
+function clipboard.save(state: State, gen: number, dir: string, mime: string, bytes: string)
+	local ext = clipboard.EXT[mime]
+	if not ext then
+		clipboard.fail(state, gen, "Unsupported clipboard image type.")
+		return
+	end
+	local path = clipboard.filename(dir, ext)
+	if #path > start_page.START_IMAGE_PATH_MAX then
+		clipboard.fail(state, gen, "Clipboard image path is too long.")
+		return
+	end
+	clipboard.run(
+		{ "/bin/sh", "-c", clipboard.SAVE_SCRIPT, "git-tasks-paste", dir, path },
+		{ timeout_ms = clipboard.SAVE_TIMEOUT_MS, stdin = bytes },
+		function(result: any)
+			if not clipboard.live(state, gen) then
+				return
+			end
+			state.startClipPending = false
+			if result.spawn_error then
+				state.startError = "Could not save the clipboard image to a private temp file."
+				state.cx:render()
+				return
+			end
+			if result.timed_out then
+				state.startError = "Timed out saving the clipboard image."
+				state.cx:render()
+				return
+			end
+			if result.status ~= 0 then
+				if result.status == 42 or result.status == 44 then
+					state.startError = "Clipboard paste temp path is not a private regular file."
+				else
+					state.startError = "Could not save the clipboard image to a private temp file."
+				end
+				state.cx:render()
+				return
+			end
+			local entry, _ = start_page.validate_start_image(path)
+			if not entry or entry.size ~= #bytes then
+				pcall(tern.fs.remove, path)
+				state.startError = "Could not verify the saved clipboard image."
+				state.cx:render()
+				return
+			end
+			if not clipboard.attach_entries(state, { entry }) then
+				pcall(tern.fs.remove, path)
+			end
+			state.cx:render()
+		end
+	)
+end
+
+function clipboard.read(state: State, gen: number, dir: string, mime: string)
+	local exe = clipboard.exe()
+	clipboard.run(
+		{ exe, "--no-newline", "--type", mime },
+		{ timeout_ms = clipboard.READ_TIMEOUT_MS },
+		function(result: any)
+			if not clipboard.live(state, gen) then
+				return
+			end
+			if result.spawn_error then
+				clipboard.fail(state, gen, "Clipboard image paste needs wl-paste (wl-clipboard). Install it or paste an image file path in New worktree mode.")
+				return
+			end
+			if result.timed_out then
+				clipboard.fail(state, gen, "Timed out reading the clipboard image.")
+				return
+			end
+			if result.status ~= 0 then
+				clipboard.fail(state, gen, "Could not read the clipboard image.")
+				return
+			end
+			local bytes = if type(result.stdout) == "string" then result.stdout else ""
+			if #bytes == 0 then
+				clipboard.fail(state, gen, "Clipboard image is empty.")
+				return
+			end
+			if #bytes > start_page.START_IMAGE_MAX_BYTES then
+				clipboard.fail(state, gen, "Clipboard image is larger than 10 MB.")
+				return
+			end
+			if start_image_sniff(bytes) ~= mime then
+				clipboard.fail(state, gen, "Clipboard image data does not match its declared PNG, JPEG, GIF or WebP type.")
+				return
+			end
+			clipboard.save(state, gen, dir, mime, bytes)
+		end
+	)
+end
+
 function start_page.start_images(state: State): { any }
 	if type(state.startImages) ~= "table" then
 		state.startImages = {}
@@ -438,8 +715,72 @@ end
 function start_page.start_paste_image(state: State, raw: any): boolean
 	local text = if type(raw) == "string" then raw else ""
 	if text == "" then
-		state.startError = "Clipboard images can't be read by Tern plugin panes. Save the image to a file and paste its path in New worktree mode, or attach it after starting."
+		if (state.startMode or "worktree") ~= "worktree" then
+			state.startError = "Images can only be attached in New worktree mode."
+			return true
+		end
+		if #start_page.start_images(state) >= start_page.START_IMAGE_MAX then
+			state.startError = "You can attach up to " .. tostring(start_page.START_IMAGE_MAX) .. " images."
+			return true
+		end
+		if state.startClipPending then
+			return true
+		end
+		if (tern.getenv("WAYLAND_DISPLAY") or "") == "" then
+			state.startError = "Clipboard image paste needs a Wayland session (WAYLAND_DISPLAY is not set). Save the image to a file and paste its path in New worktree mode."
+			return true
+		end
+		local dir = clipboard.dir()
+		if not dir then
+			state.startError = "Clipboard image paste needs XDG_RUNTIME_DIR or HOME for a private temp file."
+			return true
+		end
+		clipboard.cancel(state)
+		local gen = tonumber(state.startClipGen) or 0
+		state.startClipPending = true
+		state.startError = nil
+		local exe = clipboard.exe()
+		clipboard.run(
+			{ exe, "--list-types" },
+			{ timeout_ms = clipboard.TYPES_TIMEOUT_MS },
+			function(result: any)
+				if not clipboard.live(state, gen) then
+					return
+				end
+				if result.spawn_error then
+					clipboard.fail(state, gen, "Clipboard image paste needs wl-paste (wl-clipboard). Install it or paste an image file path in New worktree mode.")
+					return
+				end
+				if result.timed_out then
+					clipboard.fail(state, gen, "Timed out listing clipboard types.")
+					return
+				end
+				if result.status ~= 0 then
+					clipboard.fail(state, gen, "Could not list clipboard types.")
+					return
+				end
+				local types = if type(result.stdout) == "string" then result.stdout else ""
+				if #types > clipboard.TYPES_MAX_BYTES then
+					clipboard.fail(state, gen, "Clipboard type list is too large.")
+					return
+				end
+				local mime = clipboard.pick_mime(types)
+				if not mime then
+					clipboard.fail(state, gen, "Clipboard does not contain a supported image (PNG, JPEG, GIF or WebP).")
+					return
+				end
+				clipboard.read(state, gen, dir, mime)
+			end
+		)
 		return true
+	end
+	if #text > start_page.START_PASTE_TEXT_MAX then
+		local first = string.match(text, "^%s*(%S)") or ""
+		if first == "/" or first == "'" or first == "\"" then
+			state.startError = "Pasted image paths are too long."
+			return true
+		end
+		return false
 	end
 	local candidates = start_image_candidates(text)
 	if not candidates then
@@ -447,6 +788,10 @@ function start_page.start_paste_image(state: State, raw: any): boolean
 	end
 	if (state.startMode or "worktree") ~= "worktree" then
 		state.startError = "Images can only be attached in New worktree mode."
+		return true
+	end
+	if #candidates > start_page.START_IMAGE_MAX then
+		state.startError = "You can attach up to " .. tostring(start_page.START_IMAGE_MAX) .. " images."
 		return true
 	end
 	local entries: { any } = {}
@@ -458,34 +803,7 @@ function start_page.start_paste_image(state: State, raw: any): boolean
 		end
 		table.insert(entries, entry)
 	end
-	local images = start_page.start_images(state)
-	local fresh: { any } = {}
-	local seen: { [string]: boolean } = {}
-	for _, entry in entries do
-		if not seen[entry.path] then
-			seen[entry.path] = true
-			local duplicate = false
-			for _, existing in images do
-				if existing.path == entry.path then
-					duplicate = true
-					break
-				end
-			end
-			if not duplicate then
-				table.insert(fresh, entry)
-			end
-		end
-	end
-	if #images + #fresh > start_page.START_IMAGE_MAX then
-		state.startError = "You can attach up to " .. tostring(start_page.START_IMAGE_MAX) .. " images."
-		return true
-	end
-	for _, entry in fresh do
-		state.startImageSeq = (tonumber(state.startImageSeq) or 0) + 1
-		entry.id = "i" .. tostring(state.startImageSeq)
-		table.insert(images, entry)
-	end
-	state.startError = nil
+	clipboard.attach_entries(state, entries)
 	return true
 end
 
@@ -2830,6 +3148,7 @@ local function start_submit(state: State)
 	end
 	state.startImages = {}
 	state.startImageSeq = 0
+	clipboard.cancel(state)
 	state.startError = nil
 	state.startPrompt = ""
 	state.startPromptCursor = 0
@@ -3010,6 +3329,7 @@ function start_page.start_select_repo(state: State, raw_repo: any): boolean
 end
 
 function start_page.start_enter(state: State)
+	clipboard.cancel(state)
 	start_page.start_refresh(state)
 	state.startRepoOpen = false
 	state.startRepoQuery = ""
@@ -5645,6 +5965,7 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		if value == "pr" or value == "worktree" or value == "repo" then
 			state.startMode = value
 			state.startError = nil
+			clipboard.cancel(state)
 			if value ~= "worktree" then
 				state.startImages = {}
 				state.startImageSeq = 0
@@ -6518,6 +6839,8 @@ local def: BlockDef<State> = {
 		state.startPromptCursor = 0
 		state.startImages = {}
 		state.startImageSeq = 0
+		state.startClipGen = 0
+		state.startClipPending = false
 		state.startError = nil
 		state.startRepo = ""
 		state.startRepoChosen = false

@@ -410,6 +410,54 @@ mutations = [
             "\t\tif not alive(state) then",
         )],
     ),
+    (
+        "start_f1_candidate_cap",
+        [(
+            "host.luau",
+            "\tif #candidates > start_page.START_IMAGE_MAX then",
+            "\tif false then",
+        )],
+    ),
+    (
+        "start_f1_raw_text_cap",
+        [(
+            "host.luau",
+            "\tif #text > start_page.START_PASTE_TEXT_MAX then",
+            "\tif false then",
+        )],
+    ),
+    (
+        "start_clipboard_cap_before_paste",
+        [(
+            "host.luau",
+            "\t\tif #start_page.start_images(state) >= start_page.START_IMAGE_MAX then",
+            "\t\tif false then",
+        )],
+    ),
+    (
+        "start_clipboard_magic_check",
+        [(
+            "host.luau",
+            "\t\t\tif start_image_sniff(bytes) ~= mime then",
+            "\t\t\tif false then",
+        )],
+    ),
+    (
+        "start_clipboard_generation_guard",
+        [(
+            "host.luau",
+            "\tif (tonumber(state.startClipGen) or 0) ~= gen then",
+            "\tif false then",
+        )],
+    ),
+    (
+        "start_clipboard_wayland_check",
+        [(
+            "host.luau",
+            "\t\tif (tern.getenv(\"WAYLAND_DISPLAY\") or \"\") == \"\" then",
+            "\t\tif false then",
+        )],
+    ),
 ]
 
 def restore():
