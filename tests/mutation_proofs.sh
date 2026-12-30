@@ -370,6 +370,46 @@ mutations = [
             ),
         ],
     ),
+    (
+        "start_nw_note_single_line",
+        [(
+            "host.luau",
+            "\tstate.nwNote = util.summarize_line(prompt, 120)",
+            "\tstate.nwNote = prompt",
+        )],
+    ),
+    (
+        "start_recent_repo_validation",
+        [(
+            "lib/util.luau",
+            "\t\tif type(value) == \"string\" and #value <= 200 and value ~= \"No project\" and util.repo_ok(value) then",
+            "\t\tif type(value) == \"string\" and #value <= 200 then",
+        )],
+    ),
+    (
+        "start_pr_query_preserved",
+        [(
+            "host.luau",
+            "\t\tstart_open_list(state, prompt)",
+            "\t\tstart_open_list(state, state.startPrompt)",
+        )],
+    ),
+    (
+        "start_recent_start_tab_skip",
+        [(
+            "host.luau",
+            "\t\t\t\tlocal skip = program == \"git-tasks.start\" or title == \"Git Tasks · start\"",
+            "\t\t\t\tlocal skip = false",
+        )],
+    ),
+    (
+        "start_files_gen_guard",
+        [(
+            "host.luau",
+            "\t\tif not alive(state) or state.startFilesGen ~= gen then",
+            "\t\tif not alive(state) then",
+        )],
+    ),
 ]
 
 def restore():

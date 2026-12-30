@@ -83,62 +83,84 @@ html.tabs-v #sidebar {
 	width: 100%;
 	max-width: 880px;
 	margin: 0 auto;
-	padding: 44px 24px 24px;
-	gap: 18px;
+	padding: 40px 24px 24px;
+	gap: 16px;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-hero'] {
 	align-items: center;
-	gap: 6px;
+	gap: 8px;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-title'] {
 	justify-content: center;
-	font-size: 30px;
-	line-height: 1.12;
-	letter-spacing: -0.025em;
+	font-size: 24px;
+	line-height: 1.2;
+	letter-spacing: -0.01em;
 	font-weight: 650;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-subtitle'] {
 	justify-content: center;
-	font-size: 13.5px;
+	font-size: 13px;
+	line-height: 1.35;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-chips'] {
 	justify-content: center;
-	margin-top: 6px;
+	margin-top: 4px;
 }
 
-[data-surface^='plugin.git-tasks.'] [data-role='start-chip'] {
-	border-radius: 10px;
+[data-surface^='plugin.git-tasks.'] [data-role='start-chips'] [data-role='start-chip'] {
+	border-radius: 999px;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-composer'] {
-	padding: 14px 14px 10px;
+	padding: 12px;
 	border: 1px solid var(--l2);
-	border-radius: 18px;
-	background: var(--fill-3);
-	box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+	border-radius: 12px;
+	background: var(--bg-4);
+	box-shadow: inset 0 1px 0 var(--glass-hi, transparent);
 }
 
+/* Tern draws `.sf-editor` in the mono face with `--sf-lh: var(--sf-grid-lh)`
+   (the terminal cell height) inside a sans region. Override all four so the
+   composer's 16px text keeps a 22px line box: otherwise lines overlap and
+   the capped scroller clips them. */
 [data-surface^='plugin.git-tasks.'] [data-role='start-composer'] .sf-editor {
-	min-height: 72px;
+	--sf-lh: 22px;
+	min-height: 88px;
 	padding: 0 !important;
 	border: 0 !important;
 	border-radius: 0 !important;
 	background: transparent !important;
 	box-shadow: none !important;
-	font-size: 15px;
+	font-family: var(--sans);
+	font-size: 16px;
+	line-height: 22px;
+	letter-spacing: -0.003em;
 }
 
-[data-surface^='plugin.git-tasks.'] [data-role='start-submit'] {
-	min-width: 34px;
-	height: 34px;
+[data-surface^='plugin.git-tasks.'] [data-role='start-composer'] .sf-editor.capped .sf-ed-scroll {
+	max-height: calc(var(--sf-ed-lines, 8) * 22px);
+	overflow-y: auto;
+}
+
+[data-surface^='plugin.git-tasks.'] [data-role='start-composer'] [data-role='start-submit'] {
+	min-width: 32px;
+	height: 32px;
 	padding: 0 12px;
 	border-radius: 999px;
 }
 
 [data-surface^='plugin.git-tasks.'] [data-role='start-footer'] {
 	padding: 0 4px;
+}
+
+[data-surface^='plugin.git-tasks.'] [data-role='start-recent'] {
+	padding: 0 4px;
+}
+
+[data-surface^='plugin.git-tasks.'] [data-role='start-recent'] [data-role='start-recent-chip'] {
+	border-radius: 999px;
 }

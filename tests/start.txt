@@ -1,0 +1,41 @@
+# Start page scenario: configure repos, select via searchable repo dropdown,
+# use recent repo chips, and type multiline prompt text.
+plugins run new_tab
+plugins expect "What should we work on?"
+
+# Configure two followed repositories through Settings.
+click "[data-id='main.startpage.startfooter.startSettings']"
+plugins expect "Settings"
+key e
+type "acme/one"
+key Enter
+type "acme/two"
+key Ctrl+s
+plugins expect "Saved."
+key Escape
+key Escape
+plugins expect "What should we work on?"
+wait 2000
+
+# Search and select two repos from the dropdown.
+click "[role='combobox']"
+type "one"
+shot dropdown-one
+click "div.sf-select-opt"
+click "[role='combobox']"
+type "two"
+shot dropdown
+click "div.sf-select-opt"
+
+# Click the recent chip for the first repository.
+click "[aria-label='Use repository acme/one']"
+shot default
+
+# Multiline prompt: wrapped long line plus Shift+Enter newline.
+click "[data-id='main.startpage.startcomposer.startPrompt']"
+type "This is a long first line of prompt text that wraps onto another visual line so we can verify line two stays visible in the composer."
+plugins expect "in the composer."
+key Shift+Enter
+type "second line after an explicit newline"
+plugins expect "second line after an explicit newline"
+shot multiline

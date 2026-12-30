@@ -1700,7 +1700,7 @@ function worktree.normalize_settled(raw: any): any
 		return nil
 	end
 	repo = worktree.safe_text(repo, 200)
-	if repo == "" then
+	if repo == "" or repo == "No project" or not util.repo_ok(repo) then
 		return nil
 	end
 	local repoRoot = raw.repoRoot

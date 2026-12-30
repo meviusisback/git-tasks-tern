@@ -147,6 +147,32 @@ function git.detect_repo(dir: string, cb: (string?) -> ()): ()
 	end)
 end
 
+function git.list_files(repo_root: string, cb: ({ string }, string?) -> ()): ()
+	if type(repo_root) ~= "string" or repo_root == "" or #repo_root > 4096 or string.find(repo_root, "%c") then
+		cb({}, "invalid repository folder")
+		return
+	end
+	run({ "git", "-C", repo_root, "ls-files", "--" }, 15000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb({}, err_text(result))
+			return
+		end
+		local files: { string } = {}
+		local seen: { [string]: boolean } = {}
+		for line in string.gmatch(tostring(result.stdout or ""), "[^\r\n]+") do
+			if #files >= 5000 then
+				break
+			end
+			local name = util.safe_text(line, 400)
+			if name ~= "" and not seen[name] and not string.find(name, "%c") then
+				seen[name] = true
+				table.insert(files, name)
+			end
+		end
+		cb(files, nil)
+	end)
+end
+
 function git.list_worktrees(repo_root: string, cb: ({ { path: string, branch: string } }, string?) -> ()): ()
 	run({ "git", "-C", repo_root, "worktree", "list", "--porcelain" }, 20000, function(result: any)
 		if result.spawn_error or result.timed_out or result.status ~= 0 then

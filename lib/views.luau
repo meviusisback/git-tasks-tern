@@ -2229,12 +2229,40 @@ function views.diff(state: any, _cx: BlockCx, opts: any?): BlockView
 	return { main = ui.col(main_children) }
 end
 
+function views.start_recent_repos(state: any): { string }
+	local out: { string } = {}
+	local seen: { [string]: boolean } = {}
+	local list = if type(state.recentRepos) == "table" then state.recentRepos else {}
+	for _, raw in list do
+		if type(raw) == "string" and raw ~= "No project" and util.repo_ok(raw) then
+			local key = string.lower(raw)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(out, raw)
+				if #out >= 5 then
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+function views.start_repo_entries(state: any): { any }
+	local query = if type(state.startRepoQuery) == "string" then state.startRepoQuery else ""
+	return util.start_repo_entries(state.repos, state.startCloneList, state.recentRepos, query)
+end
+
 function views.start(state: any, _cx: BlockCx): BlockView
-	local repos = if type(state.repos) == "table" then state.repos else {}
 	local mode = state.startMode or "worktree"
 	if mode ~= "pr" and mode ~= "worktree" and mode ~= "repo" then
 		mode = "worktree"
 	end
+	local repo = state.startRepo or ""
+	local query = if type(state.startRepoQuery) == "string" then state.startRepoQuery else ""
+	local repo_entries = views.start_repo_entries(state)
+	local total_repos = #util.start_repo_entries(state.repos, state.startCloneList, state.recentRepos, nil)
+	local recent_list = views.start_recent_repos(state)
 	local function mode_chip(label: string, value: string, icon: string): Node
 		return button(label, "start.mode=" .. value, {
 			size = "sm",
@@ -2249,12 +2277,17 @@ function views.start(state: any, _cx: BlockCx): BlockView
 		then "Search pull requests and issues…"
 		elseif mode == "repo"
 		then "Folder name (optional), e.g. my-project"
-		else "Describe a task, / for skills, @ for files, # for issues"
-	local mode_note = if mode == "pr"
-		then "PRs & issues"
-		elseif mode == "repo"
-		then "New repo"
-		else "New worktree"
+		else "Describe a task — / for skills, @ for files"
+	local repo_options: { any } = {}
+	for _, e in repo_entries do
+		local safe_repo = worktree.safe_text(e.repo, 200)
+		table.insert(repo_options, {
+			value = e.repo,
+			label = safe_repo,
+			detail = if e.is_local then "local clone" else "not cloned locally",
+			group = if query == "" then (if e.recent then "Recent" else "Repositories") else nil,
+		})
+	end
 	local hero = ui.node("col", {
 		key = "starthero",
 		role = "start-hero",
@@ -2282,18 +2315,69 @@ function views.start(state: any, _cx: BlockCx): BlockView
 		mode_chip("New worktree", "worktree", "branch"),
 		mode_chip("New repo", "repo", "folder"),
 	})
-	local composer = ui.node("col", {
-		key = "startcomposer",
-		role = "start-composer",
-		gap = "sm",
-		align = "stretch",
-	}, {
+	local repo_control: Node? = nil
+	if mode ~= "repo" then
+		if total_repos > 0 then
+			repo_control = with_key(ui.node("select", {
+				variant = "field",
+				size = "sm",
+				aria = "Repository",
+				search = true,
+				open = state.startRepoOpen == true,
+				active = state.startRepoActive,
+				query = query,
+				total = total_repos,
+				value = repo,
+				options = repo_options,
+				placeholder = "Find a repository…",
+				empty = "No matching repositories",
+			}), "startRepo")
+		else
+			repo_control = button("Follow repos", "openPicker", {
+				size = "sm",
+				icon = "plus",
+				title = "Choose repositories to follow",
+				aria = "Follow repositories",
+			})
+		end
+	end
+	local bar_left_children: { Node } = {}
+	if repo_control then
+		table.insert(bar_left_children, repo_control)
+	end
+	local bar_right_children: { Node } = {}
+	if mode == "worktree" then
+		table.insert(bar_right_children, button("Skills", "start.skills", {
+			size = "sm",
+			variant = "quiet",
+			icon = "sparkle",
+			title = "Insert a skill (/)",
+		}))
+		table.insert(bar_right_children, button("Files", "start.files", {
+			size = "sm",
+			variant = "quiet",
+			icon = "file",
+			title = "Attach a file (@)",
+		}))
+	end
+	table.insert(bar_right_children, button("Start", "start.go", {
+		size = "sm",
+		variant = "primary",
+		icon = "arrow-up",
+		role = "start-submit",
+		title = "Start",
+		basis = "content",
+		shrink = 0,
+	}))
+	local composer_children: { Node } = {
 		ui.node("editor", {
 			key = "startPrompt",
 			role = "start-input",
+			aria = "Task prompt",
 			text = state.startPrompt or "",
+			cursor = util.utf16_clamp(state.startPrompt or "", state.startPromptCursor),
 			placeholder = placeholder,
-			maxLines = 4,
+			maxLines = 8,
 		}),
 		ui.node("row", {
 			key = "startcomposerbar",
@@ -2303,56 +2387,126 @@ function views.start(state: any, _cx: BlockCx): BlockView
 			justify = "between",
 			wrap = true,
 		}, {
-			ui.node("row", { key = "startcomposerleft", gap = "xs", align = "center" }, {
-				button(mode_note, "start.nextMode", {
-					size = "sm",
-					variant = "quiet",
-					icon = "plus",
-					role = "start-workspace",
-					title = "Change what to start",
-				}),
-				ui.text({ ui.span(
-					if mode == "pr" then "Searches your pull requests and issues"
-					elseif mode == "repo" then "Creates a new repository and worktree"
-					else "Creates a worktree and opens the agent",
-					"muted"
-				) }),
-			}),
-			button("Start", "start.go", {
-				size = "sm",
-				variant = "primary",
-				icon = "arrow-up",
-				role = "start-submit",
-				title = "Start",
-				basis = "content",
-				shrink = 0,
-			}),
+			ui.node("row", { key = "startcomposerleft", gap = "xs", align = "center", wrap = true }, bar_left_children),
+			ui.node("row", { key = "startcomposerright", gap = "xs", align = "center" }, bar_right_children),
 		}),
-	})
+	}
+	if type(state.startError) == "string" and state.startError ~= "" then
+		table.insert(composer_children, with_key(ui.text({
+			ui.span(worktree.safe_text(state.startError, 300), "error"),
+		}), "starterror"))
+	end
+	if type(state.startCloneError) == "string" and state.startCloneError ~= "" then
+		table.insert(composer_children, with_key(ui.text({
+			ui.span("Local clone scan: " .. worktree.safe_text(state.startCloneError, 240), "warning"),
+		}), "startcloneerror"))
+	end
+	local composer = ui.node("col", {
+		key = "startcomposer",
+		role = "start-composer",
+		gap = "sm",
+		align = "stretch",
+	}, composer_children)
+	local recent_row: Node? = nil
+	if mode ~= "repo" and #recent_list > 0 then
+		local chips_children: { Node } = {
+			with_key(ui.text({ ui.span("Recent", "muted strong") }), "startrecentlabel"),
+		}
+		for i, r in recent_list do
+			local safe_repo = worktree.safe_text(r, 200)
+			local short = worktree.safe_text(string.match(safe_repo, "^[^/]+/(.+)$") or safe_repo, 40)
+			local selected = r == repo
+			table.insert(chips_children, with_key(button(short, "start.recent=" .. r, {
+				size = "sm",
+				variant = "quiet",
+				on = selected,
+				role = "start-recent-chip",
+				title = safe_repo,
+				aria = "Use repository " .. safe_repo,
+			}), "recent" .. tostring(i)))
+		end
+		recent_row = ui.node("row", {
+			key = "startrecent",
+			role = "start-recent",
+			gap = "xs",
+			align = "center",
+			wrap = true,
+		}, chips_children)
+	end
+	local completion: Node? = nil
+	if state.startCompKind == "skill" or state.startCompKind == "file" then
+		local kind = state.startCompKind
+		local items: { Node } = {}
+		local selected = math.clamp(tonumber(state.startCompSelected) or 1, 1, math.max(#(state.startCompItems or {}), 1))
+		for i, it in (state.startCompItems or {}) do
+			table.insert(items, ui.node("item", {
+				key = "c" .. tostring(i),
+				label = { ui.span(worktree.safe_text(it.label or "", 240), if i == selected then "strong" else nil) },
+				value = { ui.span(worktree.safe_text(it.detail or "", 120), "muted") },
+				icon = it.icon,
+			}))
+		end
+		local selected_id = if #items > 0
+			then "main.startpage.startcompwrap.startcomp.c" .. tostring(math.min(selected, #items))
+			else nil
+		local message = if type(state.startCompMessage) == "string" and state.startCompMessage ~= ""
+			then worktree.safe_text(state.startCompMessage, 160)
+			else if #items == 0 then "No matches" else nil
+		local header = if kind == "skill"
+			then "Skills — type to filter, Enter inserts, Esc closes"
+			else "Files — type to filter, Enter attaches, Esc closes"
+		local comp_children: { Node } = {
+			with_key(ui.text({ ui.span(header, "muted") }), "startcomphead"),
+		}
+		if #items > 0 and message then
+			table.insert(comp_children, with_key(ui.text({ ui.span(message, "muted") }), "startcompmsg"))
+		end
+		table.insert(comp_children, ui.node("list", {
+			key = "startcomp",
+			role = "start-comp-list",
+			selected = selected_id,
+			filter = state.startCompQuery or "",
+			max = { lines = 6 },
+			empty = { ui.span(message or "No matches", "muted") },
+		}, items))
+		completion = ui.node("col", {
+			key = "startcompwrap",
+			role = "start-completions",
+			gap = "xs",
+			align = "stretch",
+		}, comp_children)
+	end
 	local footer = ui.node("row", {
 		key = "startfooter",
 		role = "start-footer",
 		gap = "sm",
 		align = "center",
-		justify = "between",
+		justify = "end",
 		wrap = true,
 	}, {
-		button("New workspace", "start.nextMode", {
+		with_key(button("Settings", "openSettings", {
 			size = "sm",
 			variant = "quiet",
-			icon = "plus",
-			title = "Change what to start",
-		}),
-		ui.node("row", { key = "startfooterright", gap = "xs", align = "center" }, {
-			ui.text({ ui.span(
-				if #repos == 0 then "No repositories followed"
-				elseif #repos == 1 then "1 repository"
-				else tostring(#repos) .. " repositories",
-				"muted"
-			) }),
-			button("", "openSettings", { size = "sm", variant = "quiet", icon = "sliders", title = "Repositories and settings" }),
-		}),
+			icon = "sliders",
+			title = "Repositories and settings",
+			aria = "Repositories and settings",
+		}), "startSettings"),
 	})
+	local page_children: { Node } = { hero, chips, composer }
+	if recent_row then
+		table.insert(page_children, recent_row)
+	end
+	if completion then
+		table.insert(page_children, completion)
+	end
+	table.insert(page_children, footer)
+	local hint = if state.startRepoOpen
+		then "Type to filter repositories  ↑↓ move  Enter select  Esc close"
+		elseif mode == "pr"
+		then "Type a PR or issue search  Enter search  Esc close"
+		elseif mode == "repo"
+		then "Type a folder name  Enter create  Esc close"
+		else "Enter start  Shift+Enter newline  / skills  @ files  Esc close"
 	return {
 		main = ui.col({
 			ui.node("col", {
@@ -2360,10 +2514,10 @@ function views.start(state: any, _cx: BlockCx): BlockView
 				role = "start-page",
 				gap = "md",
 				align = "stretch",
-			}, { hero, chips, composer, footer }),
+			}, page_children),
 		}),
 		dock = ui.col({
-			ui.text({ ui.span("Type a task, Tab/Enter start  Esc leave field", "dim") }),
+			ui.text({ ui.span(hint, "dim") }),
 		}),
 	}
 end

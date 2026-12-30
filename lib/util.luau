@@ -563,6 +563,330 @@ function util.truncate_utf8(s: string, limit: number): string
 	end
 	return table.concat(out)
 end
+-- Single-line, whitespace-collapsed, codepoint-bounded summary (notes, search
+-- queries). Never splits a UTF-8 sequence.
+function util.summarize_line(text: any, max_chars: number?): string
+	local limit = max_chars or 120
+	local s = util.safe_text(text, false)
+	if limit <= 0 or s == "" then
+		return ""
+	end
+	local cps = decode_codepoints(s)
+	if #cps > limit then
+		local out: { string } = {}
+		for i = 1, limit do
+			table.insert(out, encode_codepoint(cps[i]))
+		end
+		s = table.concat(out)
+	end
+	return util.trim(s)
+end
+
+-- Decodes one UTF-8 sequence starting at byte `i` (1-based); invalid bytes
+-- are returned as single-byte code points so offsets never run backwards.
+local function decode_one(s: string, i: number): (number, number)
+	local n = #s
+	local b1 = string.byte(s, i) or 0
+	if b1 < 0x80 then
+		return b1, 1
+	end
+	if b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= n then
+		local b2 = string.byte(s, i + 1) or 0
+		if b2 >= 0x80 and b2 <= 0xBF then
+			return (b1 - 0xC0) * 64 + (b2 - 0x80), 2
+		end
+	elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= n then
+		local b2 = string.byte(s, i + 1) or 0
+		local b3 = string.byte(s, i + 2) or 0
+		if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+			local cp = (b1 - 0xE0) * 4096 + (b2 - 0x80) * 64 + (b3 - 0x80)
+			if cp >= 0x800 and not (cp >= 0xD800 and cp <= 0xDFFF) then
+				return cp, 3
+			end
+		end
+	elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= n then
+		local b2 = string.byte(s, i + 1) or 0
+		local b3 = string.byte(s, i + 2) or 0
+		local b4 = string.byte(s, i + 3) or 0
+		if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+			local cp = (b1 - 0xF0) * 262144 + (b2 - 0x80) * 4096 + (b3 - 0x80) * 64 + (b4 - 0x80)
+			if cp >= 0x10000 and cp <= 0x10FFFF then
+				return cp, 4
+			end
+		end
+	end
+	return b1, 1
+end
+
+-- UTF-16 code-unit helpers for Tern editor/input `cursor` offsets. Tern
+-- measures `cursor`, `anchor`, `decor` and `edit` ranges in UTF-16 units.
+function util.utf16_len(s: any): number
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local units = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		units += if cp > 0xFFFF then 2 else 1
+		i += size
+	end
+	return units
+end
+
+function util.utf16_clamp(s: any, offset: any): number
+	local total = util.utf16_len(s)
+	local n = tonumber(offset)
+	if not n or n ~= n then
+		return total
+	end
+	n = math.floor(n)
+	if n < 0 then
+		return 0
+	end
+	if n > total then
+		return total
+	end
+	return n
+end
+
+-- Rounds an offset inside a surrogate pair down to the character's start.
+function util.utf16_align(s: any, offset: any): number
+	local want = util.utf16_clamp(s, offset)
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local units = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		local w = if cp > 0xFFFF then 2 else 1
+		if units + w > want then
+			return units
+		end
+		units += w
+		i += size
+	end
+	return units
+end
+
+function util.utf16_to_byte(s: any, offset: any): number
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local want = util.utf16_clamp(s, offset)
+	local units = 0
+	local bytes = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		local w = if cp > 0xFFFF then 2 else 1
+		if units + w > want then
+			break
+		end
+		units += w
+		bytes += size
+		i += size
+	end
+	return bytes
+end
+
+function util.byte_to_utf16(s: any, byte_index: any): number
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local limit = math.clamp(math.floor(tonumber(byte_index) or 0), 0, #s)
+	local units = 0
+	local bytes = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		if bytes + size > limit then
+			break
+		end
+		bytes += size
+		units += if cp > 0xFFFF then 2 else 1
+		i += size
+	end
+	return units
+end
+
+function util.utf16_prev(s: any, offset: any): number
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local want = util.utf16_align(s, offset)
+	local units = 0
+	local prev = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		local w = if cp > 0xFFFF then 2 else 1
+		if units + w > want then
+			return prev
+		end
+		prev = units
+		units += w
+		if units >= want then
+			return prev
+		end
+		i += size
+	end
+	return prev
+end
+
+function util.utf16_next(s: any, offset: any): number
+	if type(s) ~= "string" or s == "" then
+		return 0
+	end
+	local want = util.utf16_align(s, offset)
+	local total = util.utf16_len(s)
+	local units = 0
+	local i = 1
+	while i <= #s do
+		local cp, size = decode_one(s, i)
+		local w = if cp > 0xFFFF then 2 else 1
+		if units >= want then
+			return math.min(units + w, total)
+		end
+		units += w
+		i += size
+	end
+	return total
+end
+
+-- Replaces the UTF-16 range `from..to` with `insert`; returns the new text
+-- and the caret's new UTF-16 offset (right after the inserted text).
+function util.utf16_splice(s: any, from: any, to: any, insert: any): (string, number)
+	local text = if type(s) == "string" then s else ""
+	local a = util.utf16_align(text, from)
+	local b = util.utf16_align(text, to)
+	if b < a then
+		a, b = b, a
+	end
+	local ins = if type(insert) == "string" then insert else ""
+	local b_from = util.utf16_to_byte(text, a)
+	local b_to = util.utf16_to_byte(text, b)
+	local out = string.sub(text, 1, b_from) .. ins .. string.sub(text, b_to + 1)
+	return out, a + util.utf16_len(ins)
+end
+
+util.MAX_RECENT_REPOS = 12
+
+-- Validated, bounded recent-repo history: only owner/repo strings, never
+-- "No project", deduped case-insensitively, most-recent first.
+function util.parse_recent_repos(raw: any, max: number?): { string }
+	local limit = max or util.MAX_RECENT_REPOS
+	local out: { string } = {}
+	if type(raw) ~= "table" or limit <= 0 then
+		return out
+	end
+	local seen: { [string]: boolean } = {}
+	for _, value in ipairs(raw) do
+		if type(value) == "string" and #value <= 200 and value ~= "No project" and util.repo_ok(value) then
+			local key = string.lower(value)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(out, value)
+				if #out >= limit then
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+function util.push_recent_repo(list: any, repo: any, max: number?): { string }
+	local limit = max or util.MAX_RECENT_REPOS
+	local out: { string } = {}
+	if type(repo) == "string" and #repo <= 200 and repo ~= "No project" and util.repo_ok(repo) then
+		table.insert(out, repo)
+	end
+	local seen: { [string]: boolean } = {}
+	if out[1] then
+		seen[string.lower(out[1])] = true
+	end
+	if limit > 0 then
+		for _, value in util.parse_recent_repos(list, limit) do
+			local key = string.lower(value)
+			if not seen[key] then
+				seen[key] = true
+				table.insert(out, value)
+				if #out >= limit then
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Merged Start-page repository choices: recent repos first, then followed
+-- repos, then local clones not already listed; deduped case-insensitively.
+-- Filters by case-insensitive substring on owner/repo or repo name while
+-- keeping recent-first ordering.
+function util.start_repo_entries(followed: any, clones: any, recent: any, query: string?): { { repo: string, is_local: boolean, recent: boolean } }
+	local local_by_key: { [string]: boolean } = {}
+	if type(clones) == "table" then
+		for _, c in clones do
+			if type(c) == "table" and type(c.repo) == "string" and c.repo ~= "" and #c.repo <= 200
+				and c.repo ~= "No project" and not string.find(c.repo, "%c") then
+				local_by_key[string.lower(c.repo)] = true
+			end
+		end
+	end
+	local recent_list = util.parse_recent_repos(recent)
+	local recent_keys: { [string]: boolean } = {}
+	for _, r in recent_list do
+		recent_keys[string.lower(r)] = true
+	end
+	local all: { { repo: string, is_local: boolean, recent: boolean } } = {}
+	local seen: { [string]: boolean } = {}
+	local function add(repo: any, is_recent: boolean)
+		if type(repo) ~= "string" or repo == "" or #repo > 200 or repo == "No project"
+			or string.find(repo, "%c") then
+			return
+		end
+		local key = string.lower(repo)
+		if seen[key] then
+			return
+		end
+		seen[key] = true
+		table.insert(all, { repo = repo, is_local = local_by_key[key] == true, recent = is_recent })
+	end
+	for _, r in recent_list do
+		add(r, true)
+	end
+	if type(followed) == "table" then
+		for _, r in followed do
+			if util.repo_ok(r) then
+				add(r, recent_keys[string.lower(r)] == true)
+			end
+		end
+	end
+	if type(clones) == "table" then
+		for _, c in clones do
+			if type(c) == "table" and type(c.repo) == "string" and c.repo ~= "" and #c.repo <= 200
+				and c.repo ~= "No project" and not string.find(c.repo, "%c") then
+				add(c.repo, recent_keys[string.lower(c.repo)] == true)
+			end
+		end
+	end
+	local q = string.lower(util.trim(query or ""))
+	if q == "" then
+		return all
+	end
+	local out: { { repo: string, is_local: boolean, recent: boolean } } = {}
+	for _, e in all do
+		local full = string.lower(e.repo)
+		local name = string.lower(string.match(e.repo, "^[^/]+/(.+)$") or e.repo)
+		if string.find(full, q, 1, true) ~= nil or string.find(name, q, 1, true) ~= nil then
+			table.insert(out, e)
+		end
+	end
+	return out
+end
 
 -- Sanitizes untrusted Markdown before a renderer draws it. Images are
 -- dropped (a remote image is a beacon); link destinations are strictly

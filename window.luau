@@ -1772,10 +1772,14 @@ end
 
 local function thread_settle_plain(cx: any, item: any): ()
 	local cwd = tostring(item.cwd or "")
-	if worktree.meta_key_ok(cwd) then
+	local project = tostring(item.project or "")
+	local title = tostring(item.title or "")
+	local is_start = item.startTab == true or title == "Git Tasks · start"
+	local can_record = not is_start and project ~= "No project" and util.repo_ok(project)
+	if can_record and worktree.meta_key_ok(cwd) then
 		local record = {
 			path = cwd,
-			repo = tostring(item.project or "No project"),
+			repo = project,
 			repoRoot = cwd,
 			displayName = tostring(item.title or "Thread"),
 			branch = tostring(item.branch or ""),
@@ -3720,14 +3724,23 @@ local function build_thread_model(cx: any): any
 			local hook_name = live_meta_name(hook_meta)
 			local agent_pane_title = ""
 			local terminal_pane_title = ""
+			local is_start_tab = false
 			if type(panes) == "table" then
 				for _, pane in panes do
-					if type(pane) == "table" and pane.tab == tab.id and type(pane.title) == "string" then
-						local pane_title_text = worktree.safe_text(pane.title, 80)
-						if pane_title_text ~= "" and pane.kind == "agent" and agent_pane_title == "" then
-							agent_pane_title = pane_title_text
-						elseif pane_title_text ~= "" and pane.kind == "terminal" and terminal_pane_title == "" then
-							terminal_pane_title = pane_title_text
+					if type(pane) == "table" and pane.tab == tab.id then
+						if pane.kind == "plugin" then
+							local block_kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind or pane.program
+							if block_kind == "git-tasks.start" or tostring(pane.title or "") == "Git Tasks · start" then
+								is_start_tab = true
+							end
+						end
+						if type(pane.title) == "string" then
+							local pane_title_text = worktree.safe_text(pane.title, 80)
+							if pane_title_text ~= "" and pane.kind == "agent" and agent_pane_title == "" then
+								agent_pane_title = pane_title_text
+							elseif pane_title_text ~= "" and pane.kind == "terminal" and terminal_pane_title == "" then
+								terminal_pane_title = pane_title_text
+							end
 						end
 					end
 				end
@@ -3828,6 +3841,7 @@ local function build_thread_model(cx: any): any
 				agentState = agent_state,
 				canMove = can_move,
 				dirty = dirty,
+				startTab = is_start_tab,
 			}
 			local dedupe_key = if type(entry_path) == "string" and entry_path ~= "" then entry_path else ""
 			if dedupe_key ~= "" and seen_threads[dedupe_key] then
@@ -3906,6 +3920,7 @@ local function build_thread_model(cx: any): any
 						agentState = row.agentState,
 						canMove = row.canMove == true,
 						dirty = row.dirty == true,
+						startTab = row.startTab == true,
 					})
 				end
 			end
@@ -3914,8 +3929,9 @@ local function build_thread_model(cx: any): any
 	thread_panel.items = items
 	local entries = {}
 	for _, rec in worktree.read_settled_entries() do
+		local repo_ok = type(rec.repo) == "string" and rec.repo ~= "No project" and util.repo_ok(rec.repo)
 		local meta = worktree.get_meta(rec.path)
-		if type(meta) ~= "table" or meta.settledAt ~= nil then
+		if repo_ok and (type(meta) ~= "table" or meta.settledAt ~= nil) then
 			table.insert(entries, rec)
 		end
 	end
