@@ -2757,6 +2757,54 @@ local function panel_open_pr(cx: any): ()
 	cx:open(target)
 end
 
+-- Opens Tern's native Review changes view for the checkout the branch card
+-- shows. review_changes acts on the focused pane's checkout, so if focus
+-- sits on a block in another directory, focus a pane of that checkout first.
+local function panel_open_review(cx: any): ()
+	if not cx or type(branch_panel.context) ~= "table" then
+		return
+	end
+	local ctx = branch_panel.context
+	local want_cwd = worktree.canonical_path(ctx.cwd or "")
+	local function on_checkout(pane: any): boolean
+		return type(pane) == "table" and type(pane.cwd) == "string"
+			and want_cwd ~= "" and worktree.canonical_path(pane.cwd) == want_cwd
+	end
+	local ok_focus, focused = pcall(function()
+		local id = cx.session:focused()
+		return cx.session:pane(id)
+	end)
+	if not (ok_focus and on_checkout(focused)) then
+		local ok_panes, panes = pcall(function()
+			return cx.session:panes()
+		end)
+		if ok_panes and type(panes) == "table" then
+			local tab_id = if type(focused) == "table" then focused.tab else nil
+			local pick: any = nil
+			for _, pane in panes do
+				if on_checkout(pane) and (tab_id == nil or pane.tab == tab_id)
+					and (pane.kind == "terminal" or pane.kind == "agent") then
+					pick = pane
+					break
+				end
+			end
+			if pick and cx.layout ~= nil and type(cx.layout.focus) == "function" then
+				pcall(function()
+					cx.layout:focus(pick.pane)
+				end)
+			end
+		end
+	end
+	local ok, err = pcall(function()
+		cx:command("review_changes")
+	end)
+	if not ok then
+		pcall(function()
+			cx:toast("error", "Could not open Tern's diff review", tostring(err))
+		end)
+	end
+end
+
 local function panel_action(id: string, cx: any): ()
 	if branch_panel.unloaded or type(id) ~= "string" or id == "" or #id > 64 then
 		return
@@ -2779,6 +2827,10 @@ local function panel_action(id: string, cx: any): ()
 		if type(settle_scan) == "function" then
 			settle_scan(cx, { panes_changed = true })
 		end
+		return
+	end
+	if id == "review-diff" then
+		panel_open_review(cx)
 		return
 	end
 	if id == "open-folder" then
@@ -3208,7 +3260,11 @@ local function thread_match_project(cwd: string, entries_sorted: { any }): (stri
 			if key == "" then
 				key = "path:" .. repo_root
 			end
-			return nil, entry.meta, key
+			-- The cwd is in the repository but not in a registered worktree
+			-- (for example the main checkout): use the repo for grouping only,
+			-- never adopt a worktree's metadata (its settled state, PR or name
+			-- belong to that worktree's thread alone).
+			return nil, worktree.repo_group_meta(entry.meta), key
 		end
 	end
 	local resolved = thread_resolve_project(cwd)

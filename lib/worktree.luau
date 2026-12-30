@@ -145,6 +145,16 @@ function worktree.fallback_display(repo: any): string
 	return worktree.safe_text("New worktree (" .. worktree.repo_basename(repo) .. ")", 80)
 end
 
+-- Grouping-only metadata for a tab that resolved to a repository through a
+-- worktree entry's repoRoot (e.g. the repository's main checkout). It carries
+-- only the repo label: settled state, PR details and the name belong to the
+-- worktree's own thread and must never leak onto another thread that merely
+-- shares the repository.
+function worktree.repo_group_meta(meta: any): any
+	local repo = if type(meta) == "table" and type(meta.repo) == "string" then meta.repo else ""
+	return { repo = worktree.safe_text(repo, 80) }
+end
+
 -- True when displayName is only the generic "New worktree (repo)" fallback
 -- placeholder with no PR, commit or starting note behind it. A live pane
 -- title (the agent/session title) says more than that placeholder, so callers
