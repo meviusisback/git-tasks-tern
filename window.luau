@@ -1697,19 +1697,7 @@ local function thread_toast(live_cx: any, level: string, text: string, sub: stri
 	end
 end
 
-local function thread_expand_settled(): ()
-	if not thread_panel.collapsedSettled then
-		return
-	end
-	thread_panel.collapsedSettled = false
-	thread_panel.model_sig = ""
-	pcall(function()
-		tern.kv.set("settledPanelCollapsed", false)
-	end)
-end
-
 local function thread_settle_plain(cx: any, item: any): ()
-	thread_expand_settled()
 	local cwd = tostring(item.cwd or "")
 	if worktree.meta_key_ok(cwd) then
 		local record = {
@@ -1812,9 +1800,6 @@ local function thread_run_settle(cx: any, path: any): ()
 			panel_set_notice(tone, text .. (if sub and sub ~= "" then "; " .. sub else ""))
 		else
 			thread_toast(live_cx or cx, level, text, sub)
-		end
-		if not err and not (result and result.active == true) then
-			thread_expand_settled()
 		end
 		load_meta_cache()
 		if matches_branch and panel_publish then
@@ -4064,9 +4049,12 @@ end
 -- Open the PR in Tern's own GitHub/git pane, after the thread tab is the
 -- focused tab, so the pane lands inside the reopened thread's tab instead of
 -- the tab that was active before the click.
-local function open_pr_pane(cx: any, owner_pane: number, url: any): ()
+local function open_pr_pane(cx: any, owner_pane: number, url: any, on_done: ((any) -> ())?): ()
 	local target = util.external_url(url)
 	if not target or not cx or type(cx.open) ~= "function" then
+		if on_done then
+			on_done(cx)
+		end
 		return
 	end
 	local owner_tab: number? = nil
@@ -4089,26 +4077,43 @@ local function open_pr_pane(cx: any, owner_pane: number, url: any): ()
 		cx:open(target)
 	end)
 	if not ok then
+		if on_done then
+			on_done(cx)
+		end
 		return
 	end
-	-- The GitHub/GitHub PR block opens beside the focused thread pane; move it
-	-- below the thread so the pinned Git Tasks column stays on the right.
-	pcall(function()
+	local tries = 0
+	local function place(use_cx: any)
 		local new_pane: number? = nil
-		local panes = cx.session:panes()
-		if type(panes) == "table" then
-			for _, p in panes do
-				if type(p) == "table" and type(p.pane) == "number" and not before[p.pane] then
-					if owner_tab == nil or p.tab == owner_tab then
-						new_pane = p.pane
+		pcall(function()
+			local panes = use_cx.session:panes()
+			if type(panes) == "table" then
+				for _, p in panes do
+					if type(p) == "table" and type(p.pane) == "number" and not before[p.pane] then
+						if owner_tab == nil or p.tab == owner_tab then
+							new_pane = p.pane
+						end
 					end
 				end
 			end
+			if new_pane ~= nil and use_cx.layout ~= nil and type(use_cx.layout.move) == "function" then
+				use_cx.layout:move(new_pane, owner_pane, "down", { focus = false })
+			end
+		end)
+		if new_pane == nil and tries < 4 then
+			tries += 1
+			tern.timer(60, function(next_cx: any?)
+				if next_cx then
+					place(next_cx)
+				end
+			end)
+			return
 		end
-		if new_pane ~= nil and cx.layout ~= nil and type(cx.layout.move) == "function" then
-			cx.layout:move(new_pane, owner_pane, "down", { focus = false })
+		if on_done then
+			on_done(use_cx)
 		end
-	end)
+	end
+	place(cx)
 end
 
 local function thread_open_settled(cx: any, index: number): ()
@@ -4141,20 +4146,25 @@ local function thread_open_settled(cx: any, index: number): ()
 		return
 	end
 	thread_unsettle(cx, index, function(use_cx: any, opened_pane: number, tab_id: number?)
-		local function open_pr(live_cx: any)
-			if pr_url ~= nil then
-				open_pr_pane(live_cx, opened_pane, pr_url)
+		local id = tonumber(tab_id)
+		local function pin_tasks(live_cx: any)
+			if id ~= nil then
+				ensure_tab_has_tasks(live_cx, id, 0, opened_pane)
 			end
 		end
-		local id = tonumber(tab_id)
-		if id == nil then
-			open_pr(use_cx)
+		if id ~= nil then
+			dismissed_tabs[id] = nil
+		end
+		if pr_url == nil then
+			pin_tasks(use_cx)
 			return
 		end
-		dismissed_tabs[id] = nil
-		-- Pin Git Tasks beside the thread first; once it exists, open the PR
-		-- below the thread so both stay in the settled thread's tab.
-		ensure_tab_has_tasks(use_cx, id, 0, opened_pane, open_pr)
+		-- One pane at a time: the PR opens alone beside the thread, moves
+		-- below it, and only then does Git Tasks split the thread pane right.
+		-- No two blocks ever compete for the same right slot.
+		open_pr_pane(use_cx, opened_pane, pr_url, function(live_cx: any)
+			pin_tasks(live_cx)
+		end)
 	end)
 end
 
@@ -4706,9 +4716,6 @@ local function thread_event(ev: any, cx: any): ()
 	end
 	if value == "toggleSettled" then
 		thread_panel.collapsedSettled = not thread_panel.collapsedSettled
-		pcall(function()
-			tern.kv.set("settledPanelCollapsed", thread_panel.collapsedSettled == true)
-		end)
 		thread_panel.model_sig = ""
 		if cx then
 			thread_refresh(cx)
@@ -4764,12 +4771,7 @@ if panel_available() then
 		return tern.kv.get("branchPanelCollapsed")
 	end)
 	branch_panel.collapsed = ok_collapsed and saved_collapsed == true
-	local ok_settled_collapsed, saved_settled_collapsed = pcall(function()
-		return tern.kv.get("settledPanelCollapsed")
-	end)
-	thread_panel.collapsedSettled = if ok_settled_collapsed and type(saved_settled_collapsed) == "boolean"
-		then saved_settled_collapsed
-		else true
+	thread_panel.collapsedSettled = true
 	local ok_groups, saved_groups = pcall(function()
 		return tern.kv.get("threadSidebarCollapsedGroups")
 	end)
