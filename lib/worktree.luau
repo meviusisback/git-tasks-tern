@@ -828,7 +828,7 @@ local META_KEYS = {
 	"repo", "repoRoot", "displayName", "nameSource", "provisionalBranch",
 	"prNumber", "prUrl", "prState", "prBranch", "cleanupDismissedKey",
 	"settleDismissedKey", "settledAt", "settledReason", "createdAt",
-	"agentProvider",
+	"agentProvider", "agentModel",
 }
 
 local function finite_number(v: any): number?
@@ -966,6 +966,16 @@ function worktree.normalize_meta(raw: any): any
 		end
 		meta.agentProvider = raw.agentProvider
 	end
+	if raw.agentModel ~= nil then
+		if meta.agentProvider == nil then
+			return nil
+		end
+		local model = providers.normalize_model(meta.agentProvider, raw.agentModel)
+		if model == "" then
+			return nil
+		end
+		meta.agentModel = model
+	end
 	if (raw.settledAt ~= nil) ~= (raw.settledReason ~= nil) then
 		return nil
 	end
@@ -1012,6 +1022,10 @@ function worktree.new_meta(opts: any): any
 	end
 	if providers.is_worktree_provider(o.agentProvider) then
 		meta.agentProvider = o.agentProvider
+		local model = providers.normalize_model(o.agentProvider, o.agentModel)
+		if model ~= "" then
+			meta.agentModel = model
+		end
 	end
 	if o.settledAt ~= nil and worktree.parse_settle_reason(o.settledReason) ~= nil then
 		meta.settledAt = o.settledAt
@@ -1102,6 +1116,8 @@ function worktree.ensure_meta(path: any, defaults: any): (any, boolean)
 		prBranch = d.prBranch,
 		cleanupDismissedKey = d.cleanupDismissedKey,
 		settleDismissedKey = d.settleDismissedKey,
+		agentProvider = d.agentProvider,
+		agentModel = d.agentModel,
 		createdAt = d.createdAt,
 	})
 	if not meta then

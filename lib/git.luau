@@ -321,6 +321,30 @@ function git.create_worktree(repo_root: string, branch: string, base_ref: string
 	end)
 end
 
+-- Creates a brand-new local repo at dest (git init -b main) with one empty
+-- initial commit, so worktree creation has a HEAD to branch from. The
+-- folder is left in place on commit failure (missing git identity) with an
+-- actionable error; nothing is deleted.
+function git.init_repo(dest: string, cb: (string?) -> ())
+	if not dest or dest == "" or string.find(dest, "[\r\n]") then
+		cb("invalid folder")
+		return
+	end
+	run({ "git", "init", "-b", "main", dest }, 30000, function(result: any)
+		if result.spawn_error or result.timed_out or result.status ~= 0 then
+			cb("git init failed: " .. err_text(result))
+			return
+		end
+		run({ "git", "-C", dest, "commit", "--allow-empty", "-m", "chore: initial commit" }, 30000, function(commit: any)
+			if commit.spawn_error or commit.timed_out or commit.status ~= 0 then
+				cb("git init done, but the initial commit failed (" .. err_text(commit) .. ") — set git user.name/user.email, then open a worktree from the folder")
+				return
+			end
+			cb(nil)
+		end)
+	end)
+end
+
 -- Lists local and origin remote refs for the base branch selector.
 function git.list_base_refs(repo_root: string, cb: ({ string }, string?) -> ()): ()
 	if not repo_root or repo_root == "" then

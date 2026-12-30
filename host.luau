@@ -41,14 +41,15 @@ end
 local FIELD_IDS: { [string]: string } = {
 	query = "main.query",
 	comment = "dock.comment",
-	settingsRepos = "main.repos",
-	settingsRoots = "main.roots",
-	settingsAgent = "main.agent",
-	setupBranch = "main.branch",
-	setupSkill = "main.skill",
-	setupTarget = "main.target",
+	settingsRepos = "main.f_repos.repos",
+	settingsRoots = "main.f_roots.roots",
+	settingsAgent = "main.f_agent.agent",
+	setupBranch = "main.f_branch.branch",
+	setupSkill = "main.f_skill.skill",
+	setupTarget = "main.f_target.target",
 	pickerQuery = "main.pquery",
-	newWorktreeNote = "main.nwNote",
+	newWorktreeNote = "main.f_note.nwNote",
+	newRepoName = "main.f_nrName.nrName",
 	renameText = "main.renameText",
 }
 
@@ -108,6 +109,48 @@ local function alive(state: State): boolean
 	end
 	retire(state)
 	return false
+end
+
+local MODEL_KEY_PREFIX = "providerModel:"
+
+local function remembered_model(base_raw: any): string
+	local base = providers.normalize_base(base_raw)
+	return providers.normalize_model(base, tern.kv.get(MODEL_KEY_PREFIX .. base))
+end
+
+local function persist_model_choice(base_raw: any, model_raw: any)
+	local base = providers.normalize_base(base_raw)
+	local model = providers.normalize_model(base, model_raw)
+	tern.kv.set(MODEL_KEY_PREFIX .. base, if model ~= "" then model else nil)
+end
+
+-- Discovers omp/pi model lists once per base per block; failure leaves the
+-- seed/default options. Results only populate the in-memory catalog cache.
+local function ensure_model_discovery(state: State, base_raw: any)
+	local base = providers.normalize_base(base_raw)
+	if base ~= "omp" and base ~= "pi" then
+		return
+	end
+	if type(state.modelCatalog) ~= "table" then
+		state.modelCatalog = {}
+	end
+	if type(state.modelLoading) ~= "table" then
+		state.modelLoading = {}
+	end
+	if state.modelCatalog[base] ~= nil or state.modelLoading[base] == true then
+		return
+	end
+	state.modelLoading[base] = true
+	providers.discover(base, function(ids: any)
+		if not alive(state) then
+			return
+		end
+		state.modelLoading[base] = false
+		state.modelCatalog[base] = if type(ids) == "table" then ids else {}
+		if state.mode == "setup" or state.mode == "newWorktree" or state.mode == "newRepo" then
+			state.cx:render()
+		end
+	end)
 end
 
 local function load_config(): ({ string }, { string }, any, string, string)
@@ -293,6 +336,8 @@ local function update_field_after_change(state: State, field: string)
 		state.setupError = nil
 	elseif field == "newWorktreeNote" then
 		state.nwError = nil
+	elseif field == "newRepoName" then
+		state.nrError = nil
 	elseif field == "renameText" then
 		state.renameError = nil
 	end
@@ -321,6 +366,8 @@ local function get_field_text(state: State, field: string): string
 		return state.nwNote or ""
 	elseif field == "renameText" then
 		return state.renameText or ""
+	elseif field == "newRepoName" then
+		return state.nrName or ""
 	end
 	return ""
 end
@@ -348,6 +395,8 @@ local function set_field_text(state: State, field: string, value: string)
 		state.nwNote = value
 	elseif field == "renameText" then
 		state.renameText = value
+	elseif field == "newRepoName" then
+		state.nrName = value
 	end
 end
 
@@ -410,6 +459,8 @@ local function max_len_for(field: string): number
 		return 64
 	elseif field == "setupTarget" then
 		return 400
+	elseif field == "newRepoName" then
+		return 100
 	elseif field == "newWorktreeNote" or field == "renameText" then
 		return 120
 	end
@@ -1449,6 +1500,7 @@ local function queue_pending_entry(path: string, payload: { [string]: any })
 		payload.prompt = ""
 	end
 	payload.provider = providers.normalize_id(payload.provider)
+	payload.model = providers.normalize_model(payload.provider, payload.model)
 	local now = os.time()
 	local queued = util.pending_open_prune(pending, now)
 	if #queued >= util.PENDING_OPEN_MAX then
@@ -1464,18 +1516,30 @@ local function queue_pending_entry(path: string, payload: { [string]: any })
 	tern.kv.set("pendingOpen", pending)
 end
 
-local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?)
+local function request_open_worktree(state: State, item: any, path: string, branch: string?, seed: string?, provider_override: string?, model_override: string?)
 	local cx = state.cx
 	local meta = worktree.get_meta(path)
-	local provider = if type(meta) == "table" and providers.is_worktree_provider(meta.agentProvider)
-		then meta.agentProvider
-		else providers.DEFAULT_ID
+	-- An explicit override (setup form picker) wins for this open only,
+	-- including "default"; otherwise fall back to the stored worktree provider.
+	local provider = providers.DEFAULT_ID
+	if type(provider_override) == "string" then
+		provider = providers.normalize_id(provider_override)
+	elseif type(meta) == "table" and providers.is_worktree_provider(meta.agentProvider) then
+		provider = meta.agentProvider
+	end
+	local model = ""
+	if type(model_override) == "string" then
+		model = providers.normalize_model(provider, model_override)
+	elseif type(meta) == "table" then
+		model = providers.normalize_model(provider, meta.agentModel)
+	end
 	queue_pending_entry(path, {
 		prompt = seed or "",
 		repo = item and item.repo or "",
 		number = item and item.number or 0,
 		branch = branch or "",
 		provider = provider,
+		model = model,
 	})
 	cx:open("tern-git-tasks://open?path=" .. url.encode(path))
 	cx:toast("success", "Opening worktree", path)
@@ -1517,6 +1581,11 @@ local function open_setup(state: State, item: any, review: boolean?)
 	state.setupBase = ""
 	state.setupBaseChoices = setup_base_choices(item)
 	state.setupSkill = ""
+	local remembered_base, remembered_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
+	state.setupProvider = remembered_base
+	state.setupSandboxed = remembered_sandboxed
+	state.setupModel = remembered_model(remembered_base)
+	ensure_model_discovery(state, remembered_base)
 	state.setupTarget = if state.cloneRoots[1] then state.cloneRoots[1] else "~/repo"
 	state.setupExisting = nil
 	state.setupExistingBranch = nil
@@ -1542,6 +1611,12 @@ local function open_setup(state: State, item: any, review: boolean?)
 					state.setupExistingBranch = e.branch
 					break
 				end
+			end
+			local existing_meta = worktree.get_meta(res.path)
+			if type(existing_meta) == "table" and providers.is_worktree_provider(existing_meta.agentProvider) then
+				state.setupProvider, state.setupSandboxed = providers.split(existing_meta.agentProvider)
+				state.setupModel = providers.normalize_model(existing_meta.agentProvider, existing_meta.agentModel)
+				ensure_model_discovery(state, state.setupProvider)
 			end
 		end
 		cx:render()
@@ -1575,7 +1650,7 @@ local function finish_setup_open(state: State, item: any, path: string, cloneRoo
 	cx:render()
 end
 
-local function ensure_setup_meta(path: string, item: any, cloneRoot: string)
+local function ensure_setup_meta(path: string, item: any, cloneRoot: string, provider: string?, model: string?)
 	local title = worktree.clean_text(item and item.title, 80)
 	worktree.ensure_meta(path, {
 		repo = item and item.repo or "",
@@ -1583,7 +1658,17 @@ local function ensure_setup_meta(path: string, item: any, cloneRoot: string)
 		displayName = if title ~= "" then title else worktree.initial_display_name("", item and item.repo),
 		nameSource = "auto",
 		provisionalBranch = false,
+		agentProvider = provider,
+		agentModel = model,
 	})
+end
+
+local function setup_provider_choice(state: State): string
+	return providers.combine(state.setupProvider, state.setupSandboxed == true)
+end
+
+local function setup_model_choice(state: State): string
+	return providers.normalize_model(providers.combine(state.setupProvider, state.setupSandboxed == true), state.setupModel)
 end
 
 local function setup_back(state: State)
@@ -1635,6 +1720,8 @@ local function setup_create(state: State)
 	local gen = state.setupGen
 	local branch = state.setupBranch
 	local base = state.setupBase
+	local provider = setup_provider_choice(state)
+	local model = setup_model_choice(state)
 	git.create_worktree(cloneRoot, branch, base, function(path: string?, usedBranch: string?, err: string?)
 		if not alive(state) or state.mode ~= "setup" or state.setupGen ~= gen or state.setupItem ~= item then
 			return
@@ -1646,9 +1733,9 @@ local function setup_create(state: State)
 			cx:render()
 			return
 		end
-		ensure_setup_meta(path, item, cloneRoot)
+		ensure_setup_meta(path, item, cloneRoot, provider, model)
 		local seed = setup_seed(state, item, cleanSkill, usedBranch)
-		request_open_worktree(state, item, path, usedBranch, seed)
+		request_open_worktree(state, item, path, usedBranch, seed, provider, model)
 		finish_setup_open(state, item, path, cloneRoot)
 	end)
 end
@@ -1690,6 +1777,8 @@ local function setup_clone(state: State)
 	local gen = state.setupGen
 	local branch = state.setupBranch
 	local base = state.setupBase
+	local provider = setup_provider_choice(state)
+	local model = setup_model_choice(state)
 	local function still_setup(): boolean
 		return alive(state) and state.mode == "setup" and state.setupGen == gen and state.setupItem == item
 	end
@@ -1719,9 +1808,9 @@ local function setup_clone(state: State)
 				cx:render()
 				return
 			end
-			ensure_setup_meta(path, item, cloneRoot)
+			ensure_setup_meta(path, item, cloneRoot, provider, model)
 			local seed = setup_seed(state, item, cleanSkill, usedBranch)
-			request_open_worktree(state, item, path, usedBranch, seed)
+			request_open_worktree(state, item, path, usedBranch, seed, provider, model)
 			finish_setup_open(state, item, path, cloneRoot)
 		end)
 	end
@@ -1797,7 +1886,7 @@ local function setup_open_existing(state: State)
 	end
 	local branch = state.setupExistingBranch or item.headRefName or util.derive_branch_name(item)
 	local seed = setup_seed(state, item, cleanSkill, branch)
-	request_open_worktree(state, item, path, branch, seed)
+	request_open_worktree(state, item, path, branch, seed, setup_provider_choice(state), setup_model_choice(state))
 	finish_setup_open(state, item, path, state.setupCloneRoot)
 end
 
@@ -2002,6 +2091,8 @@ local function open_new_worktree(state: State)
 	local provider_base, provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
 	state.nwProvider = provider_base
 	state.nwSandboxed = provider_sandboxed
+	state.nwModel = remembered_model(provider_base)
+	ensure_model_discovery(state, provider_base)
 	state.nwError = nil
 	state.nwBaseError = nil
 	state.nwBusy = false
@@ -2063,28 +2154,102 @@ local function new_worktree_back(state: State)
 	cx:render()
 end
 
-local function persist_new_worktree_provider(state: State)
-	local combined = providers.combine(state.nwProvider, state.nwSandboxed == true)
+local function persist_provider_choice(base: any, sandboxed: boolean)
+	local combined = providers.combine(base, sandboxed == true)
 	tern.kv.set(NW_PROVIDER_KEY, if combined == providers.DEFAULT_ID then nil else combined)
 end
 
-local function new_worktree_select_provider(state: State, provider_id: string)
-	if not providers.is_base_id(provider_id) then
+local function persist_new_worktree_provider(state: State)
+	persist_provider_choice(state.nwProvider, state.nwSandboxed == true)
+end
+
+local function setup_select_provider(state: State, provider_id: string)
+	if not providers.is_id(provider_id) then
 		return
 	end
-	state.nwProvider = provider_id
-	state.nwError = nil
-	persist_new_worktree_provider(state)
+	local base, sandboxed = providers.split(provider_id)
+	state.setupProvider = base
+	state.setupSandboxed = sandboxed
+	state.setupModel = remembered_model(base)
+	state.setupError = nil
+	persist_provider_choice(base, sandboxed)
+	ensure_model_discovery(state, base)
 	state.cx:render()
 end
 
-local function new_worktree_select_sandbox(state: State, value: string)
-	if value ~= "sandboxed" and value ~= "plain" then
+local function new_worktree_select_provider(state: State, provider_id: string)
+	if not providers.is_id(provider_id) then
 		return
 	end
-	state.nwSandboxed = value == "sandboxed"
+	local base, sandboxed = providers.split(provider_id)
+	state.nwProvider = base
+	state.nwSandboxed = sandboxed
+	state.nwModel = remembered_model(base)
 	state.nwError = nil
 	persist_new_worktree_provider(state)
+	ensure_model_discovery(state, base)
+	state.cx:render()
+end
+
+local function setup_select_model(state: State, value: string)
+	state.setupModel = providers.normalize_model(state.setupProvider, value)
+	state.setupError = nil
+	persist_model_choice(state.setupProvider, state.setupModel)
+	state.cx:render()
+end
+
+local function new_worktree_select_model(state: State, value: string)
+	state.nwModel = providers.normalize_model(state.nwProvider, value)
+	state.nwError = nil
+	persist_model_choice(state.nwProvider, state.nwModel)
+	state.cx:render()
+end
+
+local function open_new_repo(state: State)
+	local cx = state.cx
+	state.mode = "newRepo"
+	state.nrName = ""
+	state.nrRoot = if state.cloneRoots and state.cloneRoots[1] then state.cloneRoots[1] else "~/repo"
+	state.nrError = nil
+	state.nrBusy = false
+	local provider_base, provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
+	state.nrProvider = provider_base
+	state.nrSandboxed = provider_sandboxed
+	state.nrModel = remembered_model(provider_base)
+	ensure_model_discovery(state, provider_base)
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function new_repo_back(state: State)
+	local cx = state.cx
+	state.wtCreateGen += 1
+	state.nrBusy = false
+	state.mode = "newWorktree"
+	state.focus = nil
+	cx:frame({ { "focus", tern.json.null } })
+	cx:render()
+end
+
+local function new_repo_select_provider(state: State, provider_id: string)
+	if not providers.is_id(provider_id) then
+		return
+	end
+	local base, sandboxed = providers.split(provider_id)
+	state.nrProvider = base
+	state.nrSandboxed = sandboxed
+	state.nrModel = remembered_model(base)
+	state.nrError = nil
+	persist_provider_choice(base, sandboxed)
+	ensure_model_discovery(state, base)
+	state.cx:render()
+end
+
+local function new_repo_select_model(state: State, value: string)
+	state.nrModel = providers.normalize_model(state.nrProvider, value)
+	state.nrError = nil
+	persist_model_choice(state.nrProvider, state.nrModel)
 	state.cx:render()
 end
 
@@ -2302,6 +2467,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 	end
 	local note = util.trim(state.nwNote or "")
 	local provider = providers.combine(state.nwProvider, state.nwSandboxed == true)
+	local model = providers.normalize_model(provider, state.nwModel)
 	state.nwBusy = true
 	state.nwError = nil
 	state.wtCreateGen += 1
@@ -2345,6 +2511,7 @@ local function create_new_worktree(state: State, open_after: boolean)
 				provisionalBranch = true,
 				createdAt = os.time(),
 				agentProvider = if provider ~= providers.DEFAULT_ID then provider else nil,
+				agentModel = if provider ~= providers.DEFAULT_ID and model ~= "" then model else nil,
 			})
 			local map = worktree.read_meta_map()
 			map[key] = meta
@@ -2361,6 +2528,143 @@ local function create_new_worktree(state: State, open_after: boolean)
 			cx:render()
 		end)
 	end)
+end
+
+local function create_new_repo(state: State, open_after: boolean)
+	local cx = state.cx
+	if state.nrBusy then
+		return
+	end
+	local name = util.trim(state.nrName or "")
+	if not util.new_repo_name_ok(name) then
+		state.nrError = "Folder name must start with a letter or digit and contain only letters, digits, . _ -"
+		cx:render()
+		return
+	end
+	local root = util.trim(state.nrRoot or "")
+	local root_ok = false
+	for _, r in (state.cloneRoots or {}) do
+		if r == root then
+			root_ok = true
+			break
+		end
+	end
+	if not root_ok or not util.root_ok(root) then
+		state.nrError = "Choose a clone folder."
+		cx:render()
+		return
+	end
+	local home = tern.getenv("HOME") or ""
+	local parent = util.expand_root(root, home)
+	parent = string.gsub(parent, "/+$", "")
+	local dest = parent .. "/" .. name
+	local exists = false
+	local exists_ok, exists_err = pcall(function()
+		exists = tern.fs.exists(dest)
+	end)
+	if not exists_ok then
+		state.nrError = "Could not inspect folder: " .. tostring(exists_err)
+		cx:render()
+		return
+	end
+	if exists then
+		state.nrError = "Folder already exists: " .. dest
+		cx:render()
+		return
+	end
+	local provider = providers.combine(state.nrProvider, state.nrSandboxed == true)
+	local model = providers.normalize_model(provider, state.nrModel)
+	state.nrBusy = true
+	state.nrError = nil
+	state.wtCreateGen += 1
+	local gen = state.wtCreateGen
+	cx:render()
+	local function guard(): boolean
+		return alive(state) and state.wtCreateGen == gen and state.mode == "newRepo"
+	end
+	local function fail(err: string)
+		if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newRepo" then
+			return
+		end
+		state.nrBusy = false
+		state.nrError = err
+		cx:toast("error", err)
+		cx:render()
+	end
+	-- Parent clone root may not exist yet (fresh machine).
+	local parent_exists = false
+	pcall(function()
+		parent_exists = tern.fs.exists(parent)
+	end)
+	local function after_parent()
+		git.init_repo(dest, function(init_err: string?)
+			if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newRepo" then
+				return
+			end
+			if init_err then
+				fail(init_err)
+				return
+			end
+			local seed = table.concat({ dest, tostring(tern.now()), tostring(gen) }, "|")
+			local short_id = string.sub(tern.sha256(seed), 1, 8)
+			local preferred = worktree.provisional_branch("", short_id)
+			local fallback = "wt/" .. short_id
+			worktree.choose_unique_branch(dest, preferred, fallback, guard, function(branch: string?, branch_err: string?)
+				if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newRepo" then
+					return
+				end
+				if branch_err or not branch then
+					fail(branch_err or "Could not pick a branch name.")
+					return
+				end
+				git.create_isolated_worktree(dest, { short_id = short_id, branch = branch, guard = guard }, function(path: string?, err: string?)
+					if not alive(state) or state.wtCreateGen ~= gen or state.mode ~= "newRepo" then
+						return
+					end
+					if err or not path then
+						fail(err or "Could not create worktree.")
+						return
+					end
+					local key = worktree.canonical_path(path)
+					local meta = worktree.new_meta({
+						repo = name,
+						repoRoot = worktree.canonical_path(dest),
+						displayName = name,
+						nameSource = "auto",
+						provisionalBranch = true,
+						createdAt = os.time(),
+						agentProvider = if provider ~= providers.DEFAULT_ID then provider else nil,
+						agentModel = if provider ~= providers.DEFAULT_ID and model ~= "" then model else nil,
+					})
+					local map = worktree.read_meta_map()
+					map[key] = meta
+					worktree.write_meta_map(map)
+					state.nrBusy = false
+					if open_after then
+						request_open_worktree(state, { repo = name, number = 0, kind = "worktree" }, path, branch, nil, provider, model)
+					end
+					cx:toast("success", if open_after then "Repo created; opening tab" else "Repo created", dest)
+					state.mode = "list"
+					state.focus = nil
+					cx:frame({ { "focus", tern.json.null } })
+					refresh_list(state, true, true)
+					cx:render()
+				end)
+			end)
+		end)
+	end
+	if parent_exists then
+		after_parent()
+	else
+		local mkdir_ok, mkdir_err = pcall(tern.fs.mkdir, parent)
+		if not mkdir_ok then
+			state.nrBusy = false
+			state.nrError = "Could not create clone folder: " .. tostring(mkdir_err)
+			cx:render()
+			return
+		end
+		after_parent()
+	end
 end
 
 -- ---------------------------------------------------------------------------
@@ -3580,6 +3884,8 @@ local function action_field_next(state: State, dir: number): string?
 		order = { "pickerQuery" }
 	elseif state.mode == "newWorktree" then
 		order = { "newWorktreeNote" }
+	elseif state.mode == "newRepo" then
+		order = { "newRepoName" }
 	elseif state.mode == "renameWorktree" then
 		order = { "renameText" }
 	else
@@ -3642,6 +3948,9 @@ local function handle_focus_key(state: State, key: Key, cx: BlockCx): boolean
 		elseif state.mode == "setup" then
 			focus_field(state, cx, nil)
 			setup_primary(state)
+		elseif state.mode == "newRepo" and field == "newRepoName" then
+			focus_field(state, cx, nil)
+			create_new_repo(state, true)
 		elseif state.mode == "renameWorktree" and field == "renameText" then
 			focus_field(state, cx, nil)
 			rename_save(state, cx)
@@ -3993,6 +4302,21 @@ local function handle_new_worktree_key(state: State, key: Key, cx: BlockCx): boo
 	return false
 end
 
+local function handle_new_repo_key(state: State, key: Key, cx: BlockCx): boolean
+	local k = key.name
+	if k == "escape" then
+		new_repo_back(state)
+		return true
+	elseif k == "tab" then
+		focus_field(state, cx, "newRepoName")
+		return true
+	elseif k == "enter" then
+		create_new_repo(state, true)
+		return true
+	end
+	return false
+end
+
 local function handle_rename_key(state: State, key: Key, cx: BlockCx): boolean
 	local k = key.name
 	if k == "escape" then
@@ -4036,6 +4360,14 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		create_new_worktree(state, true)
 	elseif act == "newWorktree.createOnly" then
 		create_new_worktree(state, false)
+	elseif act == "newRepo" then
+		open_new_repo(state)
+	elseif act == "newRepo.back" then
+		new_repo_back(state)
+	elseif act == "newRepo.createOpen" then
+		create_new_repo(state, true)
+	elseif act == "newRepo.createOnly" then
+		create_new_repo(state, false)
 	elseif act == "openSettings" then
 		open_settings(state)
 	elseif act == "openPicker" then
@@ -4353,9 +4685,6 @@ local function handle_action(state: State, ev: UiEvent, cx: BlockCx)
 		end)
 	elseif act == "setup.back" then
 		setup_back(state)
-	elseif act == "setup.setBase" and type(value) == "string" then
-		state.setupBase = value
-		state.setupError = nil
 	elseif act == "setup.fresh" then
 		state.setupExisting = nil
 		state.setupExistingBranch = nil
@@ -4374,13 +4703,13 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		diff_handle_event(state, ev, cx)
 		return
 	end
-	if ev.ev == "change" and ev.id == "main.nwRepo" then
+	if ev.ev == "change" and ends_with(ev.id, "nwRepo") then
 		if type(ev.value) == "string" then
 			new_worktree_select_repo(state, ev.value)
 		end
 		return
 	end
-	if ev.ev == "toggle" and ev.id == "main.nwRepo" then
+	if ev.ev == "toggle" and ends_with(ev.id, "nwRepo") then
 		if type(ev.open) == "boolean" then
 			if ev.open then
 				new_worktree_open_repo(state, "")
@@ -4390,7 +4719,25 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
-	if ev.ev == "change" and ev.id == "main.nwBase" then
+	if ev.ev == "change" and ends_with(ev.id, "setupBase") then
+		if type(ev.value) == "string" then
+			local value = ev.value
+			local valid = false
+			for _, choice in (state.setupBaseChoices or {}) do
+				if choice.value == value then
+					valid = true
+					break
+				end
+			end
+			if valid then
+				state.setupBase = value
+				state.setupError = nil
+				cx:render()
+			end
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "nwBase") then
 		if type(ev.value) == "string" then
 			state.nwBase = ev.value
 			state.nwError = nil
@@ -4398,15 +4745,52 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
-	if ev.ev == "change" and ev.id == "main.nwProvider" then
+	if ev.ev == "change" and ends_with(ev.id, "nwProvider") then
 		if type(ev.value) == "string" then
 			new_worktree_select_provider(state, ev.value)
 		end
 		return
 	end
-	if ev.ev == "change" and ev.id == "main.nwSandboxed" then
+	if ev.ev == "change" and ends_with(ev.id, "setupProvider") then
 		if type(ev.value) == "string" then
-			new_worktree_select_sandbox(state, ev.value)
+			setup_select_provider(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "setupModel") then
+		if type(ev.value) == "string" then
+			setup_select_model(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "nwModel") then
+		if type(ev.value) == "string" then
+			new_worktree_select_model(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "nrRoot") then
+		if type(ev.value) == "string" then
+			for _, root in (state.cloneRoots or {}) do
+				if root == ev.value then
+					state.nrRoot = ev.value
+					state.nrError = nil
+					break
+				end
+			end
+			cx:render()
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "nrProvider") then
+		if type(ev.value) == "string" then
+			new_repo_select_provider(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "nrModel") then
+		if type(ev.value) == "string" then
+			new_repo_select_model(state, ev.value)
 		end
 		return
 	end
@@ -4553,6 +4937,8 @@ local function block_key(state: State, key: Key, cx: BlockCx): boolean?
 		return handle_setup_key(state, key, cx)
 	elseif state.mode == "newWorktree" then
 		return handle_new_worktree_key(state, key, cx)
+	elseif state.mode == "newRepo" then
+		return handle_new_repo_key(state, key, cx)
 	elseif state.mode == "renameWorktree" then
 		return handle_rename_key(state, key, cx)
 	elseif state.mode == "cleanup" then
@@ -4607,6 +4993,14 @@ local def: BlockDef<State> = {
 			nwNote = "",
 			nwProvider = providers.DEFAULT_ID,
 			nwSandboxed = true,
+			nwModel = "",
+			nrName = "",
+			nrRoot = "",
+			nrProvider = providers.DEFAULT_ID,
+			nrSandboxed = true,
+			nrModel = "",
+			nrBusy = false,
+			nrError = nil,
 			nwBusy = false,
 			nwCloning = false,
 			nwError = nil,
@@ -4672,6 +5066,11 @@ local def: BlockDef<State> = {
 			setupBase = "",
 			setupBaseChoices = {},
 			setupSkill = "",
+			setupProvider = providers.DEFAULT_ID,
+			setupSandboxed = true,
+			setupModel = "",
+			modelCatalog = {},
+			modelLoading = {},
 			setupTarget = "",
 			setupExisting = nil,
 			setupExistingBranch = nil,
@@ -4724,6 +5123,8 @@ local def: BlockDef<State> = {
 			return "Git Tasks · repositories"
 		elseif state.mode == "newWorktree" then
 			return "Git Tasks · new worktree"
+		elseif state.mode == "newRepo" then
+			return "Git Tasks · new repo"
 		elseif state.mode == "renameWorktree" then
 			return "Git Tasks · rename worktree"
 		elseif state.mode == "cleanup" then

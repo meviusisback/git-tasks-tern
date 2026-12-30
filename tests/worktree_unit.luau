@@ -1767,12 +1767,11 @@ test("agent_provider_catalog_and_command_resolution", function()
 			eq(ss, true)
 		end
 	end
-	local base_options = providers.provider_options()
-	eq(#base_options, #providers.BASES)
-	for _, option in base_options do
-		assert(providers.is_base_id(option.value))
+	local combined_options = providers.options()
+	eq(#combined_options, #providers.LIST)
+	for _, option in combined_options do
+		assert(providers.is_id(option.value))
 	end
-	eq(#providers.mode_options(), 2)
 end)
 
 test("worktree_meta_agent_provider_validates", function()
@@ -1788,6 +1787,147 @@ test("worktree_meta_agent_provider_validates", function()
 	local created_default = worktree.new_meta(valid_meta({ agentProvider = "default" }))
 	assert(created_default ~= nil)
 	eq(created_default.agentProvider, nil)
+end)
+
+test("ensure_meta_stores_agent_provider", function()
+	local store: any = {}
+	tern = {
+		kv = {
+			get = function(k: string): any
+				return store[k]
+			end,
+			set = function(k: string, v: any)
+				store[k] = v
+			end,
+		},
+	}
+	local ok, err = pcall(function()
+		local meta, created = worktree.ensure_meta("/tmp/root/.worktrees/wt-prov", {
+			repo = "meviusisback/git-tasks-tern",
+			repoRoot = "/tmp/root",
+			displayName = "Prov",
+			nameSource = "auto",
+			agentProvider = "omp-sandboxed",
+		})
+		eq(created, true)
+		assert(meta ~= nil)
+		eq(meta.agentProvider, "omp-sandboxed")
+		local meta_default = worktree.ensure_meta("/tmp/root/.worktrees/wt-def", {
+			repo = "meviusisback/git-tasks-tern",
+			repoRoot = "/tmp/root",
+			displayName = "Def",
+			nameSource = "auto",
+			agentProvider = "default",
+		})
+		assert(meta_default ~= nil)
+		eq(meta_default.agentProvider, nil)
+	end)
+	tern = nil
+	if not ok then
+		error(err, 0)
+	end
+end)
+
+test("new_repo_name_validation", function()
+	eq(util.new_repo_name_ok("my-project"), true)
+	eq(util.new_repo_name_ok("Project2"), true)
+	eq(util.new_repo_name_ok("a.b_c-d"), true)
+	eq(util.new_repo_name_ok(""), false)
+	eq(util.new_repo_name_ok(".hidden"), false)
+	eq(util.new_repo_name_ok("-dash"), false)
+	eq(util.new_repo_name_ok("a/b"), false)
+	eq(util.new_repo_name_ok("a b"), false)
+	eq(util.new_repo_name_ok(".."), false)
+	eq(util.new_repo_name_ok("a;rm"), false)
+	eq(util.new_repo_name_ok(string.rep("a", 101)), false)
+	eq(util.new_repo_name_ok(string.rep("a", 100)), true)
+end)
+
+test("provider_model_flag_normalize_and_command", function()
+	eq(providers.model_flag("omp"), "--model=")
+	eq(providers.model_flag("pi"), "--model")
+	eq(providers.model_flag("claude"), "--model")
+	eq(providers.model_flag("opencode"), nil)
+	eq(providers.model_flag("hermes"), nil)
+	eq(providers.model_flag("default"), nil)
+	eq(providers.normalize_model("omp-sandboxed", "openai/gpt-5.2"), "openai/gpt-5.2")
+	eq(providers.normalize_model("pi", "openai/gpt-4o:high"), "openai/gpt-4o:high")
+	eq(providers.normalize_model("claude", "sonnet"), "sonnet")
+	eq(providers.normalize_model("claude", "  opus  "), "opus")
+	eq(providers.normalize_model("opencode", "openai/gpt-5"), "")
+	eq(providers.normalize_model("hermes", "anthropic/claude-sonnet-4.6"), "")
+	eq(providers.normalize_model("default", "gpt-5"), "")
+	eq(providers.normalize_model("omp", "x; rm -rf /"), "")
+	eq(providers.normalize_model("omp", "a b"), "")
+	eq(providers.normalize_model("omp", "-leading"), "")
+	eq(providers.normalize_model("omp", "under#hash"), "")
+	eq(providers.normalize_model("omp", string.rep("a", 129)), "")
+	eq(providers.normalize_model("omp", nil), "")
+	eq(providers.normalize_model("omp", ""), "")
+	eq(providers.command_for("omp-sandboxed", "openai/gpt-5.2"), "omp-sandboxed --model=openai/gpt-5.2")
+	eq(providers.command_for("claude-restricted", "sonnet"), "claude --restricted --model sonnet")
+	eq(providers.command_for("codex-sandboxed", "gpt-x"), "codex --sandbox workspace-write --model gpt-x")
+	eq(providers.command_for("opencode-sandboxed", "openai/gpt-5"), "opencode-sandboxed")
+	eq(providers.command_for("default", "gpt-5"), nil)
+	eq(providers.resolve_command("default", "omp-sandboxed", "gpt-5"), "omp-sandboxed")
+	eq(providers.resolve_command("omp", "fallback-cmd", "bad token"), "omp")
+end)
+
+test("provider_model_catalog_options_parsers_and_meta", function()
+	eq(providers.has_model_catalog("claude", nil), true)
+	eq(providers.has_model_catalog("copilot", nil), true)
+	eq(providers.has_model_catalog("omp", nil), false)
+	eq(providers.has_model_catalog("omp", {}), false)
+	eq(providers.has_model_catalog("omp", { "openai/gpt-5.2" }), true)
+	eq(providers.has_model_catalog("codex", nil), false)
+	eq(providers.has_model_catalog("opencode", { "openai/gpt-5" }), false)
+	eq(providers.has_model_catalog("default", { "gpt-5" }), false)
+	local claude_options = providers.model_options("claude", nil)
+	eq(claude_options[1].value, "")
+	assert(claude_options[2].value == "sonnet", "claude seed missing")
+	local omp_options = providers.model_options("omp", { "openai/gpt-5.2", "openai/gpt-5.2", "bad token" })
+	eq(#omp_options, 2)
+	eq(omp_options[2].value, "openai/gpt-5.2")
+	eq(providers.effective_model("claude", "opus", nil), "opus")
+	eq(providers.effective_model("omp", "openai/gpt-5.2", { "openai/gpt-5.2" }), "openai/gpt-5.2")
+	eq(providers.effective_model("omp", "stale/model", { "openai/gpt-5.2" }), "")
+	eq(providers.effective_model("codex", "gpt-x", nil), "")
+	local omp_ids = providers.model_ids_from_omp_json({
+		models = {
+			{ kind = "chat", selector = "openai/gpt-5.2" },
+			{ kind = "embedding", selector = "openai/text-3" },
+			{ kind = "chat", selector = "openai/gpt-5.2" },
+			{ kind = "chat", selector = "evil;id" },
+			{ kind = "chat" },
+			"junk",
+		},
+	})
+	eq(#omp_ids, 1)
+	eq(omp_ids[1], "openai/gpt-5.2")
+	eq(#providers.model_ids_from_omp_json(nil), 0)
+	eq(#providers.model_ids_from_omp_json({}), 0)
+	local pi_ids = providers.model_ids_from_pi_table(table.concat({
+		"provider           model                                        context  max-out",
+		"openai             gpt-4o                                     128K     16K",
+		"  anthropic        claude-sonnet-4                             200K     64K",
+		"openai             gpt-4o                                     128K     16K",
+	}, "\n"))
+	eq(#pi_ids, 2)
+	eq(pi_ids[1], "openai/gpt-4o")
+	eq(pi_ids[2], "anthropic/claude-sonnet-4")
+	eq(#providers.model_ids_from_pi_table(nil), 0)
+	local with_model = worktree.normalize_meta(valid_meta({ agentProvider = "omp-sandboxed", agentModel = "openai/gpt-5.2" }))
+	assert(with_model ~= nil)
+	eq(with_model.agentModel, "openai/gpt-5.2")
+	eq(worktree.normalize_meta(valid_meta({ agentModel = "openai/gpt-5.2" })), nil)
+	eq(worktree.normalize_meta(valid_meta({ agentProvider = "omp-sandboxed", agentModel = "evil;id" })), nil)
+	eq(worktree.normalize_meta(valid_meta({ agentProvider = "opencode-sandboxed", agentModel = "openai/gpt-5" })), nil)
+	local created = worktree.new_meta(valid_meta({ agentProvider = "claude-restricted", agentModel = "sonnet" }))
+	assert(created ~= nil)
+	eq(created.agentModel, "sonnet")
+	local created_flagless = worktree.new_meta(valid_meta({ agentProvider = "opencode-sandboxed", agentModel = "openai/gpt-5" }))
+	assert(created_flagless ~= nil)
+	eq(created_flagless.agentModel, nil)
 end)
 
 test("normalize_settled_record_sanitizes_and_validates", function()

@@ -23,11 +23,6 @@ providers.BASES = {
 	{ id = "copilot", label = "Copilot" },
 }
 
-providers.MODES = {
-	{ value = "sandboxed", label = "Sandboxed" },
-	{ value = "plain", label = "Not sandboxed" },
-}
-
 providers.LIST = {
 	{
 		id = "default",
@@ -242,9 +237,219 @@ function providers.get(raw: any): any?
 	return BY_ID[raw]
 end
 
+-- Model picker seam (see docs/model-picker.md). Only verified interactive
+-- flags are recorded: opencode's TUI has no --model, hermes -m applies only
+-- to -z/--tui, and Default's CLI is unknown, so those bases have no flag and
+-- never receive a model token. Catalogs are alias seeds where the vendor
+-- documents stable aliases, otherwise discovered at runtime (omp/pi); a
+-- base with a flag but no catalog (codex, agy) shows no picker.
+providers.MODEL_FLAGS = {
+	omp = "--model=",
+	pi = "--model",
+	claude = "--model",
+	codex = "--model",
+	agy = "--model",
+	copilot = "--model",
+}
+
+providers.MODEL_SEEDS = {
+	claude = {
+		{ value = "sonnet", label = "Sonnet (alias)" },
+		{ value = "opus", label = "Opus (alias)" },
+		{ value = "fable", label = "Fable (alias)" },
+		{ value = "haiku", label = "Haiku (alias)" },
+	},
+	copilot = {
+		{ value = "auto", label = "Auto (Copilot picks)" },
+	},
+}
+
+providers.MODEL_DISCOVER_MAX = 300
+
+local function model_base(raw: any): string
+	if providers.is_base_id(raw) then
+		return raw
+	end
+	local provider = providers.get(raw)
+	return if provider then provider.base else providers.DEFAULT_ID
+end
+
+-- Validates a model token for a provider id/base. Returns "" for the
+-- provider default, unknown/default providers, flag-less bases, and any
+-- token outside the safe charset (no spaces or shell metacharacters).
+function providers.normalize_model(provider_raw: any, model_raw: any): string
+	local base = model_base(provider_raw)
+	if base == providers.DEFAULT_ID or providers.MODEL_FLAGS[base] == nil then
+		return ""
+	end
+	if type(model_raw) ~= "string" then
+		return ""
+	end
+	local model = util.trim(model_raw)
+	if model == "" or #model > 128 then
+		return ""
+	end
+	if string.sub(model, 1, 1) == "-" then
+		return ""
+	end
+	if not string.match(model, "^[%w._%-%/:@+]+$") then
+		return ""
+	end
+	return model
+end
+
+function providers.model_flag(provider_raw: any): string?
+	return providers.MODEL_FLAGS[model_base(provider_raw)]
+end
+
+-- True when the picker should be enabled for this base: a flag exists and
+-- there is at least one selectable model beyond the provider default.
+function providers.has_model_catalog(base_raw: any, discovered: any): boolean
+	local base = model_base(base_raw)
+	if providers.MODEL_FLAGS[base] == nil then
+		return false
+	end
+	if providers.MODEL_SEEDS[base] ~= nil and #(providers.MODEL_SEEDS[base] or {}) > 0 then
+		return true
+	end
+	return type(discovered) == "table" and #discovered > 0
+end
+
+function providers.model_options(base_raw: any, discovered: any): { any }
+	local base = model_base(base_raw)
+	local out: { any } = { { value = "", label = "Provider default" } }
+	local seen: { [string]: boolean } = { [""] = true }
+	for _, seed in (providers.MODEL_SEEDS[base] or {}) do
+		local id = providers.normalize_model(base, seed.value)
+		if id ~= "" and not seen[id] then
+			seen[id] = true
+			table.insert(out, { value = id, label = tostring(seed.label or id) })
+		end
+	end
+	if type(discovered) == "table" then
+		for _, raw_id in discovered do
+			local id = providers.normalize_model(base, raw_id)
+			if id ~= "" and not seen[id] then
+				seen[id] = true
+				table.insert(out, { value = id, label = id })
+			end
+		end
+	end
+	return out
+end
+
+-- The selectable model for a form: the normalized choice if it is among the
+-- seed/discovered catalog, else "" (provider default). Stale remembered ids
+-- silently degrade to the default instead of rendering a dangling value.
+function providers.effective_model(base_raw: any, model_raw: any, discovered: any): string
+	local base = model_base(base_raw)
+	local model = providers.normalize_model(base, model_raw)
+	if model == "" then
+		return ""
+	end
+	for _, seed in (providers.MODEL_SEEDS[base] or {}) do
+		if seed.value == model then
+			return model
+		end
+	end
+	if type(discovered) == "table" then
+		for _, raw_id in discovered do
+			if providers.normalize_model(base, raw_id) == model then
+				return model
+			end
+		end
+	end
+	return ""
+end
+
+function providers.model_ids_from_omp_json(decoded: any): { string }
+	local out: { string } = {}
+	if type(decoded) ~= "table" or type(decoded.models) ~= "table" then
+		return out
+	end
+	local seen: { [string]: boolean } = {}
+	for _, entry in decoded.models do
+		if type(entry) == "table" and entry.kind == "chat" then
+			local id = providers.normalize_model("omp", entry.selector)
+			if id ~= "" and not seen[id] then
+				seen[id] = true
+				table.insert(out, id)
+				if #out >= providers.MODEL_DISCOVER_MAX then
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+function providers.model_ids_from_pi_table(text: any): { string }
+	local out: { string } = {}
+	if type(text) ~= "string" then
+		return out
+	end
+	local seen: { [string]: boolean } = {}
+	for line in string.gmatch(text, "[^\r\n]+") do
+		local provider, model = string.match(line, "^%s*(%S+)%s+(%S+)")
+		if provider and provider ~= "provider" and model then
+			local id = providers.normalize_model("pi", provider .. "/" .. model)
+			if id ~= "" and not seen[id] then
+				seen[id] = true
+				table.insert(out, id)
+				if #out >= providers.MODEL_DISCOVER_MAX then
+					break
+				end
+			end
+		end
+	end
+	return out
+end
+
+-- Thin process adapter behind the parsers. Only omp/pi publish a list;
+-- every failure (missing CLI, timeout, bad output) yields {} so forms fall
+-- back to seed/default options.
+function providers.discover(base_raw: any, cb: (any) -> ())
+	local base = providers.normalize_base(base_raw)
+	local argv: { string }? = nil
+	if base == "omp" then
+		argv = { "omp", "models", "--json" }
+	elseif base == "pi" then
+		argv = { "pi", "--list-models" }
+	end
+	if argv == nil then
+		cb({})
+		return
+	end
+	local done = false
+	local function finish(ids: any)
+		if not done then
+			done = true
+			cb(ids)
+		end
+	end
+	local ok = pcall(function()
+		tern.process.run(argv, { timeout_ms = 15000, env = { NO_COLOR = "1" } }, function(result: any)
+			if type(result) ~= "table" or result.status ~= 0 then
+				finish({})
+				return
+			end
+			if base == "omp" then
+				local decoded_ok, decoded = pcall(tern.json.decode, result.stdout or "")
+				finish(if decoded_ok then providers.model_ids_from_omp_json(decoded) else {})
+			else
+				finish(providers.model_ids_from_pi_table(result.stdout))
+			end
+		end)
+	end)
+	if not ok then
+		finish({})
+	end
+end
+
 -- Returns the static command for a non-default provider, or nil for the
 -- default/unknown id (so callers use the configured agent command fallback).
-function providers.command_for(raw: any): string?
+-- A valid model appends the provider's flag token; flag-less bases ignore it.
+function providers.command_for(raw: any, model_raw: any): string?
 	local provider = providers.get(raw)
 	if not provider or provider.id == providers.DEFAULT_ID then
 		return nil
@@ -253,11 +458,18 @@ function providers.command_for(raw: any): string?
 	if command == "" or command ~= provider.command then
 		return nil
 	end
+	local model = providers.normalize_model(provider.id, model_raw)
+	if model ~= "" then
+		local flag = providers.MODEL_FLAGS[provider.base]
+		if flag then
+			command ..= if string.sub(flag, -1) == "=" then " " .. flag .. model else " " .. flag .. " " .. model
+		end
+	end
 	return command
 end
 
-function providers.resolve_command(raw: any, fallback: any): string?
-	local command = providers.command_for(raw)
+function providers.resolve_command(raw: any, fallback: any, model_raw: any): string?
+	local command = providers.command_for(raw, model_raw)
 	if command then
 		return command
 	end
@@ -273,26 +485,6 @@ function providers.options(): { any }
 			label = provider.label,
 			detail = if provider.command ~= "" then provider.command else provider.detail,
 		})
-	end
-	return out
-end
-
-function providers.provider_options(): { any }
-	local out: { any } = {}
-	for _, base in providers.BASES do
-		local option: any = { value = base.id, label = base.label }
-		if base.detail ~= nil then
-			option.detail = base.detail
-		end
-		table.insert(out, option)
-	end
-	return out
-end
-
-function providers.mode_options(): { any }
-	local out: { any } = {}
-	for _, mode in providers.MODES do
-		table.insert(out, { value = mode.value, label = mode.label })
 	end
 	return out
 end

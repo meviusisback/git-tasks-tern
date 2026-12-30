@@ -322,6 +322,15 @@ function util.parse_repo_array(value: any): { string }
 	return util.parse_repo_list(table.concat(lines, "\n"))
 end
 
+-- Folder name for a brand-new local repo: single path component, starts
+-- alphanumeric, no slashes/dots-only tricks (git init target under a root).
+function util.new_repo_name_ok(name: string): boolean
+	if type(name) ~= "string" or name == "" or #name > 100 then
+		return false
+	end
+	return string.match(name, "^[A-Za-z0-9][A-Za-z0-9._-]*$") ~= nil
+end
+
 function util.root_ok(root: string): boolean
 	return root ~= "" and string.match(root, ROOT_SAFE) ~= nil and not string.find(root, "[\0\r\n]")
 end

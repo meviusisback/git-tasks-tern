@@ -821,8 +821,9 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 		return { handled = true }
 	end
 	local provider_id = providers.normalize_id(if type(payload) == "table" then payload.provider else nil)
+	local model_id = providers.normalize_model(provider_id, if type(payload) == "table" then payload.model else nil)
 	local function selected_agent_command(): string?
-		return providers.resolve_command(provider_id, configured_agent_command(cx))
+		return providers.resolve_command(provider_id, configured_agent_command(cx), model_id)
 	end
 	local prompt = ""
 	if type(payload.prompt) == "string" then
@@ -2796,15 +2797,44 @@ local function build_thread_model(cx: any): any
 			local meta_name = if type(meta) == "table" and type(meta.displayName) == "string"
 				then worktree.safe_text(meta.displayName, 80)
 				else ""
-			-- Worktree metadata is the source of tab/thread names, matching
-			-- Tern's old tab_title behavior; fall back to the Tern tab name
-			-- only for tabs outside managed worktrees.
-			local title = meta_name
+			-- Mirror Tern's tab-bar title resolution: custom tab name, then
+			-- the tab_title hook's metadata lookup, then the tab's
+			-- agent/terminal pane title (stable regardless of which pane is
+			-- focused; tab.title is the focused pane's and flips to e.g.
+			-- the Git Tasks block's own title). The broader project-match
+			-- metadata (adopted main checkouts) is only a fallback: its
+			-- auto-generated name must not override the displayed title.
+			local _, hook_meta = lookup_worktree(cwd)
+			local hook_name = if type(hook_meta) == "table" and type(hook_meta.displayName) == "string"
+				then worktree.safe_text(hook_meta.displayName, 80)
+				else ""
+			local agent_pane_title = ""
+			local terminal_pane_title = ""
+			if type(panes) == "table" then
+				for _, pane in panes do
+					if type(pane) == "table" and pane.tab == tab.id and type(pane.title) == "string" then
+						local pane_title_text = worktree.safe_text(pane.title, 80)
+						if pane_title_text ~= "" and pane.kind == "agent" and agent_pane_title == "" then
+							agent_pane_title = pane_title_text
+						elseif pane_title_text ~= "" and pane.kind == "terminal" and terminal_pane_title == "" then
+							terminal_pane_title = pane_title_text
+						end
+					end
+				end
+			end
+			local pane_title = if agent_pane_title ~= "" then agent_pane_title else terminal_pane_title
+			local title = tab_name
 			if title == "" then
-				title = tab_name
+				title = hook_name
 			end
 			if title == "" then
-				title = worktree.safe_text(tab.title or "Thread", 80)
+				title = pane_title
+			end
+			if title == "" then
+				title = meta_name
+			end
+			if title == "" then
+				title = worktree.safe_text(tab.title or "", 80)
 			end
 			if title == "" then
 				title = "Thread"
@@ -2978,10 +3008,20 @@ local function build_thread_model(cx: any): any
 			table.insert(records, settled_model_row(rec))
 		end
 	end
+	-- The sidebar region is zoomed by the UI font size over 13; pointer
+	-- event x/y are unzoomed viewport px relative to the root corner, so
+	-- the bundle divides by this zoom to place elements inside the region.
+	local ui_font_size = 13
+	if cx and cx.settings then
+		local ok_u, ufs = pcall(function() return cx.settings:get("ui_font_size") end)
+		local ok_f, tfs = pcall(function() return cx.settings:get("font_size") end)
+		ui_font_size = (if ok_u then tonumber(ufs) else nil) or (if ok_f then tonumber(tfs) else nil) or 13
+	end
 	return {
 		items = items,
 		itemsMore = math.max(0, total_threads - shown_threads),
 		activeCount = active_total,
+		regionZoom = ui_font_size / 13,
 		settled = {
 			collapsed = thread_panel.collapsedSettled == true,
 			count = #entries,
