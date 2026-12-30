@@ -3203,7 +3203,7 @@ local function worktree_titles_for_window(cx: any): { [string]: { title: string,
 			if path and type(meta) == "table" and meta.settledAt == nil then
 				local raw = thread_tab_pane_title(panes, tab.id)
 				local title = worktree.clean_pane_title(raw, 80)
-				if title ~= "" and string.find(title, "[%w]") ~= nil then
+				if title ~= "" and string.find(title, "[%w]") ~= nil and not worktree.is_generic_agent_title(title) then
 					local rank = if tab.id == active then 2 else 0
 					local cur = out[path]
 					if not cur or rank > cur.rank then
