@@ -120,6 +120,7 @@ mise x luau@0.751 -- luau tests/worktree_unit.luau  # pure lifecycle/guard unit 
 mise x luau@0.751 -- luau tests/diff_unit.luau      # diff parsing/argv/caps/notes/async guard checks
 bash tests/run_security_probes.sh                   # F1-F7 runtime probes
 bash tests/run_silent_cache_tests.sh                # cache, GraphQL and async guards
+bash tests/run_agent_finished_perf.sh               # window agent_finished hook timing/regression
 bash tests/mutation_proofs.sh                       # needs python3
 ```
 
