@@ -54,9 +54,32 @@ button.ts-section-head:hover {
 
 button.ts-section-head:focus-visible,
 .ts-item:focus-visible,
-.ts-settled-row:focus-visible {
+.ts-settled-row:focus-visible,
+.ts-new:focus-visible {
 	outline: 2px solid var(--accent, #3d6fff);
 	outline-offset: -2px;
+}
+
+.ts-new {
+	flex: none;
+	height: 28px;
+	margin: 0;
+	padding: 0 8px;
+	border: 1px solid var(--l1, rgba(127, 127, 127, 0.16));
+	border-radius: 6px;
+	background: var(--fill-1, rgba(127, 127, 127, 0.06));
+	color: var(--t2);
+	font: inherit;
+	font-size: 13px;
+	font-weight: 600;
+	line-height: 1;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.ts-new:hover {
+	background: var(--fill-2, rgba(127, 127, 127, 0.12));
+	color: var(--t1);
 }
 
 .ts-chev {

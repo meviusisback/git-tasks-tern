@@ -151,7 +151,7 @@ local function ensure_model_discovery(state: State, base_raw: any)
 		end
 		state.modelLoading[base] = false
 		state.modelCatalog[base] = if type(ids) == "table" then ids else {}
-		if state.mode == "setup" or state.mode == "newWorktree" or state.mode == "newRepo" then
+		if state.mode == "setup" or state.mode == "newWorktree" or state.mode == "newRepo" or state.mode == "start" then
 			state.cx:render()
 		end
 	end)
@@ -3081,6 +3081,27 @@ local function new_worktree_select_model(state: State, value: string)
 	state.cx:render()
 end
 
+local function start_select_provider(state: State, provider_id: string)
+	if not providers.is_id(provider_id) then
+		return
+	end
+	local base, sandboxed = providers.split(provider_id)
+	state.startProvider = base
+	state.startSandboxed = sandboxed
+	state.startModel = remembered_model(base)
+	state.startError = nil
+	persist_provider_choice(base, sandboxed)
+	ensure_model_discovery(state, base)
+	state.cx:render()
+end
+
+local function start_select_model(state: State, value: string)
+	state.startModel = providers.normalize_model(state.startProvider, value)
+	state.startError = nil
+	persist_model_choice(state.startProvider, state.startModel)
+	state.cx:render()
+end
+
 local function open_new_repo(state: State)
 	local cx = state.cx
 	local prev = state.mode
@@ -3330,6 +3351,11 @@ end
 
 function start_page.start_enter(state: State)
 	clipboard.cancel(state)
+	local provider_base, provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
+	state.startProvider = provider_base
+	state.startSandboxed = provider_sandboxed
+	state.startModel = remembered_model(provider_base)
+	ensure_model_discovery(state, provider_base)
 	start_page.start_refresh(state)
 	state.startRepoOpen = false
 	state.startRepoQuery = ""
@@ -6392,6 +6418,18 @@ local function handle_event(state: State, ev: UiEvent, cx: BlockCx)
 		end
 		return
 	end
+	if ev.ev == "change" and ends_with(ev.id, "startProvider") then
+		if type(ev.value) == "string" then
+			start_select_provider(state, ev.value)
+		end
+		return
+	end
+	if ev.ev == "change" and ends_with(ev.id, "startModel") then
+		if type(ev.value) == "string" then
+			start_select_model(state, ev.value)
+		end
+		return
+	end
 	if ev.ev == "change" and ends_with(ev.id, "nwRepo") then
 		if type(ev.value) == "string" then
 			new_worktree_select_repo(state, ev.value)
@@ -6840,6 +6878,10 @@ local def: BlockDef<State> = {
 		state.startImages = {}
 		state.startImageSeq = 0
 		state.startClipGen = 0
+		local start_provider_base, start_provider_sandboxed = providers.split(tern.kv.get(NW_PROVIDER_KEY))
+		state.startProvider = start_provider_base
+		state.startSandboxed = start_provider_sandboxed
+		state.startModel = remembered_model(start_provider_base)
 		state.startClipPending = false
 		state.startError = nil
 		state.startRepo = ""
@@ -6874,6 +6916,7 @@ local def: BlockDef<State> = {
 		state.startRepo = start_page.start_default_repo(state)
 		if start_mode then
 			state.focus = "startPrompt"
+			ensure_model_discovery(state, state.startProvider)
 			start_page.start_scan_clones(state)
 			cx:render()
 			if FIELD_IDS.startPrompt then
