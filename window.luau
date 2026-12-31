@@ -3856,7 +3856,8 @@ local function reconcile_threads(cx: any): ()
 		local pane_rows: { any } = {}
 		for _, pane in panes do
 			if type(pane) == "table" and type(pane.pane) == "number" then
-				table.insert(pane_rows, { pane = pane, cwd = thread_canonical_cwd(pane.cwd) })
+				local cwd = worktree.resolve_alias_path(thread_canonical_cwd(pane.cwd), meta_aliases)
+				table.insert(pane_rows, { pane = pane, cwd = cwd })
 			end
 		end
 		for _, entry in wt_entries do
