@@ -95,6 +95,55 @@ local function active_tab_id(cx: WindowCx): number?
 	return nil
 end
 
+local function pane_is_start(pane: any): boolean
+	if type(pane) ~= "table" then
+		return false
+	end
+	local block = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind
+	if block == "git-tasks.start" or pane.program == "git-tasks.start" then
+		return true
+	end
+	return tostring(pane.title or "") == "Git Tasks · start"
+end
+
+local function find_start_pane(cx: any, exclude_tab: number?): number?
+	if not cx then
+		return nil
+	end
+	local ok, panes = pcall(function()
+		return cx.session:panes()
+	end)
+	if not ok or type(panes) ~= "table" then
+		return nil
+	end
+	for _, pane in panes do
+		if type(pane) == "table" and type(pane.pane) == "number" and pane_is_start(pane) then
+			local tab = tonumber(pane.tab)
+			if exclude_tab == nil or tab ~= exclude_tab then
+				return pane.pane
+			end
+		end
+	end
+	return nil
+end
+
+local function open_start_tab(cx: any): boolean
+	if not cx then
+		return false
+	end
+	local existing = find_start_pane(cx, nil)
+	if existing ~= nil then
+		pcall(function()
+			cx.layout:focus(existing)
+		end)
+		return true
+	end
+	local ok, pane = pcall(function()
+		return cx.layout:new_tab({ block = "git-tasks.start" })
+	end)
+	return ok and type(pane) == "number"
+end
+
 local function tasks_share_for_cols(cols: any): number
 	local total = tonumber(cols)
 	if total == nil or total <= 0 then
@@ -1164,6 +1213,13 @@ tern.command({
 	run = open_tasks,
 })
 
+tern.command({
+	id = "openStart",
+	title = "Open Git Tasks start page",
+	icon = "sparkle",
+	run = open_start_tab,
+})
+
 tern.bind("alt+shift+cmd+g", "plugin.git-tasks.open")
 
 tern.timer(500, function(cx: WindowCx?)
@@ -1540,6 +1596,26 @@ local settle_runtime: any = {
 }
 
 local panel_agent_active: any = nil
+
+local function pane_is_dead(pane: any): boolean
+	if type(pane) ~= "table" then
+		return false
+	end
+	if pane.live == false then
+		return true
+	end
+	if pane.exited ~= nil and pane.exited ~= false then
+		return true
+	end
+	local kind = pane.kind
+	if kind == "terminal" or kind == "agent" then
+		return tostring(pane.program or "") == ""
+	end
+	if kind == nil or kind == "" then
+		return tostring(pane.program or "") == ""
+	end
+	return false
+end
 
 local function pane_active(pane: any): boolean
 	if type(pane) ~= "table" or pane.kind == "plugin" then
@@ -3790,7 +3866,7 @@ local function reconcile_threads(cx: any): ()
 				local target = path
 				local has_agent = false
 				local has_terminal = false
-				local plugins: { number } = {}
+				local closable: { number } = {}
 				for _, row in pane_rows do
 					local pane = row.pane
 					local cwd = row.cwd
@@ -3798,11 +3874,21 @@ local function reconcile_threads(cx: any): ()
 						and (cwd == target or string.sub(cwd, 1, #target + 1) == target .. "/")
 						and worktree.cwd_in_checkout(cwd, target, wt_paths) then
 						if pane.kind == "agent" then
-							has_agent = true
+							if pane_is_dead(pane) then
+								table.insert(closable, pane.pane)
+							else
+								has_agent = true
+							end
 						elseif pane.kind == "terminal" then
-							has_terminal = true
+							if pane_is_dead(pane) then
+								table.insert(closable, pane.pane)
+							else
+								has_terminal = true
+							end
 						elseif pane.kind == "plugin" then
-							table.insert(plugins, pane.pane)
+							table.insert(closable, pane.pane)
+						elseif pane_is_dead(pane) then
+							table.insert(closable, pane.pane)
 						end
 					end
 				end
@@ -3825,7 +3911,7 @@ local function reconcile_threads(cx: any): ()
 						changed = true
 					end
 				elseif not has_terminal then
-					for _, id in plugins do
+					for _, id in closable do
 						table.insert(close_panes, id)
 					end
 				end
@@ -3901,8 +3987,7 @@ local function build_thread_model(cx: any): any
 						elseif pane.kind == "terminal" then
 							has_terminal_pane = true
 						elseif pane.kind == "plugin" then
-							local block_kind = pane.block or pane.block_kind or pane.blockKind or pane.plugin_kind or pane.program
-							if block_kind == "git-tasks.start" or tostring(pane.title or "") == "Git Tasks · start" then
+							if pane_is_start(pane) then
 								is_start_tab = true
 							end
 						end
@@ -4264,18 +4349,7 @@ focus_after_settle = function(cx: any): ()
 		end)
 		return
 	end
-	for _, pane in panes do
-		if type(pane) == "table" and type(pane.pane) == "number"
-			and tostring(pane.title or "") == "Git Tasks · start" then
-			pcall(function()
-				cx.layout:focus(pane.pane)
-			end)
-			return
-		end
-	end
-	pcall(function()
-		cx.layout:new_tab({ block = "git-tasks.start" })
-	end)
+	open_start_tab(cx)
 end
 
 local function thread_resolve_item(index_s: any, tab_s: any): any
@@ -4317,6 +4391,8 @@ thread_close_tab = function(cx: any, item: any): ()
 	end
 	local pane = tonumber(item.pane)
 	local tab_id = tonumber(item.tab)
+	local closing_start = type(item) == "table"
+		and (item.startTab == true or tostring(item.title or "") == "Git Tasks · start")
 	local focused_ok = false
 	if pane and cx.layout ~= nil and type(cx.layout.focus) == "function" then
 		focused_ok = pcall(function()
@@ -4349,6 +4425,18 @@ thread_close_tab = function(cx: any, item: any): ()
 			end
 			closed = #targets > 0
 		end
+	end
+	if closed and closing_start and tab_id ~= nil then
+		tern.timer(0, function(next_cx: any?)
+			if next_cx and not unloaded then
+				local target = find_start_pane(next_cx, tab_id)
+				if target ~= nil then
+					pcall(function()
+						next_cx.layout:focus(target)
+					end)
+				end
+			end
+		end)
 	end
 	if type(schedule_thread_refresh) == "function" then
 		schedule_thread_refresh()
@@ -5239,6 +5327,10 @@ local function thread_event(ev: any, cx: any): ()
 		end
 		return
 	end
+	if value == "openStart" then
+		open_start_tab(cx)
+		return
+	end
 	if value == "toggleSettled" then
 		thread_panel.collapsedSettled = not thread_panel.collapsedSettled
 		thread_panel.model_sig = ""
@@ -5293,13 +5385,53 @@ end
 
 if type(tern.override) == "function" then
 	tern.override("new_tab", function(cx: any)
-		local ok, pane = pcall(function()
-			return cx.layout:new_tab({ block = "git-tasks.start" })
-		end)
-		if ok and type(pane) == "number" then
+		if open_start_tab(cx) then
 			return true
 		end
 		return nil
+	end)
+	tern.override("close_tab", function(cx: any)
+		local focused: number? = nil
+		pcall(function()
+			local id = cx.session:focused()
+			if type(id) == "number" then
+				focused = id
+			end
+		end)
+		if focused == nil then
+			return nil
+		end
+		local is_start = false
+		local closed_tab: number? = nil
+		pcall(function()
+			local panes = cx.session:panes()
+			if type(panes) == "table" then
+				for _, pane in panes do
+					if type(pane) == "table" and pane.pane == focused then
+						is_start = pane_is_start(pane)
+						closed_tab = tonumber(pane.tab)
+						break
+					end
+				end
+			end
+		end)
+		if not is_start then
+			return nil
+		end
+		cx:command("close_tab")
+		if closed_tab ~= nil then
+			tern.timer(0, function(next_cx: any?)
+				if next_cx and not unloaded then
+					local target = find_start_pane(next_cx, closed_tab)
+					if target ~= nil then
+						pcall(function()
+							next_cx.layout:focus(target)
+						end)
+					end
+				end
+			end)
+		end
+		return true
 	end)
 end
 

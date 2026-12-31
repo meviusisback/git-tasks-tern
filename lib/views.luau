@@ -2345,6 +2345,33 @@ function views.start(state: any, _cx: BlockCx): BlockView
 	if repo_control then
 		table.insert(bar_left_children, repo_control)
 	end
+	local start_base = providers.normalize_base(state.startProvider)
+	local start_discovered = if type(state.modelCatalog) == "table" then state.modelCatalog[start_base] else nil
+	local start_loading = type(state.modelLoading) == "table" and state.modelLoading[start_base] == true
+	table.insert(bar_left_children, with_key(ui.node("select", {
+		variant = "field",
+		size = "sm",
+		aria = "Agent",
+		title = "Agent",
+		basis = "content",
+		shrink = 0,
+		value = providers.combine(start_base, state.startSandboxed ~= false),
+		options = providers.options(),
+		placeholder = "Agent",
+	}), "startProvider"))
+	if providers.has_model_catalog(start_base, start_discovered) then
+		table.insert(bar_left_children, with_key(ui.node("select", {
+			variant = "field",
+			size = "sm",
+			aria = "Model",
+			title = "Model",
+			basis = "content",
+			shrink = 0,
+			value = providers.effective_model(start_base, state.startModel, start_discovered),
+			options = providers.model_options(start_base, start_discovered),
+			placeholder = if start_loading then "Loading…" else "Default",
+		}), "startModel"))
+	end
 	local bar_right_children: { Node } = {}
 	if mode == "worktree" then
 		table.insert(bar_right_children, button("Skills", "start.skills", {

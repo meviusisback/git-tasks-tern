@@ -428,6 +428,13 @@ return {
 		ui.text("activeLabel", "Active")
 		ui.el("activeCount", "activeHead", "span")
 		ui.classes("activeCount", "ts-count")
+		ui.el("newThread", "activeHead", "button")
+		ui.classes("newThread", "ts-new")
+		ui.attr("newThread", "type", "button")
+		ui.attr("newThread", "aria-label", "New thread")
+		ui.attr("newThread", "title", "Open the Git Tasks start page")
+		ui.bind("newThread", "click")
+		ui.text("newThread", "+ New")
 		ui.el("items", "activeSection", "div")
 		ui.classes("items", "ts-items")
 		ui.bind("items", "pointerup")
@@ -774,6 +781,10 @@ return {
 		end
 		if drag_suppress_key ~= nil and key == drag_suppress_key then
 			drag_suppress_key = nil
+			return
+		end
+		if key == "newThread" then
+			ui.send("panel", "action", "openStart")
 			return
 		end
 		if key == "settledHead" then
